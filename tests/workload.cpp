@@ -42,6 +42,14 @@ main()
     assert(window.finish(1).size() == 2);
     assert(!window.take(batch));
 
+    ClientOpWindow fallback(2);
+    assert(fallback.insert({0, "UPDATE k v", 10, "c"}, {1, {}}, false) == Admission::Buffered);
+    assert(!fallback.subscribe(0, {1, {}}));
+    auto outstanding = fallback.finish(0);
+    assert(outstanding.size() == 1 && outstanding[0].batchId == 1);
+    assert(fallback.subscribe(0, {1, {}})); // already executed at failover
+    assert(fallback.finish(0).empty());
+
     Writer frame;
     frame.u32(0x12345678);
     frame.u64(0x0102030405060708);

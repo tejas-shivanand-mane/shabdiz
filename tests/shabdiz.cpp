@@ -58,7 +58,7 @@ struct Fixture
     Engine e;
     Fixture(int self = 3, bool fastPathOnly = false,
             Engine::MemoryExperiment mode = Engine::MemoryExperiment::None,
-            bool preparedPipeline = true)
+            bool preparedPipeline = true, bool catchUp = true)
         : e(
               self, {0, 1, 2, 3}, "g",
               [&](auto const& h) -> std::optional<Block> {
@@ -70,7 +70,7 @@ struct Fixture
               [&](Block const& b) { blocks[b.hash] = b; }, digest,
               [this](auto const&) { return work; },
               [](auto const& s) { return !s.empty(); }, false, fastPathOnly,
-              preparedPipeline)
+              preparedPipeline, catchUp)
     {
         if (mode != Engine::MemoryExperiment::None)
             e.setMemoryExperiment(mode, 3, 5, 2);
@@ -105,6 +105,65 @@ struct Fixture
         e.receive(sender, r);
     }
 };
+
+void
+optionalCatchUp()
+{
+    for (bool enabled : {false, true})
+    {
+        Fixture f(3, false, Engine::MemoryExperiment::None, true, enabled);
+        auto b = makeBlock(1);
+        for (int sender : {0, 1})
+            f.e.receive(sender, msg(Kind::Committed, 0, {1, b.hash}));
+        auto out = f.e.takeOutgoing();
+        assert(count(out, Kind::GetBlock) == unsigned(enabled));
+        assert(f.e.committed().view == 0);
+
+        // Algorithm 1 still fetches a missing block on a normal quorum.
+        if (!enabled)
+        {
+            f.vote(Kind::Commit, b, {0, 1, 2});
+            assert(count(f.e.takeOutgoing(), Kind::GetBlock) == 1);
+        }
+        f.e.retransmit();
+        assert(count(f.e.takeOutgoing(), Kind::GetBlock) == 1);
+        auto response = msg(Kind::BlockData, 0, {1, b.hash});
+        response.block = b;
+        f.e.receive(1, response);
+        assert(f.e.committed().hash == b.hash);
+        assert(count(f.e.takeOutgoing(), Kind::Committed) == unsigned(enabled));
+        f.e.retransmit();
+        out = f.e.takeOutgoing();
+        assert(count(out, Kind::Committed) == unsigned(enabled));
+        assert(count(out, Kind::GetBlock) == 0);
+
+        // No client work. Both configurations retain timeout recovery.
+        f.e.timeout();
+        assert(count(f.e.takeOutgoing(), Kind::Wish) == 1);
+        auto w = f.e.confirmedView();
+        f.e.resendWish();
+        out = f.e.takeOutgoing();
+        assert(count(out, Kind::Wish) == 1 && out.front().message.view == w + 1);
+        f.enter(4);
+        assert(f.e.view() == 4 && f.e.oldestOpenView() == 4);
+    }
+}
+
+void
+fixedQuorumAfterDisconnect()
+{
+    Fixture f;
+    f.e.suspectLeaders({0});
+    auto out = f.e.takeOutgoing();
+    assert(count(out, Kind::Wish) == 1 && count(out, Kind::LeaderPool) == 0);
+    f.e.receive(1, msg(Kind::Wish, 2));
+    assert(f.e.view() == 1);
+    f.e.receive(2, msg(Kind::Wish, 2));
+    assert(f.e.view() == 2 && f.e.quorum() == 3);
+    assert(f.e.leader(5) == 0 && f.e.proposerCount() == 4);
+    f.e.retransmit();
+    assert(count(f.e.takeOutgoing(), Kind::LeaderPool) == 0);
+}
 
 void
 firstVoteCounts()
@@ -851,6 +910,8 @@ main()
     assert(consensus::shabdizViewTimeout(UINT64_MAX) > stalled);
     leaderEligibility();
     permanentExclusion();
+    optionalCatchUp();
+    fixedQuorumAfterDisconnect();
     firstVoteCounts();
     fastPathOnlyBoundaries();
     fastPipeline();

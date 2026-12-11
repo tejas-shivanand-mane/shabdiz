@@ -52,19 +52,19 @@ decode(Reader& in, unsigned members)
     Message message;
     message.kind = static_cast<Kind>(in.u8());
     if (message.kind > Kind::PoolReady)
-        throw std::runtime_error("Unknown Shabdiz message");
+        throw FrameError("Unknown Shabdiz message");
     message.view = in.u64();
     message.epoch = in.u64();
     message.value.view = in.u64();
     message.value.hash = in.string();
     if (!message.value.hash.empty() && message.value.hash.size() != genesis.size())
-        throw std::runtime_error("Invalid block digest");
+        throw FrameError("Invalid block digest");
     message.origin = in.u32();
     for (auto list : {&message.dependencies, &message.selected})
     {
         auto count = in.u32();
         if (count > members)
-            throw std::runtime_error("Invalid membership list");
+            throw FrameError("Invalid membership list");
         for (unsigned i = 0; i < count; ++i)
             list->push_back(in.u32());
     }
@@ -72,7 +72,7 @@ decode(Reader& in, unsigned members)
     {
         auto parent = in.string();
         if (parent.size() != genesis.size())
-            throw std::runtime_error("Invalid parent digest");
+            throw FrameError("Invalid parent digest");
         message.block = Block{message.value.view, message.value.hash, parent, in.string()};
     }
     in.finish();
@@ -86,7 +86,7 @@ class Shabdiz final : public Protocol
     std::deque<std::string> committed;
     Engine engine;
     uint64_t generation = 0;
-    Clock::time_point deadline{};
+    Clock::time_point deadline{}, retry{};
 
     std::optional<std::string> nextBatch(std::string const& parent) const
     {
@@ -145,9 +145,13 @@ class Shabdiz final : public Protocol
                  [this](Block const& block) { blocks.emplace(block.hash, block); },
                  blockHash, [this](auto const& parent) { return nextBatch(parent); },
                  [this](auto const& data) { return node.valid(data); },
-                 false, false, node.config.pipeline)
+                 false, false, node.config.pipeline, node.config.catchUp) {}
+
+    void start() override
     {
         engine.start();
+        flush();
+        retry = Clock::now() + std::chrono::seconds(1);
     }
 
     void inputAvailable() override
@@ -162,14 +166,32 @@ class Shabdiz final : public Protocol
         flush();
     }
 
+    void unavailable(std::set<unsigned> const& missing) override
+    {
+        engine.suspectLeaders(missing);
+        flush();
+    }
+
     void tick() override
     {
-        if (Clock::now() >= deadline && node.input(node.executed + 1))
+        auto now = Clock::now();
+        bool expired = now >= deadline;
+        if (!expired && now < retry)
+            return;
+        if (expired)
         {
+            // The synchronizer runs independently of proposal input.
+            deadline = Clock::time_point::max();
             engine.timeout();
-            deadline = Clock::now() + std::chrono::seconds(1);
-            flush();
         }
+        if (now >= retry)
+        {
+            if (!expired)
+                engine.resendWish();
+            engine.retransmit();
+            retry = now + std::chrono::seconds(1);
+        }
+        flush();
     }
 };
 }

@@ -48,6 +48,17 @@ python3 scripts/local.py --pipeline off --in-flight 400
 python3 scripts/local.py --pipeline on  --in-flight 400
 ```
 
+To run Algorithm 1 alone or to test a replica crash with the catch-up extension enabled, use
+
+```bash
+python3 scripts/local.py --catch-up off
+python3 scripts/local.py --catch-up on --crash 1@4
+```
+
+The second command stops replica 1 after four client seconds, including warmup.
+For seven replicas, for example, `--crash 1@3 --crash 2@5` stops two replicas.
+The runner can stop only replicas it started for that trial.
+
 Use `python3 scripts/local.py --protocol forget_it` to run Forget-IT.
 Flags apply to one run and leave the config file unchanged. You can also pass
 a local config path, for example `python3 scripts/local.py configs/local.conf`.
@@ -61,6 +72,7 @@ Connections fail at startup if the file contents differ.
 | --- | --- |
 | `protocol shabdiz` | Choose `shabdiz` or `forget_it`. |
 | `pipeline on` | Shabdiz can propose on a prepared parent. With `off` the leader waits for local parent commit. Forget-IT ignores this setting. |
+| `catch_up on` | Enable the paper’s Algorithm 2 for Shabdiz (default). Set `off` for Algorithm 1 alone. Independent of pipelining. |
 | `batch_size 100` | Writes grouped by each replica. The serialized group must fit in 90,000 bytes. |
 | `in_flight 400` | Total window across all workers. Use at least one batch, up to 1,000,000 writes. |
 | `client_threads 2` | Worker count, from 1 to 256. The total window must divide evenly across these workers. |
@@ -73,6 +85,39 @@ Forget-IT requires `n = 3f + 1`, for example 4, 7, 16, 31, or 49.
 Add or remove replica lines to change the size. Each IP and port pair must be
 unique. If omitted, the client port is 12000 + ID − 1. The client needs no
 listening address.
+
+## Shabdiz recovery
+
+Section 9 describes Algorithm 2 as an extension to Algorithm 1. With
+`catch_up on`, replicas broadcast `Committed` after a decision and periodically
+repeat the latest report. Reports from `f+1` distinct replicas can establish
+a common ancestor. With `catch_up off`, the engine neither sends nor counts
+these reports. A replica that missed a commit quorum can commit the chain
+through a later quorum. Both settings keep the slow path, view changes,
+missing-block requests and retries. Retrieval is limited to the last 100
+committed blocks held in memory. There is no persistent archive or safe
+restart from an empty process in the same trial.
+
+For `n = 3f + 1`, Shabdiz tolerates up to `f` replica crashes with the
+client running and the surviving quorum connected. The voter set stays fixed.
+For other supported sizes the threshold is `n - floor((n-1)/3)`. A replica
+can suspect a disconnected leader and send an early `Wish`, an optimization
+inherited from the Stellar Core fork. Skipping that leader still needs a
+quorum of wishes. The local failure signal never changes a vote threshold.
+
+The view timer runs even when a replica lacks a complete batch. It starts
+at two seconds and grows with the confirmed view. As in section 10.2, on
+expiry a replica requests the next timer view, repeats its highest wish,
+amplifies at `f+1`, and confirms at `2f+1` for `n = 3f+1`. Early advancement
+can put the current view one ahead of the timer view. Only a full batch can
+produce a data proposal. An idle timeout never inserts a dummy write.
+
+For each view, each recipient counts the first Prepare and first Commit
+from each sender, independently. Repeated votes are ignored. If the same
+sender votes for A and later B in one phase, only A counts at that recipient.
+This is stricter than counting distinct senders separately per block in
+Algorithm 1, lines 35 and 39. Equivocation can delay a quorum. Honest senders
+cast at most one vote per phase, so their votes are unaffected.
 
 ## Run on GCP
 
@@ -127,7 +172,8 @@ For a different key location, pass the root directory as the last argument,
 for example `./build/bench configs/cluster.conf 2 /opt/bench-keys`. Replica 2
 then reads `/opt/bench-keys/2/`. Each pair uses a persistent mutually
 authenticated TLS 1.3 connection for consensus or experiment control. The lower ID initiates it. The client
-waits for every replica to report that all links are ready before sending work.
+prefers all replicas. Shabdiz permits startup with a quorum after a
+two-second grace period at each readiness stage. Forget-IT requires all replicas.
 
 ## Read the results
 
@@ -145,6 +191,12 @@ zero inter-request delay and a per-worker window. With two workers and
 3. Replica 1 returns individual 64-bit request IDs to the issuing sockets
    after execution. Multiple ACK IDs may share a socket write. An operation
    arriving after its group committed is acknowledged on arrival.
+   If the response replica crashes, each Shabdiz worker switches to the
+   lowest live ID. It registers outstanding request and write IDs on the
+   replacement connection so that executed requests can be acknowledged
+   immediately and pending ones upon execution. This control frame does
+   not replay any transaction. Worker socket waits are bounded at six seconds
+   in Shabdiz to handle silent endpoints.
 
 - `acked_ops` counts individual ACK samples received during the measurement
   window. `throughput_ops_sec` divides that count by the window duration.
@@ -155,14 +207,23 @@ zero inter-request delay and a per-worker window. With two workers and
   It counts Shabdiz fast proposals sent before the leader committed the
   parent locally. Forget-IT reports `pipeline: null`.
 - `client_frames_per_replica` counts individual requests sent during the run.
-  Every replica must receive that many frames. `executed_ops` must match all
+  Every verified replica must receive that many frames. `executed_ops` must match all
   ACKs including warmup and drain and equal `executed_batches × batch_size`.
-  Every replica must report the same digest of its ordered execution history.
+  Every verified replica must report the same digest of its ordered execution history.
   The supervisor waits for complete groups and reports the uncommitted tail
   as `partial_ops`. It never adds padding requests.
 
-This benchmark covers failure-free, in-memory writes. The ACK source is a
-measurement point and provides no Byzantine client finality guarantee.
+Check `catch_up` and `verified_replicas` in each trial. The client checks
+the ordered execution digest and counts of responding replicas, requires
+at least the original quorum, and rejects conflicting results. When a peer
+keeps a connection open without replying, the client can accept a matching
+quorum after six seconds of verification. The notebook requires all replicas
+for its normal comparisons. Proposal statistics cover the verified replicas.
+
+The failure tests cover replica crashes in the in-memory write benchmark.
+The workload client must stay up. Individual ACKs are measurement events
+and provide no Byzantine client finality guarantee. The tests do not certify
+arbitrary Byzantine behavior, unbounded partitions or process restarts.
 The consensus adapter, TLS transport, event loop and logging differ from
 Stellar Core. Earlier versions of this repository sent whole binary batches
 from the client. Keep those results separate from individual-request runs.

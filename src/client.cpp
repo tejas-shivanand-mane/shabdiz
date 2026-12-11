@@ -13,21 +13,66 @@ Client::ready()
 }
 
 void
+Client::startIfReady()
+{
+    if (trial.acked || readyNodes.size() < config.quorum())
+        return;
+    if (quorumSince == Clock::time_point{})
+        quorumSince = Clock::now();
+    if (readyNodes.size() != config.count() && Clock::now() - quorumSince < 2s)
+        return;
+    trial = runWorkload(config, readyNodes);
+    progress = Clock::now();
+    Writer finish(Tag::Finish);
+    finish.u64(trial.sent);
+    for (unsigned id : readyNodes)
+        network.send(id, finish.bytes);
+}
+
+void
+Client::unavailable(std::set<unsigned> const& missing)
+{
+    for (auto id : missing)
+        if (!results.count(id))
+            readyNodes.erase(id);
+    if (trial.acked && readyNodes.size() < config.quorum())
+        throw std::runtime_error("Lost the verification quorum");
+    finishIfVerified();
+}
+
+void
+Client::finishIfVerified()
+{
+    if (finished || results.size() < config.quorum())
+        return;
+    if (results != readyNodes)
+    {
+        // A silent process may hold its control socket open indefinitely.
+        // Give every survivor time to report before accepting a matching quorum.
+        if (Clock::now() - progress < 6s)
+            return;
+        std::cerr << "Verification timed out for " << readyNodes.size() - results.size()
+                  << " replicas. Reporting only the matching quorum.\n";
+    }
+    finished = true;
+    network.broadcast(Writer(Tag::Stop).bytes);
+    network.finish();
+    report();
+}
+
+void
 Client::receive(unsigned from, Tag tag, Reader& frame)
 {
+    // A late control connection cannot join a workload already in flight.
+    if (tag == Tag::Ready && trial.acked)
+        return;
     if (tag == Tag::Ready && readyNodes.insert(from).second)
     {
         frame.finish();
-        if (readyNodes.size() == config.count())
-        {
-            trial = runWorkload(config);
-            progress = Clock::now();
-            Writer finish(Tag::Finish);
-            finish.u64(trial.sent);
-            network.broadcast(finish.bytes);
-        }
+        startIfReady();
     }
-    else if (tag == Tag::Result && trial.acked && results.insert(from).second)
+    else if (tag == Tag::Result && trial.acked && readyNodes.count(from) &&
+             results.insert(from).second)
     {
         auto received = frame.u64();
         auto executed = frame.u64();
@@ -43,12 +88,7 @@ Client::receive(unsigned from, Tag tag, Reader& frame)
         proposals += frame.u64();
         early += frame.u64();
         frame.finish();
-        if (results.size() == config.count())
-        {
-            network.broadcast(Writer(Tag::Stop).bytes);
-            network.finish();
-            report();
-        }
+        finishIfVerified();
     }
     else
         throw std::runtime_error("Unexpected message at client");
@@ -57,6 +97,8 @@ Client::receive(unsigned from, Tag tag, Reader& frame)
 void
 Client::tick()
 {
+    startIfReady();
+    finishIfVerified();
     if (Clock::now() - progress > (trial.acked ? 30s : 180s))
         throw std::runtime_error("Timed out waiting for readiness or verification");
 }
@@ -65,9 +107,11 @@ void
 Client::report() const
 {
     auto pipeline = config.protocol == "forget_it" ? "null" : config.pipeline ? "true" : "false";
+    auto catchUp = config.protocol == "forget_it" ? "null" : config.catchUp ? "true" : "false";
     std::cout << std::fixed << std::setprecision(4)
               << "{\"protocol\":\"" << config.protocol << "\""
               << ",\"pipeline\":" << pipeline
+              << ",\"catch_up\":" << catchUp
               << ",\"replicas\":" << config.count()
               << ",\"batch_size\":" << config.batchSize
               << ",\"in_flight\":" << config.inFlight

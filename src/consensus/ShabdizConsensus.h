@@ -137,6 +137,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     std::map<View, Hash> mClosedPools; // at most one entry per permanent removal
     std::map<Node, std::deque<Message>> mEpochInbox;
     std::set<Node> mUnavailableLeaders;
+    std::set<Node> mSuspected; // local hints only, never enter a roster block
     std::map<View, std::vector<std::pair<Node, Message>>> mFuture;
     std::deque<std::pair<Node, Message>> mInbox;
     std::set<Hash> mMissing;
@@ -151,6 +152,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     bool mKeepPrepareHistory = false;
     bool mFastPathOnly = false;
     bool mPreparedPipeline = true;
+    bool mCatchUp = true;
     MemoryExperiment mMemoryExperiment = MemoryExperiment::None;
     View mMemoryStart = 0, mMemoryPeriod = 1, mMemoryLength = 0;
     uint64_t mDroppedVotes = 0, mSkippedPrunes = 0;
@@ -399,11 +401,11 @@ template <typename Node, typename Hash> class ShabdizConsensus
     nextEligibleView(View slot) const
     {
         View next = slot;
-        if (mUnavailableLeaders.empty())
+        if (mUnavailableLeaders.empty() && mSuspected.empty())
             return next;
         for (size_t i = 0; i < mLeaders.size(); ++i)
         {
-            if (!mUnavailableLeaders.count(leader(next)))
+            if (!mUnavailableLeaders.count(leader(next)) && !mSuspected.count(leader(next)))
                 break;
             if (next == std::numeric_limits<View>::max())
                 return slot;
@@ -414,7 +416,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     void
     wishPastUnavailableLeader()
     {
-        if (!mView || mUnavailableLeaders.empty())
+        if (!mView || (mUnavailableLeaders.empty() && mSuspected.empty()))
             return;
         // Finish the preceding prepared block before asking peers to skip
         // beyond its retained vote window. The ordinary recovery timeout
@@ -534,7 +536,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
                 (pending || (installed != mClosedPools.end() &&
                              installed->second == m.value.hash)))
                 emit(message(Kind::PoolReady, 0, m.value), sender);
-            if (m.value.view > mReports[sender].view)
+            if (mCatchUp && m.value.view > mReports[sender].view)
             {
                 mReports[sender] = m.value;
                 mReportsDirty = true;
@@ -543,7 +545,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         }
         if (m.kind == Kind::Committed)
         {
-            if (m.value.view > mReports[sender].view)
+            if (mCatchUp && m.value.view > mReports[sender].view)
             {
                 mReports[sender] = m.value;
                 mReportsDirty = true;
@@ -869,7 +871,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
                 break;
             }
         }
-        if (!mFastPathOnly)
+        if (mCatchUp)
         {
             emit(message(Kind::Committed, 0, mCommitted));
             mReportsDirty = true;
@@ -961,7 +963,8 @@ template <typename Node, typename Hash> class ShabdizConsensus
                 }
                 if (!mFastPathOnly)
                 {
-                    changed |= catchUp();
+                    if (mCatchUp)
+                        changed |= catchUp();
                     if (mNewPool && mReady.size() >= mQuorum)
                     {
                         installPool();
@@ -992,7 +995,8 @@ template <typename Node, typename Hash> class ShabdizConsensus
                      ReadBlock read, WriteBlock write, Digest digest,
                      TakeData takeData, ValidateData validate,
                      bool keepPrepareHistory = false,
-                     bool fastPathOnly = false, bool preparedPipeline = true)
+                     bool fastPathOnly = false, bool preparedPipeline = true,
+                     bool catchUpExtension = true)
         : mSelf(self)
         , mMembers(std::move(members))
         , mGenesis(genesis)
@@ -1006,6 +1010,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         , mKeepPrepareHistory(keepPrepareHistory)
         , mFastPathOnly(fastPathOnly)
         , mPreparedPipeline(preparedPipeline)
+        , mCatchUp(catchUpExtension && !fastPathOnly)
     {
         std::sort(mMembers.begin(), mMembers.end());
         if (mMembers.size() < 4 ||
@@ -1023,7 +1028,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         // absent.
         mQuorum = mMembers.size() - mF;
         mPS.insert(mPrepared);
-        if (!mFastPathOnly)
+        if (mCatchUp)
             for (auto const& n : mMembers)
                 mReports[n] = mCommitted;
         mViews[0].prepareSent = genesis;
@@ -1090,6 +1095,18 @@ template <typename Node, typename Hash> class ShabdizConsensus
         drive();
         return true;
     }
+    // A disconnected slot owner can prompt a Wish. A quorum must still
+    // advance the view. Keep the paper's fixed membership and leader schedule.
+    void
+    suspectLeaders(std::set<Node> const& missing)
+    {
+        if (mFastPathOnly)
+            return;
+        mSuspected.clear();
+        if (missing.size() <= mF && !missing.count(mSelf))
+            mSuspected = missing;
+        drive();
+    }
     std::set<Node> const&
     unavailableLeaders() const
     {
@@ -1155,8 +1172,18 @@ template <typename Node, typename Hash> class ShabdizConsensus
         emit(message(Kind::Wish, mHighestWish));
         drive();
     }
-    // Retry only durable reports and unavailable blocks, not old consensus
-    // votes. WISH retransmission after timer expiry is driven by the adapter.
+    // Section 10.2(e). Repeating an existing wish must never advance the
+    // timer's view or create a new wish before the next expiration.
+    void
+    resendWish()
+    {
+        if (mHighestWish && !mFastPathOnly)
+        {
+            emit(message(Kind::Wish, mHighestWish));
+            drive();
+        }
+    }
+    // Retry reports and unavailable blocks without replaying phase votes.
     void
     retransmit()
     {
@@ -1164,7 +1191,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
             emit(message(Kind::PoolReady, mNewPool->view, mCommitted));
         if (!mFastPathOnly && !mUnavailableLeaders.empty())
             reportPool();
-        if (!mFastPathOnly && mCommitted.view)
+        if (mCatchUp && mCommitted.view)
             emit(message(Kind::Committed, 0, mCommitted));
         for (auto const& h : mMissing)
             emit(message(Kind::GetBlock, 0, Pair{0, h}));

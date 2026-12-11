@@ -96,6 +96,23 @@ class ClientOpWindow
         return Admission::Ready;
     }
 
+    // Register an ACK on a replacement stream after the client's original
+    // response replica failed. TCP ordering guarantees the write arrived first.
+    // finish() and registration share the lock so execution cannot lose an ACK.
+    bool
+    subscribe(uint64_t writeId, ClientAck const& ack)
+    {
+        auto group = writeId / mSize;
+        std::lock_guard lock(mMutex);
+        if (group < mFirst || mFinished.count(group))
+            return true;
+        auto it = mGroups.find(group);
+        if (it == mGroups.end())
+            throw std::runtime_error("Missing write for ACK subscription");
+        it->second.acks.push_back(ack);
+        return false;
+    }
+
     // Write IDs are interleaved across client processes, independently of READs.
     // Assemble the same bytes at every replica even if its sockets interleave.
     bool

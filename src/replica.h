@@ -8,8 +8,10 @@
 struct Protocol
 {
     virtual ~Protocol() = default;
+    virtual void start() {}
     virtual void inputAvailable() = 0;
     virtual void receive(unsigned from, Reader& message) = 0;
+    virtual void unavailable(std::set<unsigned> const&) {}
     virtual void tick() = 0;
 };
 
@@ -25,6 +27,11 @@ struct Replica : Network::Handler
     Replica(Config const& config, unsigned id, Network& network);
     void ready() override;
     void receive(unsigned from, Tag tag, Reader& frame) override;
+    void unavailable(std::set<unsigned> const& missing) override
+    {
+        if (!resultSent)
+            protocol->unavailable(missing);
+    }
     void tick() override;
 
     std::optional<std::string> input(uint64_t seq);

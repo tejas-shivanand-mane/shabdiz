@@ -17,6 +17,7 @@ Replica::Replica(Config const& cfg, unsigned id, Network& transport)
 void
 Replica::ready()
 {
+    protocol->start();
     ingress.start(config.replicas.at(self - 1), config.clientThreads);
     network.send(0, Writer(Tag::Ready).bytes);
 }
@@ -107,7 +108,7 @@ Replica::receive(unsigned from, Tag tag, Reader& frame)
         protocol->receive(from, frame);
     else if (from == 0 && tag == Tag::Finish && !sent)
         sent = frame.u64();
-    else if (from == 0 && tag == Tag::Stop && resultSent)
+    else if (from == 0 && tag == Tag::Stop && (resultSent || !sent))
         network.finish();
     else
         throw std::runtime_error("Unexpected replica message");

@@ -13,6 +13,12 @@ enum class Tag : uint8_t
     Hello, Ready, Consensus, Finish, Result, Stop
 };
 
+// Distinguish a bad wire frame from a failed local invariant.
+struct FrameError : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
+
 inline std::string
 digest(std::string_view bytes)
 {
@@ -55,7 +61,7 @@ class Reader
     std::string_view take(size_t n)
     {
         if (n > data.size())
-            throw std::runtime_error("Truncated frame");
+            throw FrameError("Truncated frame");
         auto part = data.substr(0, n);
         data.remove_prefix(n);
         return part;
@@ -78,6 +84,6 @@ class Reader
     void finish() const
     {
         if (!data.empty())
-            throw std::runtime_error("Unexpected trailing data");
+            throw FrameError("Unexpected trailing data");
     }
 };

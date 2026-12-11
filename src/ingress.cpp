@@ -8,7 +8,8 @@ using namespace stellar::experiment;
 
 Ingress::Ingress(Config const& config, unsigned id, Network& transport,
                  std::function<void()> callback)
-    : network(transport), reply(id == 1), onReady(std::move(callback)), window(config.batchSize)
+    : network(transport), initialReply(id == 1), maxPending(config.inFlight / config.clientThreads),
+      onReady(std::move(callback)), window(config.batchSize)
 {
 }
 
@@ -74,6 +75,7 @@ Ingress::readWorker()
     if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)))
         throw std::system_error(errno, std::generic_category(), "Client TCP_NODELAY");
 
+    bool reply = initialReply;
     uint64_t count = 0;
     while (!stopping)
     {
@@ -81,8 +83,30 @@ Ingress::readWorker()
         auto n = recv(fd, &header, sizeof(header), MSG_WAITALL);
         if (n == 0)
             break;
-        if (n != sizeof(header) || !ntohl(header) || ntohl(header) > 1024 * 1024)
+        if (n != sizeof(header) || ntohl(header) > 1024 * 1024)
             throw std::runtime_error("Invalid client frame length");
+        if (header == 0)
+        {
+            // A zero-length control frame switches ACKs to this worker socket.
+            // Only request and write IDs follow. No transaction is replayed.
+            uint32_t pending;
+            if (reply || recv(fd, &pending, sizeof(pending), MSG_WAITALL) != sizeof(pending) ||
+                ntohl(pending) > maxPending)
+                throw std::runtime_error("Invalid ACK subscription");
+            reply = true;
+            std::vector<uint64_t> ready;
+            for (unsigned i = 0; i < ntohl(pending); ++i)
+            {
+                uint64_t ids[2];
+                if (recv(fd, ids, sizeof(ids), MSG_WAITALL) != sizeof(ids))
+                    throw std::runtime_error("Incomplete ACK subscription");
+                if (window.subscribe(be64toh(ids[1]), {be64toh(ids[0]), connection}))
+                    ready.push_back(ids[0]);
+            }
+            if (!ready.empty() && !connection->sendNetworkIds(ready.data(), ready.size()))
+                throw std::runtime_error("ACK subscription failed");
+            continue;
+        }
         std::string data(ntohl(header), '\0');
         if (recv(fd, data.data(), data.size(), MSG_WAITALL) != ssize_t(data.size()))
             throw std::runtime_error("Incomplete client frame");

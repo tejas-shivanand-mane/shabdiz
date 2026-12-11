@@ -5,6 +5,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <set>
 
 using Clock = std::chrono::steady_clock;
 
@@ -21,6 +22,7 @@ class Network
         virtual ~Handler() = default;
         virtual void ready() = 0;
         virtual void receive(unsigned from, Tag tag, Reader& frame) = 0;
+        virtual void unavailable(std::set<unsigned> const& missing) = 0;
         virtual void tick() = 0;
     };
 

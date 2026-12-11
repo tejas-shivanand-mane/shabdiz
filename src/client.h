@@ -13,7 +13,10 @@ class Client final : public Network::Handler
     std::set<unsigned> readyNodes, results;
     Trial trial;
     std::string history;
-    Clock::time_point progress;
+    Clock::time_point progress = Clock::now(), quorumSince{};
+    bool finished = false;
+    void startIfReady();
+    void finishIfVerified();
     uint64_t proposals = 0, early = 0;
     void report() const;
 
@@ -21,5 +24,6 @@ class Client final : public Network::Handler
     Client(Config const& config, Network& network);
     void ready() override;
     void receive(unsigned from, Tag tag, Reader& frame) override;
+    void unavailable(std::set<unsigned> const& missing) override;
     void tick() override;
 };

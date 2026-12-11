@@ -46,7 +46,7 @@ static uint64_t g_clientCount = 1;
 
 // ---- Serialization ----
 static std::string
-serializeRequest(uint64_t requestId, int workerId)
+serializeRequest(uint64_t requestId, int workerId, uint64_t& writeId)
 {
     uint64_t ts =
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -62,6 +62,7 @@ serializeRequest(uint64_t requestId, int workerId)
                         : g_nextWrite++ * g_clientCount + g_clientIndex;
     }
 
+    writeId = txn.txnId;
     txn.timestamp = ts;
     txn.sender = "client-" + std::to_string(workerId);
 
@@ -186,10 +187,9 @@ struct Stats
 
 struct SharedState
 {
-    std::string leaderIp;
-    int port;
-    std::vector<std::pair<std::string, int>> replicas;
-    std::set<size_t> plannedCrashes; // one-based replica numbers in failure trials
+    std::vector<Endpoint> replicas;
+    std::set<unsigned> ready;
+    unsigned quorum = 0;
     std::atomic<bool> failed{false};
 
     std::chrono::steady_clock::time_point startTime;
@@ -223,15 +223,21 @@ struct SharedState
 struct ClientWorker
 {
     int workerId;
-    int fd = -1;
-    std::vector<int> replicaFds;
-
+    // Only the ACK reader switches the response socket. Keep descriptors
+    // open until it joins, even if the writer observes a disconnect first.
+    std::vector<int> sockets;
+    std::set<unsigned> live;
+    std::mutex sending;
     SharedState* shared = nullptr;
 
     std::mutex mu;
     std::condition_variable cv;
-
-    std::map<uint64_t, std::chrono::steady_clock::time_point> inFlight;
+    struct Pending
+    {
+        std::chrono::steady_clock::time_point sent;
+        uint64_t writeId;
+    };
+    std::map<uint64_t, Pending> inFlight;
 
     std::atomic<bool> done{false};
 
@@ -250,6 +256,17 @@ struct ClientWorker
                        &noDelay, sizeof(noDelay)) < 0)
         {
             perror("setsockopt TCP_NODELAY");
+            close(socketFd);
+            return -1;
+        }
+
+        // A stopped VM may leave TCP open. Bound individual worker waits so
+        // a silent endpoint cannot block all the surviving connections.
+        timeval limit{6, 0};
+        if (shared->quorum < shared->replicas.size() &&
+            (setsockopt(socketFd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit)) ||
+             setsockopt(socketFd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit))))
+        {
             close(socketFd);
             return -1;
         }
@@ -306,48 +323,73 @@ struct ClientWorker
 
     bool sendRequest(uint64_t requestId)
     {
-        std::string data = serializeRequest(requestId, workerId);
-        uint32_t lenNet = htonl((uint32_t)data.size());
-
-        auto sendTime = std::chrono::steady_clock::now();
-
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            inFlight[requestId] = sendTime;
-        }
-
-        // One serialized operation per frame, on every replica connection.
+        uint64_t writeId;
+        auto data = serializeRequest(requestId, workerId, writeId);
+        uint32_t lenNet = htonl(data.size());
         data.insert(0, reinterpret_cast<char const*>(&lenNet), sizeof(lenNet));
-        bool ok = sendAll(fd, data.data(), data.size());
-        for (size_t i = 0; ok && i < replicaFds.size(); ++i)
+
+        // A subscription must follow every write it names on the same socket.
+        std::lock_guard writer(sending);
         {
-            auto& replica = replicaFds[i];
-            if (replica < 0 || sendAll(replica, data.data(), data.size()))
-                continue;
-            if (shared->plannedCrashes.count(i + 2))
-            {
-                fprintf(stderr, "Worker %d lost scheduled crash replica %zu\n", workerId, i + 2);
-                close(replica);
-                replica = -1;
-            }
-            else
-                ok = false;
+            std::lock_guard lock(mu);
+            inFlight.emplace(requestId, Pending{std::chrono::steady_clock::now(), writeId});
         }
-
-        if (!ok)
+        for (auto it = live.begin(); it != live.end();)
         {
+            int fd = sockets[*it];
+            if (sendAll(fd, data.data(), data.size()))
+                ++it;
+            else
             {
-                std::lock_guard<std::mutex> lock(mu);
-                inFlight.erase(requestId);
+                shutdown(fd, SHUT_RDWR);
+                it = live.erase(it);
             }
-
+        }
+        if (live.size() < shared->quorum)
+        {
             shared->fail();
             return false;
         }
-
-        shared->totalSent.fetch_add(1);
-
+        ++shared->totalSent;
         return true;
+    }
+
+    unsigned nextAckStream(unsigned previous)
+    {
+        std::lock_guard writer(sending);
+        if (previous)
+        {
+            shutdown(sockets[previous], SHUT_RDWR);
+            live.erase(previous);
+        }
+        while (live.size() >= shared->quorum)
+        {
+            unsigned id = *live.begin();
+            if (id == 1)
+                return id;
+            // Re-register only outstanding request IDs. Writes have already
+            // reached this replica on its individual request stream.
+            uint32_t header[2] = {};
+            std::vector<uint64_t> ids;
+            {
+                std::lock_guard lock(mu);
+                header[1] = htonl(inFlight.size());
+                for (auto const& [request, pending] : inFlight)
+                {
+                    ids.push_back(htobe64(request));
+                    ids.push_back(htobe64(pending.writeId));
+                }
+            }
+            if (sendAll(sockets[id], header, sizeof(header)) &&
+                sendAll(sockets[id], ids.data(), ids.size() * sizeof(uint64_t)))
+            {
+                fprintf(stderr, "Worker %d switched ACKs to replica %u\n", workerId, id);
+                return id;
+            }
+            live.erase(id);
+        }
+        shared->fail();
+        return 0;
     }
 
     void onAck(uint64_t requestId)
@@ -363,7 +405,7 @@ struct ClientWorker
             {
                 int64_t latUs =
                     std::chrono::duration_cast<std::chrono::microseconds>(
-                        now - it->second).count();
+                        now - it->second.sent).count();
 
                 shared->stats.record(latUs);
                 shared->totalAcked.fetch_add(1);
@@ -377,53 +419,43 @@ struct ClientWorker
 
     void run()
     {
-        fd = connectToReplica(shared->leaderIp, shared->port);
-        for (auto const& [ip, port] : shared->replicas)
+        sockets.resize(shared->replicas.size() + 1, -1);
+        for (unsigned id : shared->ready)
         {
-            if (fd < 0)
-                break;
-            int replica = connectToReplica(ip, port);
-            if (replica < 0)
-                break;
-            replicaFds.push_back(replica);
+            auto const& endpoint = shared->replicas[id - 1];
+            sockets[id] = connectToReplica(endpoint.ip, endpoint.clientPort);
+            if (sockets[id] >= 0)
+                live.insert(id);
         }
-        if (fd < 0 || replicaFds.size() != shared->replicas.size())
-        {
-            shared->fail();
-            if (fd >= 0)
-                close(fd);
-            for (int replica : replicaFds)
-                close(replica);
-            return;
-        }
-
-        std::thread ackThread([this]() {
-            while (!done.load())
+        unsigned source = nextAckStream(0);
+        std::thread ackThread([this, source]() mutable {
+            while (source && !done.load())
             {
-                uint64_t ackNet = 0;
-
-                auto bytes = reinterpret_cast<char*>(&ackNet);
+                uint64_t ackNet;
                 size_t received = 0;
-                while (received < sizeof(ackNet))
+                while (received < sizeof(ackNet) && !done.load())
                 {
-                    auto n = recv(fd, bytes + received, sizeof(ackNet) - received,
+                    auto bytes = reinterpret_cast<char*>(&ackNet);
+                    auto n = recv(sockets[source], bytes + received, sizeof(ackNet) - received,
                                   MSG_WAITALL);
                     if (n < 0 && errno == EINTR)
                         continue;
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                    {
+                        // A view change can also delay all ACKs. Never remove
+                        // a required voter based on a read timeout alone.
+                        std::lock_guard writer(sending);
+                        if (live.size() <= shared->quorum)
+                            continue;
+                    }
                     if (n <= 0)
                         break;
                     received += n;
                 }
-                if (received != sizeof(ackNet))
-                {
-                    if (!done.load())
-                    {
-                        shared->fail();
-                    }
-                    break;
-                }
-
-                onAck(be64toh(ackNet));
+                if (received == sizeof(ackNet))
+                    onAck(be64toh(ackNet));
+                else if (!done.load())
+                    source = nextAckStream(source);
             }
         });
 
@@ -472,39 +504,28 @@ struct ClientWorker
 
         done.store(true);
 
-        if (fd >= 0)
-        {
-            shutdown(fd, SHUT_RDWR);
-        }
-
-        for (int replica : replicaFds)
-            close(replica);
-        if (ackThread.joinable())
-        {
-            ackThread.join();
-        }
-
-        if (fd >= 0)
-        {
-            close(fd);
-            fd = -1;
-        }
+        for (int fd : sockets)
+            if (fd >= 0)
+                shutdown(fd, SHUT_RDWR);
+        ackThread.join();
+        for (int fd : sockets)
+            if (fd >= 0)
+                close(fd);
     }
 };
 
 } // namespace
 
 // Feed the fork's workers the same arguments as the local Stellar experiment.
-// Only the benchmark supervisor and reporting replace its CLI main().
+// Surviving workers continue the same write sequence through replica loss.
 Trial
-runWorkload(Config const& config)
+runWorkload(Config const& config, std::set<unsigned> const& ready)
 {
     using namespace std::chrono_literals;
     SharedState shared;
-    shared.leaderIp = config.replicas.front().ip;
-    shared.port = config.replicas.front().clientPort;
-    for (size_t i = 1; i < config.count(); ++i)
-        shared.replicas.emplace_back(config.replicas[i].ip, config.replicas[i].clientPort);
+    shared.replicas = config.replicas;
+    shared.ready = ready;
+    shared.quorum = config.quorum();
     MAX_IN_FLIGHT = config.inFlight / config.clientThreads;
     DURATION_SEC = config.warmup + config.seconds;
     std::vector<ClientWorker> workers(config.clientThreads);

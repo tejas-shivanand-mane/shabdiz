@@ -14,6 +14,7 @@ struct Config
 {
     std::string protocol;
     bool pipeline = true;
+    bool catchUp = true;
     unsigned batchSize = 100;
     unsigned inFlight = 400;
     unsigned clientThreads = 2;
@@ -23,6 +24,10 @@ struct Config
     std::string fingerprint;
 
     unsigned count() const { return replicas.size(); }
+    unsigned quorum() const
+    {
+        return protocol == "shabdiz" ? count() - (count() - 1) / 3 : count();
+    }
     std::vector<unsigned> members() const;
     static Config load(std::string const& path);
 };

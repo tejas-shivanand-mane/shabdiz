@@ -1,5 +1,6 @@
 #pragma once
 #include "config.h"
+#include <set>
 
 struct Trial
 {
@@ -7,4 +8,4 @@ struct Trial
     double meanMs = 0;
 };
 
-Trial runWorkload(Config const& config);
+Trial runWorkload(Config const& config, std::set<unsigned> const& ready);

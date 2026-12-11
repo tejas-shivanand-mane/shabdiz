@@ -40,6 +40,8 @@ struct Network::Impl
     Handler* handler = nullptr;
     bool closing = false;
     bool reported = false;
+    bool active = false;
+    Clock::time_point quorumSince{};
     Clock::time_point started = Clock::now();
 
     Impl(Config const& cfg, unsigned id, std::string const& dir)
@@ -56,6 +58,8 @@ struct Network::Impl
 
     void accept();
     void connect(unsigned id);
+    void checkReady();
+    void notifyMissing();
     void checkTimer();
     void checkDrained();
 };
@@ -66,7 +70,7 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
     asio::ssl::stream<tcp::socket> stream;
     unsigned id = 0;
     unsigned expected;
-    bool identified = false;
+    bool identified = false, lost = false, overloaded = false;
     std::array<char, 4> header{};
     std::string body;
     std::deque<Frame> outgoing;
@@ -81,7 +85,7 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
         auto role = expected ? asio::ssl::stream_base::client : asio::ssl::stream_base::server;
         stream.async_handshake(role, [this, keep = shared_from_this()](asio::error_code ec) {
             if (ec)
-                throw std::runtime_error("TLS handshake failed: " + ec.message());
+                return disconnected(ec);
             Writer hello(Tag::Hello);
             hello.u32(net.self);
             hello.string(net.config.fingerprint);
@@ -109,17 +113,15 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
         if (!verified || !net.peers.emplace(id, shared_from_this()).second)
             throw std::runtime_error("Invalid certificate identity or duplicate peer");
         identified = true;
-        if (net.peers.size() == net.config.count())
-        {
-            if (net.listener.is_open())
-                net.listener.close();
-            net.handler->ready();
-        }
+        if (net.active)
+            net.notifyMissing();
+        else
+            net.checkReady();
     }
 
     void read()
     {
-        if (net.closing)
+        if (net.closing || lost)
             return;
         asio::async_read(stream, asio::buffer(header),
             [this, keep = shared_from_this()](asio::error_code ec, size_t) {
@@ -128,7 +130,7 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
                 Reader size({header.data(), header.size()});
                 auto length = size.u32();
                 if (length == 0 || length > maxFrame)
-                    throw std::runtime_error("Invalid incoming frame length");
+                    return disconnected(asio::error::message_size);
                 body.resize(length);
                 asio::async_read(stream, asio::buffer(body),
                     [this, keep](asio::error_code error, size_t) {
@@ -140,8 +142,19 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
                         else
                         {
                             auto tag = static_cast<Tag>(input.u8());
-                            net.handler->receive(id, tag, input);
-                            input.finish();
+                            if (net.self && id && tag != Tag::Consensus)
+                                return disconnected(asio::error::invalid_argument);
+                            try
+                            {
+                                net.handler->receive(id, tag, input);
+                                input.finish();
+                            }
+                            catch (FrameError const&)
+                            {
+                                if (!id || !net.self || net.config.protocol != "shabdiz")
+                                    throw;
+                                return disconnected(asio::error::invalid_argument);
+                            }
                         }
                         read();
                     });
@@ -150,16 +163,49 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
 
     void disconnected(asio::error_code ec)
     {
-        if (!net.closing && !(net.reported && identified && id != 0))
+        // Read and write completions may both observe the same failure.
+        if (lost)
+            return;
+        lost = true;
+        asio::error_code ignored;
+        stream.next_layer().close(ignored);
+        if (!identified)
+        {
+            if (expected && !net.closing)
+                net.connect(expected);
+            return;
+        }
+        net.peers.erase(id);
+        if (net.closing)
+            return net.checkDrained();
+        if (net.reported && id)
+            return;
+        if (!id || net.config.protocol != "shabdiz")
             throw std::runtime_error("Connection to peer " + std::to_string(id) +
                                      " ended: " + ec.message());
+        std::cerr << "Replica " << id << " disconnected: " << ec.message() << '\n';
+        if (net.active)
+            net.notifyMissing();
+        if (expected && net.self)
+            net.connect(expected);
     }
 
     void write(Frame frame)
     {
+        if (overloaded)
+            return;
         queuedBytes += frame->size();
         if (queuedBytes > 64 * 1024 * 1024)
-            throw std::runtime_error("Peer write queue exceeds 64 MiB");
+        {
+            if (!net.self || !id || net.config.protocol != "shabdiz")
+                throw std::runtime_error("Peer write queue exceeds 64 MiB");
+            // Defer removal until after broadcast finishes iterating the peers.
+            overloaded = true;
+            asio::post(net.io, [keep = shared_from_this()] {
+                keep->disconnected(asio::error::no_buffer_space);
+            });
+            return;
+        }
         outgoing.push_back(std::move(frame));
         if (outgoing.size() == 1)
             writeNext();
@@ -170,7 +216,9 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
         asio::async_write(stream, asio::buffer(*outgoing.front()),
             [this, keep = shared_from_this()](asio::error_code ec, size_t bytes) {
                 if (ec)
-                    throw std::runtime_error("Peer write failed: " + ec.message());
+                    return disconnected(ec);
+                if (lost)
+                    return;
                 queuedBytes -= bytes;
                 outgoing.pop_front();
                 if (!outgoing.empty())
@@ -198,6 +246,8 @@ Network::Impl::accept()
 void
 Network::Impl::connect(unsigned id)
 {
+    if (closing || peers.count(id))
+        return;
     auto link = std::make_shared<Link>(*this, id);
     auto const& endpoint = config.replicas.at(id - 1);
     tcp::endpoint target(asio::ip::make_address_v4(endpoint.ip), endpoint.port);
@@ -213,13 +263,45 @@ Network::Impl::connect(unsigned id)
 }
 
 void
+Network::Impl::notifyMissing()
+{
+    std::set<unsigned> missing;
+    for (unsigned id = 1; id <= config.count(); ++id)
+        if (id != self && !peers.count(id))
+            missing.insert(id);
+    handler->unavailable(missing);
+}
+
+void
+Network::Impl::checkReady()
+{
+    // Allow a short startup grace period for healthy peers. A single missing
+    // replica must not hold up a quorum. The trial coordinator is required.
+    auto now = Clock::now();
+    if ((self && !peers.count(0)) || peers.size() < config.quorum())
+    {
+        quorumSince = {};
+        return;
+    }
+    if (quorumSince == Clock::time_point{})
+        quorumSince = now;
+    if (peers.size() < config.count() && now - quorumSince < 2s)
+        return;
+    active = true;
+    handler->ready();
+    notifyMissing();
+}
+
+void
 Network::Impl::checkTimer()
 {
     timer.expires_after(50ms);
     timer.async_wait([this](asio::error_code ec) {
         if (ec || closing)
             return;
-        if (peers.size() == config.count())
+        if (!active)
+            checkReady();
+        if (active)
             handler->tick();
         else if (Clock::now() - started > 180s)
             throw std::runtime_error("Startup timed out waiting for replicas or client");
@@ -263,7 +345,10 @@ Network::run(Handler& handler)
 void
 Network::send(unsigned to, std::string const& data)
 {
-    impl->peers.at(to)->write(pack(data));
+    if (auto it = impl->peers.find(to); it != impl->peers.end())
+        it->second->write(pack(data));
+    else if (!to || impl->config.protocol != "shabdiz")
+        throw std::runtime_error("No connection to peer " + std::to_string(to));
 }
 
 void
