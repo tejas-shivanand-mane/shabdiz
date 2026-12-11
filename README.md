@@ -4,12 +4,25 @@ A standalone C++20 benchmark for Shabdiz and Forget-IT. Both protocols use
 the same transport, client, write workload, and measurements. One binary
 runs either a replica or the client. There is no Stellar Core build step.
 
-## Run locally
+## Run the local notebook
+
+Open [RunLocal.ipynb](RunLocal.ipynb) in Jupyter and choose **Run All**.
+Use a Python 3 kernel with pandas and Matplotlib and install the system packages
+listed below. The notebook builds the benchmark, launches all local processes
+and saves each trial, a paired comparison, and separate throughput and latency
+plots under `results/local-*/`. The first code cell controls the experiment.
+
+By default, four replicas run three pairs of Shabdiz trials at 200 and 400
+outstanding writes. Each pair tests the pipeline both off and on. A standalone
+copy of the notebook fetches a pinned revision of this repository on first use.
+Run from a checkout to benchmark your local changes.
+
+## Run from the command line
 
 On Ubuntu or Debian with a C++20 compiler and OpenSSL 3, run
 
 ```bash
-sudo apt install build-essential libasio-dev libssl-dev openssl python3
+sudo apt install build-essential git libasio-dev libssl-dev openssl python3
 git clone https://github.com/tejas-shivanand-mane/shabdiz.git
 cd shabdiz
 make -j4
