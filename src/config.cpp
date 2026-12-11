@@ -1,0 +1,91 @@
+#include "config.h"
+#include "wire.h"
+
+#include <arpa/inet.h>
+#include <fstream>
+#include <numeric>
+#include <set>
+#include <sstream>
+
+std::vector<unsigned>
+Config::members() const
+{
+    std::vector<unsigned> ids(count());
+    std::iota(ids.begin(), ids.end(), 1);
+    return ids;
+}
+
+Config
+Config::load(std::string const& path)
+{
+    std::ifstream file(path);
+    if (!file)
+        throw std::runtime_error("Cannot read " + path);
+    std::ostringstream contents;
+    contents << file.rdbuf();
+    Config config;
+    config.fingerprint = digest("bench-v1\n" + contents.str());
+    std::istringstream lines(contents.str());
+    std::set<std::string> settings;
+    std::set<std::pair<std::string, unsigned>> endpoints;
+    std::string line;
+    unsigned number = 0;
+    while (std::getline(lines, line))
+    {
+        ++number;
+        std::istringstream row(line.substr(0, line.find('#')));
+        std::string key, extra;
+        if (!(row >> key))
+            continue;
+        auto invalid = [&] {
+            throw std::runtime_error(path + " line " + std::to_string(number) +
+                                     " invalid or duplicate setting " + key);
+        };
+        if (key != "replica" && !settings.insert(key).second)
+            invalid();
+        if (key == "replica")
+        {
+            unsigned id, port;
+            std::string ip;
+            in_addr address{};
+            if (!(row >> id >> ip >> port) || id != config.count() + 1 ||
+                !port || port > 65535 || inet_pton(AF_INET, ip.c_str(), &address) != 1 ||
+                !endpoints.emplace(ip, port).second)
+                invalid();
+            config.replicas.push_back({ip, static_cast<uint16_t>(port)});
+        }
+        else if (key == "protocol")
+            row >> config.protocol;
+        else if (key == "pipeline")
+        {
+            std::string mode;
+            row >> mode;
+            if (mode != "on" && mode != "off")
+                invalid();
+            config.pipeline = mode == "on";
+        }
+        else if (key == "batch_size")
+            row >> config.batchSize;
+        else if (key == "in_flight")
+            row >> config.inFlight;
+        else if (key == "warmup_seconds")
+            row >> config.warmup;
+        else if (key == "seconds")
+            row >> config.seconds;
+        else
+            invalid();
+        if (!row || row >> extra)
+            invalid();
+    }
+    if (config.protocol != "shabdiz" && config.protocol != "forget_it")
+        throw std::runtime_error("Choose protocol shabdiz or forget_it");
+    if (config.count() < 4 || config.count() > 256 ||
+        (config.protocol == "forget_it" && config.count() % 3 != 1))
+        throw std::runtime_error("Use 4..256 replicas, with n=3f+1 for Forget-IT");
+    if (!config.batchSize || config.batchSize > 16384 || !config.inFlight ||
+        config.inFlight > 1000000 || config.inFlight % config.batchSize)
+        throw std::runtime_error("Use batch_size 1..16384 and in_flight a positive multiple up to 1000000");
+    if (!config.seconds || config.seconds > 86400 || config.warmup > 86400)
+        throw std::runtime_error("Use seconds 1..86400 and warmup_seconds 0..86400");
+    return config;
+}

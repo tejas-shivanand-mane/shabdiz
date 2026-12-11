@@ -1,0 +1,32 @@
+CXX ?= g++
+CPPFLAGS += -Isrc -DASIO_STANDALONE
+CXXFLAGS ?= -O2 -g0
+CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -pthread
+LDLIBS += -lssl -lcrypto -pthread
+OBJECTS = build/main.o build/config.o build/network.o build/replica.o build/client.o build/shabdiz.o build/forget_it.o
+
+.PHONY: all test clean
+all: build/bench
+
+build/bench: $(OBJECTS)
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+build/%.o: src/%.cpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+build/test_%: tests/%.cpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -MMD -MP $< -o $@
+
+build:
+	mkdir -p $@
+
+test: build/test_workload build/bench build/test_shabdiz build/test_forgetit
+	build/test_workload
+	build/test_shabdiz
+	build/test_forgetit
+	python3 tests/loopback.py
+
+clean:
+	rm -rf build
+
+-include build/*.d

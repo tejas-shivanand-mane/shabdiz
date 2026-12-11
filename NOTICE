@@ -1,0 +1,8 @@
+The consensus engines, Shabdiz timeout function and corresponding protocol
+tests in src/consensus/, tests/shabdiz.cpp and tests/forgetit.cpp are adapted
+from https://github.com/tejas-shivanand-mane/stellar-core at
+431cf4fc717754b52d97c3adb29d8e18f2f45bab (src/overlay and tests).
+Copyright 2014-2020 Stellar Development Foundation and contributors.
+The source repository distributes these files under Apache-2.0.
+See LICENSE-APACHE.txt. This port changes the namespace and include paths
+and replaces the timeout configuration dependency with its original defaults.
