@@ -19,6 +19,11 @@ The short defaults use one second of warmup and three seconds of measurement.
 For the research fork's 60-second local trial, set `WARMUP_SECONDS = 10`
 and `MEASURE_SECONDS = 50`.
 
+Set `CATCH_UP = False` to run Algorithm 1 without the optional reports.
+Set `CRASHES = ["1@2"]` to stop replica 1 after two client seconds in both
+Shabdiz modes. A nonempty crash schedule skips Forget-IT. Each trial checks
+the expected survivor count. A healthy run expects all configured replicas.
+
 Each `results/local-*/` folder contains trial configs, per-second client logs,
 `trials.csv`, `summary.csv`, `comparison.csv`, and separate throughput and
 latency figures in PNG and PDF. Set `REPLAY` to a folder to regenerate the
