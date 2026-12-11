@@ -6,16 +6,24 @@ runs either a replica or the client. There is no Stellar Core build step.
 
 ## Run the local notebook
 
-Open [RunLocal.ipynb](RunLocal.ipynb) in Jupyter and choose **Run All**.
-Use a Python 3 kernel with pandas and Matplotlib and install the system packages
-listed below. The notebook builds the benchmark, launches all local processes
-and saves each trial, a paired comparison, and separate throughput and latency
-plots under `results/local-*/`. The first code cell controls the experiment.
+Open [RunLocal.ipynb](RunLocal.ipynb) in Jupyter. Edit the settings at the
+top of the local experiment cell, then **run that cell**. It builds the
+benchmark, starts the replicas and client, and saves results. Use a Python 3
+kernel with pandas and Matplotlib and install the system packages listed
+below. A standalone notebook fetches a pinned revision of this repository
+on first use. In a checkout it builds the current source.
 
-By default, four replicas run three pairs of Shabdiz trials at 200 and 400
-outstanding writes. Each pair tests the pipeline both off and on. A standalone
-copy of the notebook fetches a pinned revision of this repository on first use.
-Run from a checkout to benchmark your local changes.
+The default sweep runs Shabdiz off, Shabdiz on and Forget-IT at 200 and 400
+outstanding writes on four replicas. The order rotates over three repeats.
+The short defaults use one second of warmup and three seconds of measurement.
+For the research fork's 60-second local trial, set `WARMUP_SECONDS = 10`
+and `MEASURE_SECONDS = 50`.
+
+Each `results/local-*/` folder contains trial configs, per-second client logs,
+`trials.csv`, `summary.csv`, `comparison.csv`, and separate throughput and
+latency figures in PNG and PDF. Set `REPLAY` to a folder to regenerate the
+analysis. Comparisons use matched repetitions and report the percent change
+in the mean of A relative to B and how often A had higher throughput.
 
 ## Run from the command line
 
@@ -53,23 +61,27 @@ Connections fail at startup if the file contents differ.
 | --- | --- |
 | `protocol shabdiz` | Choose `shabdiz` or `forget_it`. |
 | `pipeline on` | Shabdiz can propose on a prepared parent. With `off` the leader waits for local parent commit. Forget-IT ignores this setting. |
-| `batch_size 100` | Writes per batch, from 1 to 16,384. |
-| `in_flight 400` | Total outstanding writes across the client, a positive multiple of batch size up to 1,000,000. |
+| `batch_size 100` | Writes grouped by each replica. The serialized group must fit in 90,000 bytes. |
+| `in_flight 400` | Total window across all workers. Use at least one batch, up to 1,000,000 writes. |
+| `client_threads 2` | Worker count, from 1 to 256. The total window must divide evenly across these workers. |
 | `warmup_seconds 2` | Time to run before counting ACKs. Zero skips warmup. |
 | `seconds 10` | Measurement duration after warmup. |
-| `replica 1 127.0.0.1 9101` | Replica ID, local IPv4 address to bind and advertise, and TCP port. |
+| `replica 1 127.0.0.1 9101 12000` | Replica ID, IPv4 address, consensus port and client port. |
 
 Use consecutive replica IDs from 1, in order. Shabdiz accepts 4 to 256 replicas.
 Forget-IT requires `n = 3f + 1`, for example 4, 7, 16, 31, or 49.
 Add or remove replica lines to change the size. Each IP and port pair must be
-unique. The client needs no listening address.
+unique. If omitted, the client port is 12000 + ID − 1. The client needs no
+listening address.
 
 ## Run on GCP
 
 Use one VM per replica and one for the client. Build the same revision on
 each VM using the commands above, stopping after `make -j4`. The process
-listens on the configured **internal** IP. Allow the configured TCP ports
-between the trial VMs in the private network.
+listens on the configured **internal** IP. Allow the consensus port (9100
+in the example) between the VMs, including the client for control messages.
+The separate client port (12000) accepts the fork's plain TCP request
+format. Restrict it to the client VM on the private network.
 
 1. On your workstation, copy [gcp.conf](configs/gcp.conf) to
    `configs/cluster.conf`. Replace the sample IPs with the internal IPs of
@@ -113,38 +125,47 @@ between the trial VMs in the private network.
 
 For a different key location, pass the root directory as the last argument,
 for example `./build/bench configs/cluster.conf 2 /opt/bench-keys`. Replica 2
-then reads `/opt/bench-keys/2/`. Each pair uses one persistent mutually
-authenticated TLS 1.3 connection. The lower ID initiates it. The client
+then reads `/opt/bench-keys/2/`. Each pair uses a persistent mutually
+authenticated TLS 1.3 connection for consensus or experiment control. The lower ID initiates it. The client
 waits for every replica to report that all links are ready before sending work.
 
 ## Read the results
 
-One closed-loop client sends identical prebuilt batches to all replicas.
-Each write sets a 64-bit value at one of a million keys. The random seed is
-fixed. Each replica stages up to two batches of client input. Leaders rotate.
-Replica 1 sends an ACK after executing a batch, and each ACK frees one slot
-in the client's window.
+The workload comes from the [Stellar Core research fork](https://github.com/tejas-shivanand-mane/stellar-core/tree/431cf4fc717754b52d97c3adb29d8e18f2f45bab).
+One client process runs the fork's `shab_client` workers with `WORKLOAD_W`,
+zero inter-request delay and a per-worker window. With two workers and
+`in_flight 400`, each worker can have 200 requests outstanding.
 
-- `throughput_ops_sec` is the number of writes acknowledged in the measurement
-  window divided by its duration. `mean_latency_ms` measures from the start of
-  client fanout to that ACK. All writes in a batch share a timestamp.
-- `early_proposal_pct` is the percentage of proposals sent as Shabdiz fast
-  proposals before the leader committed the parent locally. This includes
-  warmup and drain. Replica 1 can acknowledge a batch while the next leader
-  still awaits its own commit. Forget-IT runs one instance at a time and
-  reports `pipeline: null`.
-- After the window, the client stops issuing work and drains outstanding
-  batches. Each replica checks the execution order and computes a rolling
-  SHA-256 digest of the executed batch contents. The client requires every
-  replica's final count and digest to match its input history before printing
-  results. `executed_batches` includes warmup and drain. `acked_ops` excludes both.
+1. Each worker sends one length-prefixed `requestId|transaction` frame per
+   write to every replica over a separate TCP connection. A request ID
+   identifies its ACK. A write ID determines its group and position.
+2. Each replica uses the fork's two-group window to order writes by ID
+   across connections. Leaders propose complete serialized groups. Replicas
+   apply the parsed writes to the same kind of string key/value map as the fork.
+3. Replica 1 returns individual 64-bit request IDs to the issuing sockets
+   after execution. Multiple ACK IDs may share a socket write. An operation
+   arriving after its group committed is acknowledged on arrival.
 
-This is a failure-free, in-memory research benchmark. A disconnected peer
-aborts a trial. The single ACK is a measurement point. It provides no
-Byzantine client finality guarantee. The harness does not implement durable
-restart, failure injection, or reads. Prebatching and the standalone transport
-change the workload, so compare runs made on this platform separately from
-the earlier Stellar Core measurements.
+- `acked_ops` counts individual ACK samples received during the measurement
+  window. `throughput_ops_sec` divides that count by the window duration.
+  Mean latency uses each request's own send and ACK timestamps. Per-second
+  `[CLIENT_SEC]` logs also report latency percentiles. The aggregate uses
+  unrounded samples.
+- `early_proposal_pct` covers the whole trial, including warmup and drain.
+  It counts Shabdiz fast proposals sent before the leader committed the
+  parent locally. Forget-IT reports `pipeline: null`.
+- `client_frames_per_replica` counts individual requests sent during the run.
+  Every replica must receive that many frames. `executed_ops` must match all
+  ACKs including warmup and drain and equal `executed_batches × batch_size`.
+  Every replica must report the same digest of its ordered execution history.
+  The supervisor waits for complete groups and reports the uncommitted tail
+  as `partial_ops`. It never adds padding requests.
+
+This benchmark covers failure-free, in-memory writes. The ACK source is a
+measurement point and provides no Byzantine client finality guarantee.
+The consensus adapter, TLS transport, event loop and logging differ from
+Stellar Core. Earlier versions of this repository sent whole binary batches
+from the client. Keep those results separate from individual-request runs.
 
 ## Code map
 
@@ -152,7 +173,8 @@ the earlier Stellar Core measurements.
 | --- | --- |
 | [main.cpp](src/main.cpp) and [config.cpp](src/config.cpp) | Select a process role and validate shared settings. |
 | [network.cpp](src/network.cpp) and [wire.h](src/wire.h) | Asio event loop, TLS connections, and length-prefixed binary frames. |
-| [client.cpp](src/client.cpp) and [workload.h](src/workload.h) | Generate batches, measure ACKs, and define write execution. |
+| [client.cpp](src/client.cpp) and [shab_client.cpp](src/stellar/shab_client.cpp) | Supervise a trial, send requests and measure ACKs. |
+| [ingress.cpp](src/ingress.cpp) and [stellar/](src/stellar) | Receive requests, assemble groups, parse and execute writes, and return ACK IDs. |
 | [replica.cpp](src/replica.cpp) | Stage inputs, apply ordered decisions, and report progress. |
 | [shabdiz.cpp](src/shabdiz.cpp) and [forget_it.cpp](src/forget_it.cpp) | Translate network messages and local inputs into protocol events. |
 | [consensus/](src/consensus) | Protocol rules and timers ported from the research fork. See [NOTICE](NOTICE) for the source revision. |
