@@ -6,3 +6,11 @@ Copyright 2014-2020 Stellar Development Foundation and contributors.
 The source repository distributes these files under Apache-2.0.
 See LICENSE-APACHE.txt. This port changes the namespace and include paths
 and replaces the timeout configuration dependency with its original defaults.
+
+The write workload and parts of the server adapter in src/stellar/,
+src/ingress.cpp, src/replica.cpp and src/forget_it.cpp are also derived from
+that revision (shab_client.cpp and src/overlay, including experiments/).
+Copyright 2026 Stellar Development Foundation and contributors.
+Changes include local include paths, the write-only configuration subset,
+portable network-order ACKs for Linux, standalone event loop and shutdown
+integration, deadline wakeups, and per-trial reporting and verification.

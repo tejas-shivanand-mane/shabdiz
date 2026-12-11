@@ -144,7 +144,7 @@ class Shabdiz final : public Protocol
                  },
                  [this](Block const& block) { blocks.emplace(block.hash, block); },
                  blockHash, [this](auto const& parent) { return nextBatch(parent); },
-                 [this](auto const& data) { return node.sequence(data) > 0; },
+                 [this](auto const& data) { return node.valid(data); },
                  false, false, node.config.pipeline)
     {
         engine.start();

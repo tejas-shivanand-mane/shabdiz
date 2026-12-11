@@ -24,7 +24,7 @@ Config::load(std::string const& path)
     std::ostringstream contents;
     contents << file.rdbuf();
     Config config;
-    config.fingerprint = digest("bench-v1\n" + contents.str());
+    config.fingerprint = digest("bench-v3\n" + contents.str());
     std::istringstream lines(contents.str());
     std::set<std::string> settings;
     std::set<std::pair<std::string, unsigned>> endpoints;
@@ -52,7 +52,20 @@ Config::load(std::string const& path)
                 !port || port > 65535 || inet_pton(AF_INET, ip.c_str(), &address) != 1 ||
                 !endpoints.emplace(ip, port).second)
                 invalid();
-            config.replicas.push_back({ip, static_cast<uint16_t>(port)});
+            // Old four-field configs use the corresponding port starting at 12000.
+            unsigned clientPort = 12000 + id - 1;
+            if (row >> extra)
+            {
+                std::istringstream number(extra);
+                if (!(number >> clientPort) || !number.eof())
+                    invalid();
+            }
+            else
+                row.clear();
+            if (!clientPort || clientPort > 65535 || !endpoints.emplace(ip, clientPort).second)
+                invalid();
+            config.replicas.push_back({ip, static_cast<uint16_t>(port),
+                                       static_cast<uint16_t>(clientPort)});
         }
         else if (key == "protocol")
             row >> config.protocol;
@@ -68,6 +81,8 @@ Config::load(std::string const& path)
             row >> config.batchSize;
         else if (key == "in_flight")
             row >> config.inFlight;
+        else if (key == "client_threads")
+            row >> config.clientThreads;
         else if (key == "warmup_seconds")
             row >> config.warmup;
         else if (key == "seconds")
@@ -82,9 +97,11 @@ Config::load(std::string const& path)
     if (config.count() < 4 || config.count() > 256 ||
         (config.protocol == "forget_it" && config.count() % 3 != 1))
         throw std::runtime_error("Use 4..256 replicas, with n=3f+1 for Forget-IT");
-    if (!config.batchSize || config.batchSize > 16384 || !config.inFlight ||
-        config.inFlight > 1000000 || config.inFlight % config.batchSize)
-        throw std::runtime_error("Use batch_size 1..16384 and in_flight a positive multiple up to 1000000");
+    if (!config.batchSize || config.inFlight < config.batchSize ||
+        config.inFlight > 1000000 || !config.clientThreads || config.clientThreads > 256 ||
+        config.inFlight % config.clientThreads)
+        throw std::runtime_error("Use a positive batch size, 1..256 client threads and in_flight "
+                                 "at least one batch, at most 1000000, divisible by client_threads");
     if (!config.seconds || config.seconds > 86400 || config.warmup > 86400)
         throw std::runtime_error("Use seconds 1..86400 and warmup_seconds 0..86400");
     return config;

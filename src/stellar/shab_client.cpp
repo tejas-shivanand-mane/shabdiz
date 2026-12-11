@@ -1,0 +1,559 @@
+// Adapted from stellar-core 431cf4f. See NOTICE for changes and license.
+#include <iostream>
+#include <string>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
+#include <map>
+#include <set>
+#include <vector>
+#include <algorithm>
+#include <numeric>
+#include <cstring>
+#include <cerrno>
+#include <charconv>
+#include <atomic>
+#include <memory>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
+#include <endian.h>
+#include <unistd.h>
+
+#include "stellar/CustomYCSBWorkload.h"
+#include "stellar/CustomProtocolTypes.h"
+
+#include "driver.h"
+
+namespace
+{
+// The original client has one process-wide write sequence. One trial runs per process.
+static int MAX_IN_FLIGHT;
+static int DURATION_SEC;
+static int SEND_INTERVAL_US = 0;
+static constexpr int TOTAL_REQUESTS = 0; // duration mode
+
+// If generateYCSBOp() uses shared/global RNG internally, protect it.
+// If you later confirm it is thread-safe and this becomes a bottleneck,
+// you can remove this mutex.
+static std::mutex g_workloadMutex;
+// Each process owns one residue class of write IDs. READs do not create
+// gaps in the deterministic server-side batches. ACK IDs stay socket-local.
+static uint64_t g_nextWrite = 0;
+static uint64_t g_clientIndex = 0;
+static uint64_t g_clientCount = 1;
+
+// ---- Serialization ----
+static std::string
+serializeRequest(uint64_t requestId, int workerId)
+{
+    uint64_t ts =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    CustomTransaction txn;
+
+    {
+        std::lock_guard<std::mutex> lock(g_workloadMutex);
+        txn.payload = stellar::experiment::generateYCSBOp();
+        txn.txnId = txn.payload.compare(0, 5, "READ ") == 0
+                        ? requestId
+                        : g_nextWrite++ * g_clientCount + g_clientIndex;
+    }
+
+    txn.timestamp = ts;
+    txn.sender = "client-" + std::to_string(workerId);
+
+    return std::to_string(requestId) + "|" + txn.serialize();
+}
+
+static void
+sleepBetweenRequests()
+{
+    if (SEND_INTERVAL_US > 0)
+    {
+        std::this_thread::sleep_for(
+            std::chrono::microseconds(SEND_INTERVAL_US));
+    }
+}
+
+static bool
+sendAll(int fd, const void* data, size_t len)
+{
+    const char* p = static_cast<const char*>(data);
+    size_t sent = 0;
+
+    while (sent < len)
+    {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+        {
+            return false;
+        }
+
+        sent += (size_t)n;
+    }
+
+    return true;
+}
+
+// ---- Stats ----
+struct Stats
+{
+    struct Sample
+    {
+        std::chrono::steady_clock::time_point ackTime;
+        int64_t latUs;
+    };
+
+    std::mutex mu;
+    std::vector<Sample> samples;
+
+    void record(int64_t latencyUs)
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        samples.push_back({std::chrono::steady_clock::now(), latencyUs});
+    }
+
+    void reportSecondWindow(
+        std::chrono::steady_clock::time_point runStart,
+        int secIndex)
+    {
+        auto windowStart = runStart + std::chrono::seconds(secIndex - 1);
+        auto windowEnd   = runStart + std::chrono::seconds(secIndex);
+
+        std::vector<int64_t> windowLatUs;
+
+        {
+            std::lock_guard<std::mutex> lock(mu);
+
+            for (auto const& s : samples)
+            {
+                if (s.ackTime >= windowStart && s.ackTime < windowEnd)
+                {
+                    windowLatUs.push_back(s.latUs);
+                }
+            }
+        }
+
+        if (windowLatUs.empty())
+        {
+            fprintf(stderr, "[CLIENT_SEC] sec=%d requests=0 throughput=0 "
+                   "avg_latency_ms=nan p50_latency_ms=nan "
+                   "p99_latency_ms=nan p999_latency_ms=nan\n",
+                   secIndex);
+            fflush(stderr);
+            return;
+        }
+
+        std::sort(windowLatUs.begin(), windowLatUs.end());
+
+        int n = (int)windowLatUs.size();
+
+        double meanMs =
+            std::accumulate(windowLatUs.begin(), windowLatUs.end(), 0LL)
+            / (double)n / 1000.0;
+
+        double p50Ms =
+            windowLatUs[n / 2] / 1000.0;
+
+        double p99Ms =
+            windowLatUs[std::min((int)(n * 0.99), n - 1)] / 1000.0;
+
+        double p999Ms =
+            windowLatUs[std::min((int)(n * 0.999), n - 1)] / 1000.0;
+
+        double throughput = (double)n; // one-second window
+
+        fprintf(stderr, "[CLIENT_SEC] sec=%d requests=%d throughput=%.0f "
+               "avg_latency_ms=%.3f p50_latency_ms=%.3f "
+               "p99_latency_ms=%.3f p999_latency_ms=%.3f\n",
+               secIndex,
+               n,
+               throughput,
+               meanMs,
+               p50Ms,
+               p99Ms,
+               p999Ms);
+
+        fflush(stderr);
+    }
+};
+
+struct SharedState
+{
+    std::string leaderIp;
+    int port;
+    std::vector<std::pair<std::string, int>> replicas;
+    std::set<size_t> plannedCrashes; // one-based replica numbers in failure trials
+    std::atomic<bool> failed{false};
+
+    std::chrono::steady_clock::time_point startTime;
+
+    Stats stats;
+
+    std::atomic<uint64_t> nextRequestId{0};
+    std::atomic<uint64_t> totalSent{0};
+    std::atomic<uint64_t> totalAcked{0};
+
+    std::atomic<bool> stopRequested{false};
+    std::atomic<unsigned> sendersDone{0};
+    // Registered before worker threads start. Wake workers on sibling socket failure.
+    std::vector<std::pair<std::mutex*, std::condition_variable*>> waiters;
+    void fail()
+    {
+        failed = true;
+        stop();
+    }
+    void stop()
+    {
+        stopRequested = true;
+        for (auto const& [mutex, waiter] : waiters)
+        {
+            std::lock_guard<std::mutex> lock(*mutex);
+            waiter->notify_all();
+        }
+    }
+};
+
+struct ClientWorker
+{
+    int workerId;
+    int fd = -1;
+    std::vector<int> replicaFds;
+
+    SharedState* shared = nullptr;
+
+    std::mutex mu;
+    std::condition_variable cv;
+
+    std::map<uint64_t, std::chrono::steady_clock::time_point> inFlight;
+
+    std::atomic<bool> done{false};
+
+    int connectToReplica(std::string const& ip, int port)
+    {
+        int socketFd = socket(AF_INET, SOCK_STREAM, 0);
+
+        if (socketFd < 0)
+        {
+            perror("socket");
+            return -1;
+        }
+
+        int noDelay = 1;
+        if (setsockopt(socketFd, IPPROTO_TCP, TCP_NODELAY,
+                       &noDelay, sizeof(noDelay)) < 0)
+        {
+            perror("setsockopt TCP_NODELAY");
+            close(socketFd);
+            return -1;
+        }
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port   = htons(port);
+
+        if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1)
+        {
+            fprintf(stderr, "Worker %d: invalid IP address: %s\n",
+                    workerId, ip.c_str());
+            close(socketFd);
+            return -1;
+        }
+
+        if (connect(socketFd, (sockaddr*)&addr, sizeof(addr)) < 0)
+        {
+            fprintf(stderr, "Worker %d: failed to connect to %s:%d\n",
+                    workerId, ip.c_str(), port);
+            close(socketFd);
+            return -1;
+        }
+
+        return socketFd;
+    }
+
+    bool reserveRequest(uint64_t& requestId)
+    {
+        if (DURATION_SEC > 0)
+        {
+            auto elapsed =
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - shared->startTime).count();
+
+            if (elapsed >= DURATION_SEC)
+            {
+                return false;
+            }
+
+            requestId = shared->nextRequestId.fetch_add(1);
+            return true;
+        }
+
+        requestId = shared->nextRequestId.fetch_add(1);
+
+        if (requestId >= (uint64_t)TOTAL_REQUESTS)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    bool sendRequest(uint64_t requestId)
+    {
+        std::string data = serializeRequest(requestId, workerId);
+        uint32_t lenNet = htonl((uint32_t)data.size());
+
+        auto sendTime = std::chrono::steady_clock::now();
+
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            inFlight[requestId] = sendTime;
+        }
+
+        // One serialized operation per frame, on every replica connection.
+        data.insert(0, reinterpret_cast<char const*>(&lenNet), sizeof(lenNet));
+        bool ok = sendAll(fd, data.data(), data.size());
+        for (size_t i = 0; ok && i < replicaFds.size(); ++i)
+        {
+            auto& replica = replicaFds[i];
+            if (replica < 0 || sendAll(replica, data.data(), data.size()))
+                continue;
+            if (shared->plannedCrashes.count(i + 2))
+            {
+                fprintf(stderr, "Worker %d lost scheduled crash replica %zu\n", workerId, i + 2);
+                close(replica);
+                replica = -1;
+            }
+            else
+                ok = false;
+        }
+
+        if (!ok)
+        {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                inFlight.erase(requestId);
+            }
+
+            shared->fail();
+            return false;
+        }
+
+        shared->totalSent.fetch_add(1);
+
+        return true;
+    }
+
+    void onAck(uint64_t requestId)
+    {
+        auto now = std::chrono::steady_clock::now();
+
+        {
+            std::lock_guard<std::mutex> lock(mu);
+
+            auto it = inFlight.find(requestId);
+
+            if (it != inFlight.end())
+            {
+                int64_t latUs =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        now - it->second).count();
+
+                shared->stats.record(latUs);
+                shared->totalAcked.fetch_add(1);
+
+                inFlight.erase(it);
+            }
+        }
+
+        cv.notify_one();
+    }
+
+    void run()
+    {
+        fd = connectToReplica(shared->leaderIp, shared->port);
+        for (auto const& [ip, port] : shared->replicas)
+        {
+            if (fd < 0)
+                break;
+            int replica = connectToReplica(ip, port);
+            if (replica < 0)
+                break;
+            replicaFds.push_back(replica);
+        }
+        if (fd < 0 || replicaFds.size() != shared->replicas.size())
+        {
+            shared->fail();
+            if (fd >= 0)
+                close(fd);
+            for (int replica : replicaFds)
+                close(replica);
+            return;
+        }
+
+        std::thread ackThread([this]() {
+            while (!done.load())
+            {
+                uint64_t ackNet = 0;
+
+                auto bytes = reinterpret_cast<char*>(&ackNet);
+                size_t received = 0;
+                while (received < sizeof(ackNet))
+                {
+                    auto n = recv(fd, bytes + received, sizeof(ackNet) - received,
+                                  MSG_WAITALL);
+                    if (n < 0 && errno == EINTR)
+                        continue;
+                    if (n <= 0)
+                        break;
+                    received += n;
+                }
+                if (received != sizeof(ackNet))
+                {
+                    if (!done.load())
+                    {
+                        shared->fail();
+                    }
+                    break;
+                }
+
+                onAck(be64toh(ackNet));
+            }
+        });
+
+        while (!shared->stopRequested.load())
+        {
+            uint64_t requestId = 0;
+
+            {
+                std::unique_lock<std::mutex> lock(mu);
+
+                // A full worker window can contain the final incomplete
+                // group. Wake at the send deadline even if no ACK is due.
+                auto deadline = shared->startTime + std::chrono::seconds(DURATION_SEC);
+                if (!cv.wait_until(lock, deadline, [this]() {
+                    return shared->stopRequested.load() ||
+                           (int)inFlight.size() < MAX_IN_FLIGHT;
+                }))
+                    break;
+
+                if (shared->stopRequested.load())
+                {
+                    break;
+                }
+            }
+
+            if (!reserveRequest(requestId))
+                break;
+
+            if (!sendRequest(requestId))
+            {
+                break;
+            }
+
+            sleepBetweenRequests();
+        }
+
+        ++shared->sendersDone;
+        // Wait for all ACKs for this worker.
+        {
+            std::unique_lock<std::mutex> lock(mu);
+
+            cv.wait(lock, [this]() {
+                return inFlight.empty() || shared->stopRequested.load();
+            });
+        }
+
+        done.store(true);
+
+        if (fd >= 0)
+        {
+            shutdown(fd, SHUT_RDWR);
+        }
+
+        for (int replica : replicaFds)
+            close(replica);
+        if (ackThread.joinable())
+        {
+            ackThread.join();
+        }
+
+        if (fd >= 0)
+        {
+            close(fd);
+            fd = -1;
+        }
+    }
+};
+
+} // namespace
+
+// Feed the fork's workers the same arguments as the local Stellar experiment.
+// Only the benchmark supervisor and reporting replace its CLI main().
+Trial
+runWorkload(Config const& config)
+{
+    using namespace std::chrono_literals;
+    SharedState shared;
+    shared.leaderIp = config.replicas.front().ip;
+    shared.port = config.replicas.front().clientPort;
+    for (size_t i = 1; i < config.count(); ++i)
+        shared.replicas.emplace_back(config.replicas[i].ip, config.replicas[i].clientPort);
+    MAX_IN_FLIGHT = config.inFlight / config.clientThreads;
+    DURATION_SEC = config.warmup + config.seconds;
+    std::vector<ClientWorker> workers(config.clientThreads);
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i < workers.size(); ++i)
+    {
+        workers[i].workerId = i;
+        workers[i].shared = &shared;
+        shared.waiters.emplace_back(&workers[i].mu, &workers[i].cv);
+    }
+    shared.startTime = std::chrono::steady_clock::now();
+    auto start = shared.startTime + std::chrono::seconds(config.warmup);
+    auto end = start + std::chrono::seconds(config.seconds);
+    for (auto& worker : workers)
+        threads.emplace_back(&ClientWorker::run, &worker);
+
+    // A timed run can end mid-group. Wait for every complete group, without
+    // padding the last one or waiting for ACKs it cannot receive.
+    int second = 1;
+    while (!shared.failed && std::chrono::steady_clock::now() < end + 15s)
+    {
+        if (second <= DURATION_SEC &&
+            std::chrono::steady_clock::now() >= shared.startTime + std::chrono::seconds(second))
+            shared.stats.reportSecondWindow(shared.startTime, second++);
+        if (shared.sendersDone == workers.size() &&
+            shared.totalAcked == shared.totalSent / config.batchSize * config.batchSize)
+            break;
+        std::this_thread::sleep_for(5ms);
+    }
+    shared.stop();
+    for (auto& t : threads)
+        t.join();
+
+    Trial trial{shared.totalSent.load(), shared.totalAcked.load()};
+    if (shared.failed || trial.acked != trial.sent / config.batchSize * config.batchSize)
+        throw std::runtime_error("Client failed or complete groups did not drain");
+
+    while (second <= DURATION_SEC)
+        shared.stats.reportSecondWindow(shared.startTime, second++);
+    // Same ACK-time window and weighting as RunGCP. Avoid rounding each second.
+    double latencyUs = 0;
+    for (auto const& sample : shared.stats.samples)
+        if (sample.ackTime >= start && sample.ackTime < end)
+        {
+            ++trial.measured;
+            latencyUs += sample.latUs;
+        }
+    if (!trial.measured)
+        throw std::runtime_error("No ACKs in measurement window");
+    trial.meanMs = latencyUs / (1000.0 * trial.measured);
+    return trial;
+}

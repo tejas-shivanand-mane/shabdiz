@@ -1,27 +1,52 @@
-#include "workload.h"
+#include "stellar/ClientOpWindow.h"
+#include "stellar/ExperimentBatch.h"
+#include "wire.h"
 #include <cassert>
 #include <iostream>
+#include <unordered_map>
+
+using namespace stellar::experiment;
 
 int
 main()
 {
-    std::mt19937_64 source(1), expected(1);
-    auto batch = workload::makeBatch(1, 100, source);
-    assert(workload::sequence(batch, 100) == 1);
-    std::vector<uint64_t> actual(workload::keyCount), reference(workload::keyCount);
-    workload::apply(batch, actual);
-    for (int i = 0; i < 100; ++i)
-    {
-        auto key = expected() % workload::keyCount;
-        reference.at(key) = expected();
-    }
-    assert(actual == reference);
+    ClientOpWindow window(2);
+    TransactionBatch batch;
+    auto submit = [&](unsigned id) {
+        std::string txn = std::to_string(id) + ":UPDATE user1 val" +
+                          std::to_string(id) + ":12345:client-0";
+        return window.insert(CustomTransaction::deserialize(txn), {100 + id, {}}, true);
+    };
+    // Workers may interleave. Groups and the operation order remain deterministic.
+    using Admission = ClientOpWindow::Admission;
+    assert(submit(1) == Admission::Buffered);
+    assert(submit(3) == Admission::Buffered);
+    assert(submit(2) == Admission::Ready);
+    assert(!window.take(batch));
+    assert(submit(0) == Admission::Ready);
+    assert(window.take(batch));
+    auto data = batch.serialize();
+    assert(clientOpGroup(data, 2) == 0);
+    assert(data == "0:UPDATE user1 val0:12345:client-0|1:UPDATE user1 val1:12345:client-0");
+    stellar::ExperimentBatchCache cache(stellar::BatchRules::Shabdiz, 2);
+    auto parsed = cache.get(data);
+    assert(parsed && parsed->size() == 2);
+    std::unordered_map<std::string, std::string> state;
+    stellar::applyExperimentBatch(*parsed, state);
+    assert(state.at("user1") == "val1");
+    assert(!cache.get("0:UPDATE k v:1:c|0:UPDATE k v:1:c"));
+    auto acks = window.finish(0);
+    assert(acks.size() == 2 && acks[0].batchId == 101 && acks[1].batchId == 100);
+    assert(submit(0) == Admission::Committed);
+    assert(window.take(batch) && clientOpGroup(batch.serialize(), 2) == 1);
+    assert(window.finish(1).size() == 2);
+    assert(!window.take(batch));
 
-    Writer data;
-    data.u32(0x12345678);
-    data.u64(0x0102030405060708);
-    data.string(std::string("x\0y", 3));
-    Reader input(data.bytes);
+    Writer frame;
+    frame.u32(0x12345678);
+    frame.u64(0x0102030405060708);
+    frame.string(std::string("x\0y", 3));
+    Reader input(frame.bytes);
     assert(input.take(4) == "\x12\x34\x56\x78");
     assert(input.u64() == 0x0102030405060708);
     assert(input.string() == std::string("x\0y", 3));
@@ -32,12 +57,5 @@ main()
         assert(false);
     }
     catch (std::runtime_error const&) {}
-    try
-    {
-        batch.pop_back();
-        workload::sequence(batch, 100);
-        assert(false);
-    }
-    catch (std::runtime_error const&) {}
-    std::cout << "Write execution and wire checks passed\n";
+    std::cout << "Individual writes, group ordering, ACK IDs and wire checks passed\n";
 }

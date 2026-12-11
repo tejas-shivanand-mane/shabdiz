@@ -29,7 +29,7 @@ class Network
     void run(Handler& handler);
     void send(unsigned to, std::string const& data);
     void broadcast(std::string const& data);
-    void pauseClient(bool paused);
+    void post(std::function<void()> callback);
     void allowPeerShutdown();
     void finish();
 };

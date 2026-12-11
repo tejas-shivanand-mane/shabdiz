@@ -7,7 +7,7 @@
 struct Endpoint
 {
     std::string ip;
-    uint16_t port;
+    uint16_t port, clientPort;
 };
 
 struct Config
@@ -16,6 +16,7 @@ struct Config
     bool pipeline = true;
     unsigned batchSize = 100;
     unsigned inFlight = 400;
+    unsigned clientThreads = 2;
     unsigned warmup = 2;
     unsigned seconds = 10;
     std::vector<Endpoint> replicas;

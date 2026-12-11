@@ -1,11 +1,10 @@
 #pragma once
 
-#include "network.h"
-#include <map>
-#include <optional>
+#include "ingress.h"
+#include "stellar/ExperimentBatch.h"
+#include <unordered_map>
 
-// A protocol obtains complete client inputs and reports ordered decisions.
-// Only the application owns the key/value state and sends client replies.
+// Protocols take complete server-side batches and return ordered decisions.
 struct Protocol
 {
     virtual ~Protocol() = default;
@@ -28,19 +27,23 @@ struct Replica : Network::Handler
     void receive(unsigned from, Tag tag, Reader& frame) override;
     void tick() override;
 
-    std::optional<std::string> input(uint64_t seq) const;
+    std::optional<std::string> input(uint64_t seq);
     void commit(std::string const& batch);
     uint64_t sequence(std::string const& batch) const;
+    bool valid(std::string const& batch);
 
   private:
     std::unique_ptr<Protocol> protocol;
     std::map<uint64_t, std::string> pending;
-    std::vector<uint64_t> values;
+    std::unordered_map<std::string, std::string> values;
+    stellar::ExperimentBatchCache cache;
     std::string history;
-    uint64_t received = 0;
-    std::optional<uint64_t> finalSequence;
+    uint64_t applied = 0;
+    std::optional<uint64_t> sent;
     bool resultSent = false;
+    Ingress ingress;
 
+    void stage();
     void reportIfFinished();
 };
 

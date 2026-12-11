@@ -67,8 +67,6 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
     unsigned id = 0;
     unsigned expected;
     bool identified = false;
-    bool paused = false;
-    bool reading = false;
     std::array<char, 4> header{};
     std::string body;
     std::deque<Frame> outgoing;
@@ -121,9 +119,8 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
 
     void read()
     {
-        if (paused || reading || net.closing)
+        if (net.closing)
             return;
-        reading = true;
         asio::async_read(stream, asio::buffer(header),
             [this, keep = shared_from_this()](asio::error_code ec, size_t) {
                 if (ec)
@@ -146,7 +143,6 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
                             net.handler->receive(id, tag, input);
                             input.finish();
                         }
-                        reading = false;
                         read();
                     });
             });
@@ -280,12 +276,9 @@ Network::broadcast(std::string const& data)
 }
 
 void
-Network::pauseClient(bool paused)
+Network::post(std::function<void()> callback)
 {
-    auto& client = impl->peers.at(0);
-    client->paused = paused;
-    if (!paused)
-        client->read();
+    asio::post(impl->io, std::move(callback));
 }
 
 // A faster replica may receive Stop before its peers do.

@@ -1,27 +1,20 @@
 #pragma once
 
+#include "driver.h"
 #include "network.h"
-#include <deque>
-#include <random>
 #include <set>
 
-// A closed-loop client. One timestamp covers all the writes in a batch.
+// TLS is used for setup and verification. The original workload driver
+// opens its own per-worker TCP connections for requests and ACKs.
 class Client final : public Network::Handler
 {
     Config const& config;
     Network& network;
-    std::mt19937_64 random{1};
     std::set<unsigned> readyNodes, results;
-    std::deque<Clock::time_point> outstanding;
+    Trial trial;
     std::string history;
-    Clock::time_point start, end, progress;
-    uint64_t sent = 0, acked = 0, measured = 0;
+    Clock::time_point progress;
     uint64_t proposals = 0, early = 0;
-    std::chrono::duration<double, std::milli> latency{};
-    bool draining = false;
-
-    void refill();
-    void acknowledge(uint64_t seq);
     void report() const;
 
   public:

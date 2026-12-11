@@ -1,5 +1,4 @@
 #include "client.h"
-#include "workload.h"
 #include <iomanip>
 #include <iostream>
 
@@ -14,68 +13,38 @@ Client::ready()
 }
 
 void
-Client::refill()
-{
-    while (outstanding.size() < config.inFlight / config.batchSize && Clock::now() < end)
-    {
-        auto batch = workload::makeBatch(++sent, config.batchSize, random);
-        history = digest(history + batch);
-        Writer frame(Tag::Batch);
-        frame.string(batch);
-        outstanding.push_back(Clock::now());
-        network.broadcast(frame.bytes);
-    }
-    if (outstanding.empty() && !draining)
-    {
-        draining = true;
-        Writer finish(Tag::Finish);
-        finish.u64(sent);
-        network.broadcast(finish.bytes);
-    }
-}
-
-void
-Client::acknowledge(uint64_t seq)
-{
-    auto now = Clock::now();
-    if (outstanding.empty() || seq != ++acked)
-        throw std::runtime_error("Unexpected acknowledgement");
-    if (now >= start && now < end)
-    {
-        ++measured;
-        latency += now - outstanding.front();
-    }
-    outstanding.pop_front();
-    progress = now;
-    refill();
-}
-
-void
 Client::receive(unsigned from, Tag tag, Reader& frame)
 {
     if (tag == Tag::Ready && readyNodes.insert(from).second)
     {
+        frame.finish();
         if (readyNodes.size() == config.count())
         {
+            trial = runWorkload(config);
             progress = Clock::now();
-            start = progress + std::chrono::seconds(config.warmup);
-            end = start + std::chrono::seconds(config.seconds);
-            refill();
+            Writer finish(Tag::Finish);
+            finish.u64(trial.sent);
+            network.broadcast(finish.bytes);
         }
     }
-    else if (tag == Tag::Ack && from == 1)
-        acknowledge(frame.u64());
-    else if (tag == Tag::Result && draining && results.insert(from).second)
+    else if (tag == Tag::Result && trial.acked && results.insert(from).second)
     {
-        if (frame.u64() != sent || frame.string() != history)
-            throw std::runtime_error("History mismatch at replica " + std::to_string(from));
+        auto received = frame.u64();
+        auto executed = frame.u64();
+        auto applied = frame.u64();
+        auto digest = frame.string();
+        if (history.empty())
+            history = digest;
+        if (received != trial.sent || applied != trial.acked ||
+            executed * config.batchSize != applied || digest.size() != SHA256_DIGEST_LENGTH ||
+            digest != history)
+            throw std::runtime_error("Request, execution or history mismatch at replica " +
+                                     std::to_string(from));
         proposals += frame.u64();
         early += frame.u64();
         frame.finish();
         if (results.size() == config.count())
         {
-            if (!measured)
-                throw std::runtime_error("No ACKs in measurement window");
             network.broadcast(Writer(Tag::Stop).bytes);
             network.finish();
             report();
@@ -88,15 +57,13 @@ Client::receive(unsigned from, Tag tag, Reader& frame)
 void
 Client::tick()
 {
-    auto limit = readyNodes.size() == config.count() ? 30s : 180s;
-    if (Clock::now() - progress > limit)
-        throw std::runtime_error("Timed out waiting for readiness, ACKs or final results");
+    if (Clock::now() - progress > (trial.acked ? 30s : 180s))
+        throw std::runtime_error("Timed out waiting for readiness or verification");
 }
 
 void
 Client::report() const
 {
-    auto ops = measured * config.batchSize;
     auto pipeline = config.protocol == "forget_it" ? "null" : config.pipeline ? "true" : "false";
     std::cout << std::fixed << std::setprecision(4)
               << "{\"protocol\":\"" << config.protocol << "\""
@@ -104,12 +71,18 @@ Client::report() const
               << ",\"replicas\":" << config.count()
               << ",\"batch_size\":" << config.batchSize
               << ",\"in_flight\":" << config.inFlight
+              << ",\"client_threads\":" << config.clientThreads
+              << ",\"in_flight_per_thread\":" << config.inFlight / config.clientThreads
               << ",\"warmup_seconds\":" << config.warmup
               << ",\"seconds\":" << config.seconds
-              << ",\"acked_ops\":" << ops
-              << ",\"throughput_ops_sec\":" << double(ops) / config.seconds
-              << ",\"mean_latency_ms\":" << latency.count() / measured
-              << ",\"executed_batches\":" << sent
+              << ",\"workload\":\"WORKLOAD_W\""
+              << ",\"client_frames_per_replica\":" << trial.sent
+              << ",\"executed_ops\":" << trial.acked
+              << ",\"partial_ops\":" << trial.sent - trial.acked
+              << ",\"acked_ops\":" << trial.measured
+              << ",\"throughput_ops_sec\":" << double(trial.measured) / config.seconds
+              << ",\"mean_latency_ms\":" << trial.meanMs
+              << ",\"executed_batches\":" << trial.acked / config.batchSize
               << ",\"proposals\":" << proposals
               << ",\"early_proposal_pct\":" << (proposals ? 100.0 * early / proposals : 0.0)
               << ",\"verified_replicas\":" << results.size() << "}\n";

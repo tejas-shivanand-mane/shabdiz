@@ -85,80 +85,119 @@ struct PeerValues
 
 class ForgetIT final : public Protocol
 {
+    struct Slot
+    {
+        std::unique_ptr<Engine> engine;
+        std::map<unsigned, PeerValues> peers;
+        std::vector<std::pair<unsigned, Message>> early;
+        std::optional<std::string> decision;
+    };
     Replica& node;
-    std::vector<unsigned> leaders;
-    std::vector<PeerValues> peers;
-    std::unique_ptr<Engine> engine;
-    using Packet = std::pair<unsigned, std::string>;
-    std::map<uint64_t, std::vector<Packet>> waiting;
+    std::map<uint64_t, Slot> slots;
+    std::vector<unsigned> members;
 
-    // Start one instance per batch. Rotate only after local execution.
-    void drive()
+    unsigned leader(uint64_t seq) const { return members.at((seq - 1) % members.size()); }
+
+    void start(uint64_t seq, Slot& slot, std::string const& data)
+    {
+        auto leaders = members;
+        std::rotate(leaders.begin(), leaders.begin() + (seq - 1) % leaders.size(), leaders.end());
+        slot.engine = std::make_unique<Engine>(node.self, leaders, data, nowMs(), 1000);
+        for (auto const& [from, msg] : slot.early)
+            slot.engine->receive(from, msg, nowMs());
+        slot.early.clear();
+    }
+
+    void flush(uint64_t seq, Slot& slot)
+    {
+        for (auto const& msg : slot.engine->takeOutgoing())
+        {
+            if (msg.kind == Engine::Prepare)
+                ++node.proposals;
+            for (auto id : members)
+                if (id != node.self)
+                    node.network.send(id, slot.peers[id].encode(seq, msg));
+        }
+        slot.decision = slot.engine->state().decision;
+    }
+
+    // A leader proposes only after local execution of the preceding batch.
+    // Followers can receive a full proposal ahead of their own client stream.
+    void advance()
     {
         for (;;)
         {
             auto seq = node.executed + 1;
-            if (!engine)
+            auto& slot = slots[seq];
+            if (!slot.engine && node.self == leader(seq))
             {
                 auto input = node.input(seq);
                 if (!input)
                     return;
-                engine = std::make_unique<Engine>(node.self, leaders, std::move(*input),
-                                                  nowMs(), 1000);
-                if (auto it = waiting.find(seq); it != waiting.end())
-                {
-                    for (auto const& [from, bytes] : it->second)
-                    {
-                        Reader frame(bytes);
-                        engine->receive(from, peers[from].decode(frame), nowMs());
-                    }
-                    waiting.erase(it);
-                }
+                if (!node.valid(*input))
+                    throw std::runtime_error("Invalid local Forget-IT group");
+                start(seq, slot, *input);
+                flush(seq, slot);
             }
-            for (auto const& msg : engine->takeOutgoing())
-            {
-                if (msg.kind == Engine::Prepare)
-                    ++node.proposals;
-                for (auto id : leaders)
-                    if (id != node.self)
-                        node.network.send(id, peers[id].encode(seq, msg));
-            }
-            if (!engine->state().decision)
+            if (!slot.decision)
                 return;
-            node.commit(*engine->state().decision);
-            engine.reset();
-            peers.assign(peers.size(), {});
-            std::rotate(leaders.begin(), leaders.begin() + 1, leaders.end());
+            node.commit(*slot.decision);
+            slots.erase(seq);
         }
     }
 
   public:
     explicit ForgetIT(Replica& replica)
-        : node(replica), leaders(node.config.members()), peers(leaders.size() + 1) {}
+        : node(replica), members(node.config.members()) {}
 
-    void inputAvailable() override { drive(); }
+    void inputAvailable() override { advance(); }
 
     void receive(unsigned from, Reader& frame) override
     {
         auto seq = frame.u64();
         if (seq <= node.executed)
-            frame.rest();
-        else if (!engine || seq != node.executed + 1)
-            waiting[seq].emplace_back(from, frame.rest());
-        else
         {
-            engine->receive(from, peers[from].decode(frame), nowMs());
-            drive();
+            frame.rest();
+            return;
         }
+        auto& slot = slots[seq];
+        auto msg = slot.peers[from].decode(frame);
+        for (auto const* value : {&msg.value, &msg.guard})
+        {
+            if (value->tag == Value::Data &&
+                (!slot.engine || value->data != slot.engine->state().input) &&
+                (!node.valid(value->data) || node.sequence(value->data) != seq))
+                throw std::runtime_error("Invalid Forget-IT value");
+        }
+        if (!slot.engine)
+        {
+            // Same startup evidence as the fork's ForgetIT.cpp.
+            bool proposal = msg.kind == Engine::Prepare && from == leader(seq) &&
+                            msg.guard.tag == Value::Bottom;
+            bool ingressVote = from == members.front() && node.self != leader(seq) &&
+                ((msg.kind == Engine::Vote1 && msg.guard.tag == Value::Bottom) ||
+                 (msg.kind == Engine::Vote2 && msg.guard.tag == Value::Safe));
+            if (msg.view != 1 || msg.value.tag != Value::Data || !(proposal || ingressVote))
+            {
+                slot.early.emplace_back(from, std::move(msg));
+                return;
+            }
+            start(seq, slot, msg.value.data);
+        }
+        slot.engine->receive(from, msg, nowMs());
+        flush(seq, slot);
+        advance();
     }
 
     void tick() override
     {
-        if (engine)
-        {
-            engine->tick(nowMs());
-            drive();
-        }
+        for (auto& [seq, slot] : slots)
+            if (slot.engine && !slot.decision)
+            {
+                slot.engine->tick(nowMs());
+                flush(seq, slot);
+            }
+        advance();
     }
 };
 }
