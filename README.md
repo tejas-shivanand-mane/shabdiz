@@ -25,10 +25,10 @@ For the research fork's 60-second local trial, set `WARMUP_SECONDS = 10`
 and `MEASURE_SECONDS = 50`.
 
 Set `CATCH_UP = False` to run Algorithm 1 without the optional reports.
-Set `CRASHES = ["1@2"]` to stop replica 1 after two client seconds in both
-Shabdiz modes and the enabled PBFT variants. For PBFT, allow enough time
-after the crash for a view change. Each trial checks the expected survivor
-count. A healthy run expects all configured replicas.
+In either cell, set `CRASHES = ["1@2"]` to stop replica 1 after two client
+seconds in every selected mode. The local runner checks the exact set of
+survivors and their execution histories. A healthy run expects all replicas.
+See [failure comparisons](#failure-comparisons) for longer experiments.
 
 Each `results/local-*/` folder contains trial configs, per-second client logs,
 `trials.csv`, `summary.csv`, `comparison.csv`, and separate throughput and
@@ -110,6 +110,64 @@ python3 scripts/local.py --protocol pbft_fixed
 python3 scripts/local.py --protocol pbft_rotating
 ```
 
+## Failure comparisons
+
+The experiment models **crash-stop** faults with a connected surviving
+quorum. For `f = floor((n-1)/3)`, the runner accepts up to `f` crashes.
+All protocols keep the same membership and quorum of `n-f`. The supervisor
+kills processes at the requested client seconds. It gives the replicas no
+advance notice of whom it will kill. Dropping a connection to a peer is a
+local suspicion. Each protocol still requires its own quorum evidence.
+
+Both notebook cells support these settings. For example, use ten replicas,
+400 outstanding writes, ten seconds of warmup, and 50 measured seconds with
+
+```python
+CRASHES = ["1@20", "2@30", "3@40"]
+SKIP_FAILED_LEADERS = True
+DELTA_MS = 1000
+PBFT_TIMEOUT_MS = 2000
+```
+
+Run a matched control with `SKIP_FAILED_LEADERS = False`. This disables
+disconnect hints to consensus in **every** mode. It keeps client ACK failover
+and the protocols' own timers. The equivalent CLI flag is
+`--skip-failed-leaders off`. To set the delay bound use `--delta-ms`.
+The experimental protocol timers have different multipliers. A common
+delay bound does not give identical timeout durations. Choose a bound
+that covers normal processing and network delay, document it, and leave
+time for multiple recovery rounds. The client gives complete batches up
+to 15 seconds to drain after the workload ends.
+
+| Mode | Response to a suspected leader | Timer without a hint |
+| --- | --- | --- |
+| Shabdiz | Issue an early Wish and collect a quorum before advancing | Initially about 2 seconds, increasing with confirmed view |
+| PBFT | Request a signed handoff to a view with an available primary | Configured initial timeout and exponential backoff |
+| Forget-IT | Trigger the current view's vote-2 and guarded echo path | Vote-2 at 3Δ and change at 4Δ |
+| Simple-IT | Raise a timeout flag if still eligible, then use reliable notification | 8Δ for optimistic RBC or 5Δ for Bracha |
+| TetraBFT | Request a view change for the first unresolved slot | 9Δ for that slot |
+
+The hints save timeout waits. They do not eliminate recovery messages.
+Report these runs as **disconnect-assisted** and keep the timer-only
+results separate. The local delay injector delays consensus frames only.
+TCP disconnects can reach replicas sooner than a delayed message.
+
+The main throughput and latency plots cover the measurement window,
+including outages. `post_crash.csv` reports throughput separately after
+the last scheduled kill. It excludes the one-second bucket immediately
+after that boundary because the supervisor acts on the client's completed
+second. It excludes warmup and includes subsequent seconds with zero ACKs.
+`post_crash_zero_seconds` counts these seconds per trial. Inspect the
+per-second logs for the transition itself. These buckets do not measure
+precise recovery latency. Retain failed trials and timeouts when reporting
+availability. A missing result cannot be treated as a successful run.
+
+For comparisons, keep the same loads, batch size, hardware, delays and
+crash schedule. Include a healthy control, vary which IDs fail and repeat
+each setting. Replica 1 is also the initial ACK source. A scheduled ID
+may be a leader in one protocol and a follower in another. Separate
+targeted leader failures from fixed-ID experiments in the analysis.
+
 ## PBFT
 
 Both modes process one sequence number at a time. They use the fork's
@@ -123,8 +181,9 @@ after collecting `q` signed commits for that batch.
 - **Rotating** (`pbft_rotating`) runs a certified view change after every
   batch, even without failures. The next primary collects a quorum of
   signed reports and broadcasts the new view. This work counts toward
-  the measured time. Rotation includes failed IDs, so a stopped primary
-  can cause another timeout each time its turn returns.
+  the measured time. With hints enabled, replicas jump past suspected
+  primaries when requesting the next view. Primary IDs remain fixed for
+  each view number. Only a certified new view completes the handoff.
 
 Both modes support up to `floor((n-1)/3)` crashes with a connected quorum.
 After a timeout, replicas change views and carry forward the highest
@@ -143,13 +202,27 @@ does not support a restart from disk. Replica logs report `new_views` and
 `recovered_decisions` at shutdown. The client records `pbft_timeout_ms` in
 the trial result for both PBFT modes.
 
+## Forget-IT
+
+The [Forget-IT](https://eprint.iacr.org/2026/355) engine runs one agreement
+instance per batch. If the first leader never proposes, a complete local
+batch lets a follower start the instance and its timers. Recovery preserves
+prior votes and guards. Each subsequent failed leader still requires
+the native echo certificates. The adapter retains 64 recent instances so
+a lagging replica can ask peers that have already decided to participate
+in the remaining view changes.
+
+The paper uses a minimum wait of 4Δ in its liveness argument. An early
+disconnect can accelerate both vote-2 and the change trigger here. Treat
+this as a benchmark variant. Use the timer-only setting to measure the
+original timer rules. The paper's timing proof does not automatically
+extend to the accelerated variant.
+
 ## TetraBFT and Simple-IT
 
-These implement the Stellar Core fork’s **fault-free multi-shot paths**.
-Both rotate leaders in replica ID order and use a voting quorum of
-`n - floor((n-1)/3)`. All replicas must stay connected for the benchmark.
-The fork has no view change or recovery for these two protocols. The runner
-rejects crash schedules for them. Their native overlap is always enabled.
+These extend the Stellar Core fork's healthy multi-shot paths with
+crash recovery. Both rotate leaders in replica ID order, with their
+native overlap enabled.
 
 - **TetraBFT** uses one digest vote per hash-linked block. Voting allows
   the next leader to propose. Voting for the child requires a notarized
@@ -157,12 +230,29 @@ rejects crash schedules for them. Their native overlap is always enabled.
   a real batch still needs descendants and another batch is unavailable,
   leaders can propose up to three empty descendants. They count toward
   `proposals` only. They never execute writes or generate client ACKs.
+  The recovery path adapts [Section 6.2](https://arxiv.org/abs/2405.02615)
+  to crash-stop tests. Replicas relay a change at `f+1` requests and
+  enter a view at `n-f`. They exchange combined suggest and proof reports
+  and check the proposed value against previous votes. The implementation
+  retains a notarized prefix and repairs the first unresolved slot, then
+  checks child links again. The paper's general procedure aborts and
+  reconsiders the affected suffix. The notebook labels
+  this variant **TetraBFT (adapted)** in failure plots. Its performance
+  cannot establish the cost or correctness of full Byzantine recovery.
 - **Simple-IT** uses non-speculative reliable broadcast. `simple_it` selects
   optimistic broadcast and `simple_it_bracha` selects Bracha broadcast.
   The proposal identifies its parent by round. Votes carry a digest and
   COMMIT identifies only the round. Once a replica delivers a proposal
   with a safe parent and sends COMMIT, it can start the next round. A
-  decided child delivers the safe prefix in order.
+  decided child delivers the safe prefix in order. Following
+  [Figures 2 and 4](https://arxiv.org/abs/2606.14404), a replica cannot
+  both time out and vote to commit in a round. Reliable notification
+  requires `n-f` timeout votes or `f+1` accepts to send an accept and
+  `2f+1` accepts to disable the round. An intervening round can be
+  skipped only after it is disabled. A timeout can trigger retransmission
+  of a missing proposal body. An empty child may finish a pending parent
+  without adding client writes. To avoid idle traffic, this benchmark
+  normally waits for a complete batch before proposing.
 
 Both retain recent rounds for late messages and limit lookahead to 64
 rounds. They use the same individual client requests and two-group input
@@ -178,6 +268,8 @@ Connections fail at startup if the file contents differ.
 | --- | --- |
 | `protocol shabdiz` | Choose `shabdiz`, `forget_it`, `tetrabft`, `simple_it`, `simple_it_bracha`, `pbft_fixed` or `pbft_rotating`. |
 | `pbft_timeout_ms 2000` | Initial PBFT view timeout in milliseconds, from 1 to 600,000. |
+| `skip_failed_leaders on` | Allow disconnect hints to expedite consensus recovery. Set `off` for the timer-only control. |
+| `delta_ms 1000` | Delay bound Δ in milliseconds for Forget-IT, TetraBFT and Simple-IT, from 1 to 600,000. This setting does not inject delay. |
 | `pipeline on` | Shabdiz can propose on a prepared parent. With `off` the leader waits for local parent commit. Only Shabdiz uses this setting. |
 | `catch_up on` | Enable the paper’s Algorithm 2 for Shabdiz (default). Set `off` for Algorithm 1 alone. Independent of pipelining. |
 | `replica_delay_us 0` | Added one-way consensus delivery delay in whole microseconds, from 0 to 1,000,000. Omit for normal delivery. |
@@ -284,8 +376,8 @@ For a different key location, pass the root directory as the last argument,
 for example `./build/bench configs/cluster.conf 2 /opt/bench-keys`. Replica 2
 then reads `/opt/bench-keys/2/`. Each pair uses a persistent mutually
 authenticated TLS 1.3 connection for consensus or experiment control. The lower ID initiates it. The client
-prefers all replicas. Shabdiz and PBFT permit startup with a quorum after a
-two-second grace period at each readiness stage. The other protocols require all replicas.
+prefers all replicas. All modes permit startup with a quorum after a
+two-second grace period at each readiness stage.
 
 ## Read the results
 
@@ -303,12 +395,12 @@ zero inter-request delay and a per-worker window. With two workers and
 3. Replica 1 returns individual 64-bit request IDs to the issuing sockets
    after execution. Multiple ACK IDs may share a socket write. An operation
    arriving after its group committed is acknowledged on arrival.
-   If the response replica crashes, each Shabdiz or PBFT worker switches to the
+   If the response replica crashes, each worker switches to the
    lowest live ID. It registers outstanding request and write IDs on the
    replacement connection so that executed requests can be acknowledged
    immediately and pending ones upon execution. This control frame does
    not replay any transaction. Worker socket waits are bounded at six seconds
-   in Shabdiz and PBFT to handle silent endpoints.
+   to handle silent endpoints.
 
 - `acked_ops` counts individual ACK samples received during the measurement
   window. `throughput_ops_sec` divides that count by the window duration.
@@ -351,6 +443,7 @@ from the client. Keep those results separate from individual-request runs.
 | [ingress.cpp](src/ingress.cpp) and [stellar/](src/stellar) | Receive requests, assemble groups, parse and execute writes, and return ACK IDs. |
 | [replica.cpp](src/replica.cpp) | Stage inputs, apply ordered decisions, and report progress. |
 | [shabdiz.cpp](src/shabdiz.cpp) and [forget_it.cpp](src/forget_it.cpp) | Translate network messages and local inputs into protocol events. |
-| [multishot.h](src/multishot.h) | TetraBFT block voting, Simple-IT round progression, wire messages and ordered finalization. |
+| [TetraBFT.h](src/consensus/TetraBFT.h) and [TetraEvidence.h](src/consensus/TetraEvidence.h) | TetraBFT block voting and recovery evidence. |
+| [SimpleIT.h](src/consensus/SimpleIT.h) | Simple-IT round progression, reliable notification and ordered delivery. |
 | [pbft.cpp](src/pbft.cpp) and [PBFT.h](src/consensus/PBFT.h) | PBFT adapter, signed voting, primary changes and decision recovery. |
 | [consensus/](src/consensus) | Protocol rules and timers ported from the research fork. See [NOTICE](NOTICE) for the source revision. |
