@@ -7,13 +7,13 @@ runs either a replica or the client. There is no Stellar Core build step.
 ## Run the local notebook
 
 Open [RunLocal.ipynb](RunLocal.ipynb) in Jupyter. Edit the settings at the
-top of the local experiment cell, then **run that cell**. It builds the
+top of either experiment cell, then **run that cell**. It builds the
 benchmark, starts the replicas and client, and saves results. Use a Python 3
 kernel with pandas and Matplotlib and install the system packages listed
 below. A standalone notebook fetches a pinned revision of this repository
 on first use. In a checkout it builds the current source.
 
-The default sweep runs Shabdiz off, Shabdiz on and Forget-IT at 200 and 400
+The first cell runs Shabdiz off, Shabdiz on and Forget-IT at 200 and 400
 outstanding writes on four replicas. The order rotates over three repeats.
 The short defaults use one second of warmup and three seconds of measurement.
 For the research fork's 60-second local trial, set `WARMUP_SECONDS = 10`
@@ -29,6 +29,34 @@ Each `results/local-*/` folder contains trial configs, per-second client logs,
 latency figures in PNG and PDF. Set `REPLAY` to a folder to regenerate the
 analysis. Comparisons use matched repetitions and report the percent change
 in the mean of A relative to B and how often A had higher throughput.
+
+## Vary the delay between replicas
+
+Run the second code cell in [RunLocal.ipynb](RunLocal.ipynb) independently.
+It tests both Shabdiz pipeline settings and Forget-IT with four replicas,
+two client workers, up to 400 outstanding individual writes, and batches
+of 100. Algorithm 2 is off. The default sweep adds 0, 0.5, 1, 5, 10 and
+25 ms one way, with one second of warmup and three seconds of measurement
+per trial. Three repetitions give 54 trials. Each mode runs first once per
+delay and the sweep reverses direction on alternating repetitions.
+For a one-batch control at 10 ms, use `LOADS = [100]` and `DELAYS_MS = [10]`.
+
+The receiver timestamps each complete replica consensus frame after TLS.
+It schedules delivery for that timestamp plus the configured delay, keeps
+reading subsequent frames, and preserves order per connection. The delay
+applies once per remote message. Local votes, client writes, acknowledgments
+and trial controls bypass it. This local experiment isolates delivery delay.
+It does not emulate bandwidth, asymmetric paths, congestion or WAN TCP.
+
+Each `results/delay-*/` directory holds raw trials, logs, configs, per-mode
+means and sample standard deviations, matched comparisons, an overview and plots. Set
+`REPLAY` to that folder to regenerate the analysis. Compare Shabdiz on
+with Shabdiz off to isolate pipelining. The comparison with Forget-IT also
+includes protocol and implementation differences. The recorded
+`mean_injected_us` is the average time a delayed frame spent waiting for
+delivery, including timer scheduling overhead. It excludes socket transit
+and is zero on the direct path. Delay and early-proposal diagnostics cover
+the full trial, while throughput and ACK latency cover the measurement window.
 
 ## Run from the command line
 
@@ -78,6 +106,7 @@ Connections fail at startup if the file contents differ.
 | `protocol shabdiz` | Choose `shabdiz` or `forget_it`. |
 | `pipeline on` | Shabdiz can propose on a prepared parent. With `off` the leader waits for local parent commit. Forget-IT ignores this setting. |
 | `catch_up on` | Enable the paper’s Algorithm 2 for Shabdiz (default). Set `off` for Algorithm 1 alone. Independent of pipelining. |
+| `replica_delay_us 0` | Added one-way consensus delivery delay in whole microseconds, from 0 to 1,000,000. Omit for normal delivery. |
 | `batch_size 100` | Writes grouped by each replica. The serialized group must fit in 90,000 bytes. |
 | `in_flight 400` | Total window across all workers. Use at least one batch, up to 1,000,000 writes. |
 | `client_threads 2` | Worker count, from 1 to 256. The total window must divide evenly across these workers. |
