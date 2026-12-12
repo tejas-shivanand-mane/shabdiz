@@ -1,6 +1,6 @@
 # Shabdiz
 
-A standalone C++20 benchmark for Shabdiz, Forget-IT, TetraBFT and Simple-IT.
+A standalone C++20 benchmark for Shabdiz, Forget-IT, TetraBFT, Simple-IT and PBFT.
 They share a transport, client, write workload and measurements. One binary
 runs either a replica or the client. There is no Stellar Core build step.
 
@@ -13,20 +13,22 @@ kernel with pandas and Matplotlib and install the system packages listed
 below. A standalone notebook fetches a pinned revision of this repository
 on first use. In a checkout it builds the current source.
 
-The first cell compares Shabdiz off, Shabdiz on, Forget-IT, TetraBFT and
-Simple-IT at 200 and 400 outstanding writes on four replicas. The order
-rotates over three repeats, for 30 trials. In either cell, use the
+The first cell compares Shabdiz off, Shabdiz on, Forget-IT, TetraBFT,
+Simple-IT and both PBFT variants at 200 and 400 outstanding writes on four
+replicas. The order rotates over three repeats, for 42 trials. In either cell, use the
 `INCLUDE_*` flags to select baselines. Set `INCLUDE_SIMPLE_IT_BRACHA = True`
 to add Simple-IT with Bracha reliable broadcast. Set `INCLUDE_FORGET_IT`,
-`INCLUDE_TETRABFT` or `INCLUDE_SIMPLE_IT` to `False` to omit a baseline.
+`INCLUDE_TETRABFT`, `INCLUDE_SIMPLE_IT`, `INCLUDE_PBFT_FIXED` or
+`INCLUDE_PBFT_ROTATING` to `False` to omit a baseline.
 The short defaults use one second of warmup and three seconds of measurement.
 For the research fork's 60-second local trial, set `WARMUP_SECONDS = 10`
 and `MEASURE_SECONDS = 50`.
 
 Set `CATCH_UP = False` to run Algorithm 1 without the optional reports.
 Set `CRASHES = ["1@2"]` to stop replica 1 after two client seconds in both
-Shabdiz modes. Crash trials run Shabdiz alone. Each trial checks
-the expected survivor count. A healthy run expects all configured replicas.
+Shabdiz modes and the enabled PBFT variants. For PBFT, allow enough time
+after the crash for a view change. Each trial checks the expected survivor
+count. A healthy run expects all configured replicas.
 
 Each `results/local-*/` folder contains trial configs, per-second client logs,
 `trials.csv`, `summary.csv`, `comparison.csv`, and separate throughput and
@@ -37,11 +39,11 @@ in the mean of A relative to B and how often A had higher throughput.
 ## Vary the delay between replicas
 
 Run the second code cell in [RunLocal.ipynb](RunLocal.ipynb) independently.
-It tests the same five modes by default, with four replicas,
+It tests the same seven modes by default, with four replicas,
 two client workers, up to 400 outstanding individual writes, and batches
 of 100. Algorithm 2 is off. The default sweep adds 0, 0.5, 1, 5, 10 and
 25 ms one way, with one second of warmup and three seconds of measurement
-per trial. Three repetitions give 90 trials. The starting protocol rotates
+per trial. Three repetitions give 126 trials. The starting protocol rotates
 and the sweep reverses direction on alternating repetitions.
 For a one-batch control at 10 ms, use `LOADS = [100]` and `DELAYS_MS = [10]`.
 
@@ -104,7 +106,42 @@ python3 scripts/local.py --protocol forget_it
 python3 scripts/local.py --protocol tetrabft
 python3 scripts/local.py --protocol simple_it
 python3 scripts/local.py --protocol simple_it_bracha
+python3 scripts/local.py --protocol pbft_fixed
+python3 scripts/local.py --protocol pbft_rotating
 ```
+
+## PBFT
+
+Both modes process one sequence number at a time. They use the fork's
+Ed25519 signatures in addition to the shared TLS transport. For a quorum
+of `q = n - floor((n-1)/3)`, the primary's signed proposal and `q-1` distinct
+backup prepares form a prepared certificate. A prepared replica executes
+after collecting `q` signed commits for that batch.
+
+- **Fixed** (`pbft_fixed`, also accepted as `pbft`) starts at replica 1 and
+  keeps the primary across batches until a view change.
+- **Rotating** (`pbft_rotating`) runs a certified view change after every
+  batch, even without failures. The next primary collects a quorum of
+  signed reports and broadcasts the new view. This work counts toward
+  the measured time. Rotation includes failed IDs, so a stopped primary
+  can cause another timeout each time its turn returns.
+
+Both modes support up to `floor((n-1)/3)` crashes with a connected quorum.
+After a timeout, replicas change views and carry forward the highest
+prepared value in the new view's evidence, if any. The initial timeout
+is 2,000 ms and backs off on repeated failures. Set `PBFT_TIMEOUT_MS` in
+either notebook cell or use the CLI. For a short local failover test, run
+
+```bash
+python3 scripts/local.py --protocol pbft_fixed --pbft-timeout-ms 200 --crash 1@4
+```
+
+Keep the timeout above normal consensus and handoff times. Each replica
+retains the last 1,000 decisions and commit certificates in memory. A
+lagging replica can request and verify missing decisions in order. This
+does not support a restart from disk. Replica logs report `new_views` and
+`recovered_decisions` at shutdown. The client records `pbft_timeout_ms` in
+the trial result for both PBFT modes.
 
 ## TetraBFT and Simple-IT
 
@@ -139,7 +176,8 @@ Connections fail at startup if the file contents differ.
 
 | Setting | Meaning |
 | --- | --- |
-| `protocol shabdiz` | Choose `shabdiz`, `forget_it`, `tetrabft`, `simple_it` or `simple_it_bracha`. |
+| `protocol shabdiz` | Choose `shabdiz`, `forget_it`, `tetrabft`, `simple_it`, `simple_it_bracha`, `pbft_fixed` or `pbft_rotating`. |
+| `pbft_timeout_ms 2000` | Initial PBFT view timeout in milliseconds, from 1 to 600,000. |
 | `pipeline on` | Shabdiz can propose on a prepared parent. With `off` the leader waits for local parent commit. Only Shabdiz uses this setting. |
 | `catch_up on` | Enable the paper’s Algorithm 2 for Shabdiz (default). Set `off` for Algorithm 1 alone. Independent of pipelining. |
 | `replica_delay_us 0` | Added one-way consensus delivery delay in whole microseconds, from 0 to 1,000,000. Omit for normal delivery. |
@@ -150,7 +188,7 @@ Connections fail at startup if the file contents differ.
 | `seconds 10` | Measurement duration after warmup. |
 | `replica 1 127.0.0.1 9101 12000` | Replica ID, IPv4 address, consensus port and client port. |
 
-Use consecutive replica IDs from 1, in order. Shabdiz, TetraBFT and Simple-IT accept 4 to 256 replicas.
+Use consecutive replica IDs from 1, in order. Shabdiz, TetraBFT, Simple-IT and PBFT accept 4 to 256 replicas.
 Forget-IT requires `n = 3f + 1`, for example 4, 7, 16, 31, or 49.
 Add or remove replica lines to change the size. Each IP and port pair must be
 unique. If omitted, the client port is 12000 + ID − 1. The client needs no
@@ -212,8 +250,12 @@ format. Restrict it to the client VM on the private network.
 2. Distribute the same config to every VM and copy **only** `keys/ID/` to
    its owner. ID 0 belongs to the client.
    Each folder contains its private key, its certificate and a bundle of
-   public certificates for the cluster. The same keys can be reused across
-   runs with the same members. Use a fresh key directory if membership changes.
+   public certificates for the cluster. Each replica also gets its own
+   `pbft-key.pem` and the ordered roster `pbft-public.pem`. Older TLS-only
+   folders need a fresh key set for PBFT. The local runner creates keys
+   automatically. For manual PBFT trials, use fresh keys or add a unique
+   trial comment to the shared config to distinguish signed votes across
+   runs. Generate new keys whenever the membership changes.
 
    For example, from your workstation, set the VM name and zone and run the
    following for each ID, including 0. This assumes a checkout at `~/shabdiz`.
@@ -242,7 +284,7 @@ For a different key location, pass the root directory as the last argument,
 for example `./build/bench configs/cluster.conf 2 /opt/bench-keys`. Replica 2
 then reads `/opt/bench-keys/2/`. Each pair uses a persistent mutually
 authenticated TLS 1.3 connection for consensus or experiment control. The lower ID initiates it. The client
-prefers all replicas. Shabdiz permits startup with a quorum after a
+prefers all replicas. Shabdiz and PBFT permit startup with a quorum after a
 two-second grace period at each readiness stage. The other protocols require all replicas.
 
 ## Read the results
@@ -261,12 +303,12 @@ zero inter-request delay and a per-worker window. With two workers and
 3. Replica 1 returns individual 64-bit request IDs to the issuing sockets
    after execution. Multiple ACK IDs may share a socket write. An operation
    arriving after its group committed is acknowledged on arrival.
-   If the response replica crashes, each Shabdiz worker switches to the
+   If the response replica crashes, each Shabdiz or PBFT worker switches to the
    lowest live ID. It registers outstanding request and write IDs on the
    replacement connection so that executed requests can be acknowledged
    immediately and pending ones upon execution. This control frame does
    not replay any transaction. Worker socket waits are bounded at six seconds
-   in Shabdiz to handle silent endpoints.
+   in Shabdiz and PBFT to handle silent endpoints.
 
 - `acked_ops` counts individual ACK samples received during the measurement
   window. `throughput_ops_sec` divides that count by the window duration.
@@ -310,4 +352,5 @@ from the client. Keep those results separate from individual-request runs.
 | [replica.cpp](src/replica.cpp) | Stage inputs, apply ordered decisions, and report progress. |
 | [shabdiz.cpp](src/shabdiz.cpp) and [forget_it.cpp](src/forget_it.cpp) | Translate network messages and local inputs into protocol events. |
 | [multishot.h](src/multishot.h) | TetraBFT block voting, Simple-IT round progression, wire messages and ordered finalization. |
+| [pbft.cpp](src/pbft.cpp) and [PBFT.h](src/consensus/PBFT.h) | PBFT adapter, signed voting, primary changes and decision recovery. |
 | [consensus/](src/consensus) | Protocol rules and timers ported from the research fork. See [NOTICE](NOTICE) for the source revision. |
