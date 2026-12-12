@@ -65,7 +65,8 @@ def run(config, ids, keys, crashes, budget):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", nargs="?", type=Path, default=ROOT / "configs/local.conf")
-    parser.add_argument("--protocol", choices=["shabdiz", "forget_it"])
+    parser.add_argument("--protocol", choices=[
+        "shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha"])
     parser.add_argument("--pipeline", choices=["on", "off"])
     parser.add_argument("--catch-up", choices=["on", "off"])
     parser.add_argument("--in-flight", type=int)

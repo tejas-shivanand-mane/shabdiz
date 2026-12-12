@@ -63,6 +63,13 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
             assert result["early_proposal_pct"] == 0
     else:
         assert result["pipeline"] is None and result["catch_up"] is None
+    if protocol == "tetrabft":
+        # One batch in flight forces three empty descendants per real block.
+        assert result["proposals"] >= result["executed_batches"] + 3
+        if in_flight == 100:
+            assert result["proposals"] == 4 * result["executed_batches"]
+    if protocol.startswith("simple_it"):
+        assert result["proposals"] == result["executed_batches"]
     print(f"Verified {result['verified_replicas']}/{replicas} replicas, catch_up={result['catch_up']}, {protocol}, pipeline={result['pipeline']}, "
           f"{in_flight} outstanding writes")
 
@@ -78,8 +85,10 @@ with tempfile.TemporaryDirectory() as directory:
     run(path, 4, "shabdiz", "on", 400, "off", (1,))
     run(path, 7, "shabdiz", "off", 400, "on", (1, 2))
 
-    # Both protocols use the same delay on remote consensus deliveries.
-    for protocol in ("shabdiz", "forget_it"):
+    for protocol in ("tetrabft", "simple_it", "simple_it_bracha"):
+        run(path, 4, protocol, "off", 100)
+    # All protocols use the same delay on remote consensus deliveries.
+    for protocol in ("shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha"):
         run(path, 4, protocol, "on", 400, "off", delay_us=5000)
     valid = path.read_text()
     path.write_text(valid.replace("replica_delay_us 5000", "replica_delay_us -1"))

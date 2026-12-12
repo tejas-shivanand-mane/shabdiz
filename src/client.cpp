@@ -108,8 +108,8 @@ Client::tick()
 void
 Client::report() const
 {
-    auto pipeline = config.protocol == "forget_it" ? "null" : config.pipeline ? "true" : "false";
-    auto catchUp = config.protocol == "forget_it" ? "null" : config.catchUp ? "true" : "false";
+    auto pipeline = config.protocol != "shabdiz" ? "null" : config.pipeline ? "true" : "false";
+    auto catchUp = config.protocol != "shabdiz" ? "null" : config.catchUp ? "true" : "false";
     std::cout << std::fixed << std::setprecision(4)
               << "{\"protocol\":\"" << config.protocol << "\""
               << ",\"pipeline\":" << pipeline

@@ -18,15 +18,16 @@ build/%.o: src/%.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 build/test_%: tests/%.cpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -MMD -MP $< -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -MMD -MP $< $(LDLIBS) -o $@
 
 build:
 	mkdir -p $@
 
-test: build/test_workload build/bench build/test_shabdiz build/test_forgetit
+test: build/test_workload build/bench build/test_shabdiz build/test_forgetit build/test_multishot
 	build/test_workload
 	build/test_shabdiz
 	build/test_forgetit
+	build/test_multishot
 	python3 tests/loopback.py
 
 clean:

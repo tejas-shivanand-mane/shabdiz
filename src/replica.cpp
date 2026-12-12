@@ -1,4 +1,5 @@
 #include "replica.h"
+#include "multishot.h"
 
 using namespace stellar::experiment;
 
@@ -11,7 +12,12 @@ Replica::Replica(Config const& cfg, unsigned id, Network& transport)
           protocol->inputAvailable();
       })
 {
-    protocol = config.protocol == "shabdiz" ? makeShabdiz(*this) : makeForgetIT(*this);
+    if (config.protocol == "shabdiz")
+        protocol = makeShabdiz(*this);
+    else if (config.protocol == "forget_it")
+        protocol = makeForgetIT(*this);
+    else
+        protocol = std::make_unique<consensus::MultiShot<Replica>>(*this);
 }
 
 void

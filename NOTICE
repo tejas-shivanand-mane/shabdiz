@@ -17,3 +17,13 @@ Changes include local include paths, the write-only configuration subset,
 portable network-order ACKs for Linux, standalone event loop and shutdown
 integration, deadline wakeups, ACK failover after replica loss, and per-trial
 reporting and verification.
+
+The TetraBFT and Simple-IT adapter in src/multishot.h, the vote and reliable
+broadcast rules in src/consensus/NormalPathConsensus.h and tests/multishot.cpp
+are adapted from the same revision of the Stellar Core research fork.
+Sources include src/overlay/NormalPathConsensus.h, experiments/NormalPathProtocol.cpp,
+experiments/TetraBFT.cpp, experiments/SimpleIT.cpp and tests/tetrabft/.
+Copyright 2014 Stellar Development Foundation and contributors. Apache-2.0.
+The port replaces overlay identities and XDR messages with standalone replica
+IDs and frames, uses the shared benchmark input and execution paths, and tests
+the multi-shot behavior with simulated delivery and live loopback processes.
