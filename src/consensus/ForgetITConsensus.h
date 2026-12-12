@@ -512,6 +512,20 @@ template <class Node> class ForgetITConsensus
         record(sender, msg);
         process(now);
     }
+    // Expedite the same timeout path on a disconnect. Never replace a
+    // previous vote-2, bypass a guard or choose the next view locally.
+    void
+    suspectLeader(uint64_t now)
+    {
+        auto v = mState.view;
+        auto& current = mState.views.at(v);
+        if (!current.changing)
+        {
+            voteTwo(v, current.lock, current.guard);
+            current.changing = true;
+            process(now);
+        }
+    }
     void
     tick(uint64_t now)
     {

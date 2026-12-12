@@ -1,12 +1,20 @@
 // Port of the normal-path checks in stellar-core 431cf4f tests/tetrabft.
 // Run the actual multi-shot state machine and codec with shuffled delivery.
-#include "multishot.h"
+#include "consensus/TetraBFT.h"
+#include "consensus/SimpleIT.h"
 
 #include <cassert>
 #include <iostream>
 #include <random>
 
 using Simple = consensus::SimpleITNormal<unsigned, std::string>;
+
+struct FakeClock
+{
+    using time_point = Clock::time_point;
+    static inline time_point t{std::chrono::seconds(1)};
+    static time_point now() { return t; }
+};
 
 struct Node
 {
@@ -18,9 +26,15 @@ struct Node
         std::vector<std::string> frames;
         void broadcast(std::string const& frame) { frames.push_back(frame); }
     } network;
-    consensus::MultiShot<Node> protocol;
+    std::unique_ptr<Protocol> protocol;
 
-    Node(unsigned id, Config const& cfg) : self(id), config(cfg), protocol(*this) {}
+    Node(unsigned id, Config const& cfg) : self(id), config(cfg)
+    {
+        if (cfg.protocol == "tetrabft")
+            protocol = std::make_unique<consensus::TetraBFT<Node, FakeClock>>(*this);
+        else
+            protocol = std::make_unique<consensus::SimpleIT<Node, FakeClock>>(*this);
+    }
 
     // Stand in for the two-group window, with one number per real batch.
     std::optional<std::string> input(uint64_t seq)
@@ -42,7 +56,7 @@ struct Node
     {
         Reader frame(bytes);
         assert(frame.u8() == unsigned(Tag::Consensus));
-        protocol.receive(from, frame);
+        protocol->receive(from, frame);
         frame.finish();
     }
 };
@@ -117,7 +131,7 @@ void simulate(std::string const& name, unsigned n, unsigned seed, bool delayPare
         for (auto& node : nodes)
         {
             node->available = count;
-            node->protocol.inputAvailable();
+            node->protocol->inputAvailable();
             flush(*node);
         }
         drain();
@@ -150,7 +164,7 @@ void tetraChain()
     auto cfg = config("tetrabft", 4);
     Node one(1, cfg), two(2, cfg);
     one.available = two.available = 2;
-    one.protocol.inputAvailable();
+    one.protocol->inputAvailable();
     auto first = one.network.frames.at(0);
     auto vote = one.network.frames.at(1);
     two.receive(3, first); // wrong leader
@@ -244,8 +258,153 @@ void simpleThresholds()
     }
 }
 
+// Drop a proposal partway through fanout. Reorder and duplicate the rest,
+// stagger disconnect notifications, and repeat with only protocol timeouts.
+void crash(std::string const& name, unsigned n, unsigned seed, bool hints)
+{
+    struct Packet { unsigned from, to; std::string data; };
+    std::vector<Packet> queue;
+    std::vector<std::unique_ptr<Node>> nodes;
+    std::mt19937 rng(seed);
+    std::set<unsigned> dead;
+    auto cfg = config(name, n);
+    cfg.deltaMs = 10;
+    unsigned f = (n - 1) / 3;
+    for (unsigned i = 1; i <= n; ++i)
+    {
+        nodes.push_back(std::make_unique<Node>(i, cfg));
+        nodes.back()->available = 12;
+    }
+    auto flush = [&](Node& node) {
+        for (auto& frame : node.network.frames)
+        {
+            Reader in(frame);
+            in.u8();
+            auto kind = in.u8();
+            auto round = in.u64();
+            bool fail = !kind && round == 2 && dead.empty();
+            for (unsigned id = 1; id <= n; ++id)
+                if (id != node.self && !dead.count(id) && (!fail || id <= seed % (n + 1)))
+                    queue.push_back({node.self, id, frame});
+            if (fail)
+            {
+                for (unsigned j = 0; j < f; ++j)
+                    dead.insert(2 + j);
+                break;
+            }
+        }
+        node.network.frames.clear();
+    };
+    unsigned steps = 0;
+    auto drain = [&]() {
+        while (!queue.empty())
+        {
+            assert(++steps < 400000);
+            std::swap(queue[rng() % queue.size()], queue.back());
+            auto e = std::move(queue.back());
+            queue.pop_back();
+            if (dead.count(e.to))
+                continue;
+            auto& to = *nodes.at(e.to - 1);
+            to.receive(e.from, e.data);
+            if (rng() % 5 == 0)
+                to.receive(e.from, e.data);
+            flush(to);
+        }
+    };
+    for (auto& node : nodes)
+    {
+        node->protocol->inputAvailable();
+        flush(*node);
+    }
+    drain();
+    assert(dead.size() == f);
+    auto done = [&] {
+        for (auto& node : nodes)
+            if (!dead.count(node->self) && node->executed != node->available)
+                return false;
+        return true;
+    };
+    for (unsigned i = 0; i < 200 && !done(); ++i)
+    {
+        FakeClock::t += std::chrono::milliseconds(10);
+        for (auto& node : nodes)
+            if (!dead.count(node->self))
+            {
+                if (hints && i == node->self % 3)
+                    node->protocol->unavailable(dead);
+                node->protocol->tick();
+                flush(*node);
+            }
+        drain();
+    }
+    if (!done())
+    {
+        std::cerr << name << " n=" << n << " seed=" << seed << " hints=" << hints;
+        for (auto& node : nodes)
+            std::cerr << " " << node->executed;
+        std::cerr << "\n";
+    }
+    assert(done());
+}
+
+void evidence()
+{
+    using namespace consensus::tetra;
+    Reports reports;
+    Block a{"A", {}, {}}, b{"B", {}, {}};
+    for (unsigned id : {1, 2})
+    {
+        for (unsigned phase = 0; phase < 4; ++phase)
+            reports[id].record(phase, 1, a);
+    }
+    for (bool suggest : {false, true})
+    {
+        assert(!safe(reports, 2, 3, 1, "A", suggest)); // insufficient reports
+        reports[3] = {};
+        assert(safe(reports, 2, 3, 1, "A", suggest));
+        assert(!safe(reports, 2, 3, 1, "B", suggest)); // prior lock
+        reports.erase(3);
+    }
+    reports[3] = {};
+    reports[2].record(0, 2, b);
+    assert(reports[2].claims(0, 1, "A"));
+    assert(!reports[2].claims(0, 2, "A"));
+    assert(safe(reports, 3, 3, 1, "A", false));
+    assert(!safe(reports, 3, 3, 1, "B", false));
+
+    // Never sign both COMMIT and TIMEOUT for the same Simple-IT round.
+    Node n(4, config("simple_it_bracha", 4));
+    n.available = 1;
+    n.protocol->unavailable({1});
+    assert(n.network.frames.size() == 1);
+    Reader timeout(n.network.frames[0]);
+    timeout.u8();
+    assert(timeout.u8() == 7 && timeout.u64() == 1);
+    Node primary(1, config("simple_it_bracha", 4));
+    primary.available = 1;
+    primary.protocol->inputAvailable();
+    n.receive(1, primary.network.frames.at(0));
+    for (unsigned id : {1, 2, 3})
+    {
+        Writer ready(Tag::Consensus);
+        ready.u8(Simple::Ready);
+        ready.u64(1);
+        ready.string(digest("simple:1:0:1"));
+        n.receive(id, ready.bytes);
+    }
+    for (auto const& frame : n.network.frames)
+    {
+        Reader in(frame);
+        in.u8();
+        assert(in.u8() != Simple::Commit);
+    }
+    assert(!n.executed);
+}
+
 int main()
 {
+    evidence();
     tetraChain();
     simpleThresholds();
     for (std::string name : {"tetrabft", "simple_it", "simple_it_bracha"})
@@ -253,8 +412,12 @@ int main()
         for (unsigned n : {4, 7, 8, 16})
             for (unsigned seed = 0; seed < 8; ++seed)
                 simulate(name, n, seed, false);
+        for (auto n : {4, 7})
+            for (unsigned seed = 0; seed < 16; ++seed)
+                for (bool hints : {false, true})
+                    crash(name, n, seed, hints);
         if (name != "tetrabft")
             simulate(name, 4, 9, true);
     }
-    std::cout << "TetraBFT and Simple-IT passed 98 shuffled schedules and threshold checks\n";
+    std::cout << "TetraBFT and Simple-IT passed 98 healthy and 192 crash schedules plus threshold checks\n";
 }

@@ -1,5 +1,6 @@
 #include "replica.h"
-#include "multishot.h"
+#include "consensus/TetraBFT.h"
+#include "consensus/SimpleIT.h"
 
 using namespace stellar::experiment;
 
@@ -19,8 +20,10 @@ Replica::Replica(Config const& cfg, unsigned id, Network& transport, std::string
         protocol = makePBFT(*this, keyDir);
     else if (config.protocol == "forget_it")
         protocol = makeForgetIT(*this);
+    else if (config.protocol == "tetrabft")
+        protocol = std::make_unique<consensus::TetraBFT<Replica>>(*this);
     else
-        protocol = std::make_unique<consensus::MultiShot<Replica>>(*this);
+        protocol = std::make_unique<consensus::SimpleIT<Replica>>(*this);
 }
 
 void

@@ -64,7 +64,7 @@ struct PeerValues
             auto const& bytes = tag == senderValue ? received : sent;
             if (bytes.empty() || msg.view != 1 ||
                 (msg.kind != Engine::Vote1 && msg.kind != Engine::Vote2))
-                throw std::runtime_error("Invalid Forget-IT value reference");
+                throw FrameError("Invalid Forget-IT value reference");
             msg.value = Value::value(bytes);
         }
         else
@@ -96,13 +96,17 @@ class ForgetIT final : public Protocol
     std::map<uint64_t, Slot> slots;
     std::vector<unsigned> members;
 
+    std::set<unsigned> missing;
+    static constexpr uint64_t Window = 64;
+    uint64_t lastRequest = 0;
+
     unsigned leader(uint64_t seq) const { return members.at((seq - 1) % members.size()); }
 
-    void start(uint64_t seq, Slot& slot, std::string const& data)
+    void beginInstance(uint64_t seq, Slot& slot, std::string const& data)
     {
         auto leaders = members;
         std::rotate(leaders.begin(), leaders.begin() + (seq - 1) % leaders.size(), leaders.end());
-        slot.engine = std::make_unique<Engine>(node.self, leaders, data, nowMs(), 1000);
+        slot.engine = std::make_unique<Engine>(node.self, leaders, data, nowMs(), node.config.deltaMs);
         for (auto const& [from, msg] : slot.early)
             slot.engine->receive(from, msg, nowMs());
         slot.early.clear();
@@ -110,7 +114,15 @@ class ForgetIT final : public Protocol
 
     void flush(uint64_t seq, Slot& slot)
     {
-        for (auto const& msg : slot.engine->takeOutgoing())
+        auto& engine = *slot.engine;
+        while (missing.count(engine.leader(engine.state().view)))
+        {
+            auto view = engine.state().view;
+            engine.suspectLeader(nowMs());
+            if (engine.state().view == view)
+                break;
+        }
+        for (auto const& msg : engine.takeOutgoing())
         {
             if (msg.kind == Engine::Prepare)
                 ++node.proposals;
@@ -118,7 +130,8 @@ class ForgetIT final : public Protocol
                 if (id != node.self)
                     node.network.send(id, slot.peers[id].encode(seq, msg));
         }
-        slot.decision = slot.engine->state().decision;
+        if (!slot.decision)
+            slot.decision = engine.state().decision;
     }
 
     // A leader proposes only after local execution of the preceding batch.
@@ -129,20 +142,23 @@ class ForgetIT final : public Protocol
         {
             auto seq = node.executed + 1;
             auto& slot = slots[seq];
-            if (!slot.engine && node.self == leader(seq))
+            if (!slot.engine && (node.self == leader(seq) || missing.count(leader(seq))))
             {
                 auto input = node.input(seq);
                 if (!input)
                     return;
                 if (!node.valid(*input))
                     throw std::runtime_error("Invalid local Forget-IT group");
-                start(seq, slot, *input);
+                beginInstance(seq, slot, *input);
                 flush(seq, slot);
             }
             if (!slot.decision)
                 return;
             node.commit(*slot.decision);
-            slots.erase(seq);
+            // A peer may have missed the last vote from a crashed replica.
+            // Keep participating in recent instances on demand.
+            if (seq > Window)
+                slots.erase(seq - Window);
         }
     }
 
@@ -152,10 +168,35 @@ class ForgetIT final : public Protocol
 
     void inputAvailable() override { advance(); }
 
+    void unavailable(std::set<unsigned> const& suspects) override
+    {
+        missing = suspects;
+        auto seq = node.executed + 1;
+        auto& slot = slots[seq];
+        if (slot.engine)
+            flush(seq, slot);
+        advance();
+    }
+
     void receive(unsigned from, Reader& frame) override
     {
         auto seq = frame.u64();
-        if (seq <= node.executed)
+        if (!seq)
+        {
+            // A lagging peer asks us to keep the native timers running
+            // even when our own decision preceded a partial send.
+            auto request = frame.u64();
+            frame.finish();
+            auto it = slots.find(request);
+            if (request <= node.executed && it != slots.end() && it->second.engine)
+            {
+                it->second.engine->tick(nowMs());
+                flush(request, it->second);
+            }
+            return;
+        }
+        if ((seq <= node.executed && !slots.count(seq)) ||
+            (seq > node.executed && seq - node.executed > Window))
         {
             frame.rest();
             return;
@@ -167,7 +208,7 @@ class ForgetIT final : public Protocol
             if (value->tag == Value::Data &&
                 (!slot.engine || value->data != slot.engine->state().input) &&
                 (!node.valid(value->data) || node.sequence(value->data) != seq))
-                throw std::runtime_error("Invalid Forget-IT value");
+                throw FrameError("Invalid Forget-IT value");
         }
         if (!slot.engine)
         {
@@ -182,7 +223,7 @@ class ForgetIT final : public Protocol
                 slot.early.emplace_back(from, std::move(msg));
                 return;
             }
-            start(seq, slot, msg.value.data);
+            beginInstance(seq, slot, msg.value.data);
         }
         slot.engine->receive(from, msg, nowMs());
         flush(seq, slot);
@@ -191,12 +232,28 @@ class ForgetIT final : public Protocol
 
     void tick() override
     {
-        for (auto& [seq, slot] : slots)
-            if (slot.engine && !slot.decision)
-            {
-                slot.engine->tick(nowMs());
-                flush(seq, slot);
-            }
+        auto seq = node.executed + 1;
+        auto& slot = slots[seq];
+        // A silent primary may never send PREPARE. Any replica with the
+        // local batch can start its timer without voting for that input.
+        if (!slot.engine)
+        {
+            auto input = node.input(seq);
+            if (!input || !node.valid(*input))
+                return;
+            beginInstance(seq, slot, *input);
+        }
+        auto now = nowMs();
+        slot.engine->tick(now);
+        flush(seq, slot);
+        if (!slot.decision && now - lastRequest >= 250)
+        {
+            Writer request(Tag::Consensus);
+            request.u64(0);
+            request.u64(seq);
+            node.network.broadcast(request.bytes);
+            lastRequest = now;
+        }
         advance();
     }
 };

@@ -24,7 +24,7 @@ Config::load(std::string const& path)
     std::ostringstream contents;
     contents << file.rdbuf();
     Config config;
-    config.fingerprint = digest("bench-v5\n" + contents.str());
+    config.fingerprint = digest("bench-v6\n" + contents.str());
     std::istringstream lines(contents.str());
     std::set<std::string> settings;
     std::set<std::pair<std::string, unsigned>> endpoints;
@@ -69,13 +69,22 @@ Config::load(std::string const& path)
         }
         else if (key == "protocol")
             row >> config.protocol;
-        else if (key == "pipeline" || key == "catch_up")
+        else if (key == "pipeline" || key == "catch_up" || key == "skip_failed_leaders")
         {
             std::string mode;
             row >> mode;
             if (mode != "on" && mode != "off")
                 invalid();
-            (key == "pipeline" ? config.pipeline : config.catchUp) = mode == "on";
+            if (key == "skip_failed_leaders")
+                config.skipFailedLeaders = mode == "on";
+            else
+                (key == "pipeline" ? config.pipeline : config.catchUp) = mode == "on";
+        }
+        else if (key == "delta_ms")
+        {
+            row >> config.deltaMs;
+            if (!config.deltaMs || config.deltaMs > 600000)
+                invalid();
         }
         else if (key == "pbft_timeout_ms")
         {

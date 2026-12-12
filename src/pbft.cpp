@@ -16,6 +16,7 @@ class PBFT final : public Protocol
         : engine(node, Keys::load(node.self, node.config.count(), keyDir)) {}
 
     void inputAvailable() override { engine.input(); }
+    void unavailable(std::set<unsigned> const& missing) override { engine.suspect(missing); }
     void tick() override { engine.tick(); }
 
     void receive(unsigned from, Reader& frame) override

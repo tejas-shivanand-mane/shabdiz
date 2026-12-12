@@ -29,8 +29,10 @@ struct Replica : Network::Handler
     void receive(unsigned from, Tag tag, Reader& frame) override;
     void unavailable(std::set<unsigned> const& missing) override
     {
-        if (!resultSent)
-            protocol->unavailable(missing);
+        // A disconnect is a local suspicion, never a membership change.
+        if (!resultSent && config.skipFailedLeaders)
+            protocol->unavailable(missing.size() <= config.count() - config.quorum()
+                                      ? missing : std::set<unsigned>{});
     }
     void tick() override;
 

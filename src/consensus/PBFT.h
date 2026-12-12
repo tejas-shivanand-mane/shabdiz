@@ -44,6 +44,7 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
     std::map<uint64_t, Packet> history;
     std::map<uint32_t, std::vector<Packet>> nextPackets;
     bool sentNewView = false;
+    std::set<unsigned> suspected;
     uint64_t installedViews = 0, recoveredDecisions = 0;
 
     Engine(Node& replica, Keys signingKeys)
@@ -53,6 +54,22 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
           domain(keys.domain(replica.config.fingerprint, rotating)) {}
 
     uint32_t leader(uint64_t v) const { return (v - 1) % n + 1; }
+
+    // Skip view numbers, never renumber leaders. Different local suspicions
+    // can start different requests. Only a verified NEW-VIEW installs one.
+    uint64_t nextLive(uint64_t target) const
+    {
+        while (suspected.count(leader(target)))
+            ++target;
+        return target;
+    }
+
+    void suspect(std::set<unsigned> const& missing)
+    {
+        suspected = missing;
+        if (suspected.count(leader(view)))
+            change(nextLive(view + 1));
+    }
 
     // A primary proposal and Q-1 distinct backup prepares form a
     // transferable certificate. Every signature binds the exact slot.
@@ -449,7 +466,7 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
         // Reconcile different commit views through the same certified handoff.
         auto target = lastView + (rotating ? 1 : 0);
         if (target > base)
-            change(target);
+            change(nextLive(target));
         for (auto const& [id, packets] : early)
             for (auto const& p : packets)
                 if (seq == replaySeq)
@@ -544,10 +561,12 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
         }
         if (highestSeen > seq)
             fetch();
-        if (deadline != TimePoint{} && now >= deadline)
+        if (suspected.count(leader(view)))
+            change(nextLive(view + 1));
+        else if (deadline != TimePoint{} && now >= deadline)
         {
             fetch();
-            change(view + 1);
+            change(nextLive(view + 1));
         }
         else if (changing && now - lastRepeat >= std::chrono::milliseconds(250))
         {

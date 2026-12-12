@@ -11,7 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=(), delay_us=0):
+def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=(), delay_us=0, skip=True):
     with socket.socket() as listener:
         listener.bind(("0.0.0.0", 0))
         port = listener.getsockname()[1]
@@ -24,7 +24,10 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
     for second, replica in enumerate(crashes, 1):
         failures.extend(["--crash", f"{replica}@{second}"])
     pbft = protocol.startswith("pbft")
-    if pbft and crashes:
+    failures.extend(["--skip-failed-leaders", "on" if skip else "off"])
+    if not skip:
+        failures.extend(["--delta-ms", "40"])
+    if pbft and crashes and not skip:
         failures.extend(["--pbft-timeout-ms", "180"])
     config.write_text(f"protocol shabdiz\nbatch_size 100\nwarmup_seconds 0\nseconds {duration}\n"
                       + f"replica_delay_us {delay_us}\n" + "\n".join(endpoints) + "\n")
@@ -43,7 +46,7 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
     result = json.loads(completed.stdout)
     assert result["protocol"] == ("pbft_fixed" if protocol == "pbft" else protocol)
     if pbft:
-        assert result["pbft_timeout_ms"] == (180 if crashes else 2000)
+        assert result["pbft_timeout_ms"] == (180 if crashes and not skip else 2000)
         changes = [int(v) for v in re.findall(r"new_views=(\d+)", completed.stderr)]
         assert len(changes) == replicas - len(crashes)
         if crashes or protocol == "pbft_rotating":
@@ -52,6 +55,12 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
             assert max(changes) == 0
     else:
         assert result["pbft_timeout_ms"] is None
+    assert result["skip_failed_leaders"] == skip
+    assert result["delta_ms"] == (None if pbft or protocol == "shabdiz" else 1000 if skip else 40)
+    assert result["verified_ids"] == ",".join(str(i) for i in range(1, replicas+1) if i not in crashes)
+    if crashes:
+        assert result["post_crash_seconds"] == 1
+        assert result["post_crash_ops_sec"] > 0 and result["post_crash_zero_seconds"] == 0
     assert result["verified_replicas"] == replicas - len(crashes)
     assert result["in_flight"] == in_flight
     assert result["replica_delay_us"] == delay_us
@@ -76,12 +85,13 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
             assert result["early_proposal_pct"] == 0
     else:
         assert result["pipeline"] is None and result["catch_up"] is None
-    if protocol == "tetrabft":
+    # Proposal totals omit leaders killed before the final report.
+    if not crashes and protocol == "tetrabft":
         # One batch in flight forces three empty descendants per real block.
         assert result["proposals"] >= result["executed_batches"] + 3
         if in_flight == 100:
             assert result["proposals"] == 4 * result["executed_batches"]
-    if protocol.startswith("simple_it"):
+    if not crashes and protocol.startswith("simple_it"):
         assert result["proposals"] == result["executed_batches"]
     print(f"Verified {result['verified_replicas']}/{replicas} replicas, catch_up={result['catch_up']}, {protocol}, pipeline={result['pipeline']}, "
           f"{in_flight} outstanding writes")
@@ -104,6 +114,10 @@ with tempfile.TemporaryDirectory() as directory:
     for protocol in ("pbft_fixed", "pbft_rotating"):
         run(path, 4, protocol, "off", 400, crashes=(1,))
         run(path, 4, protocol, "off", 400, delay_us=5000)
+    for protocol in ("forget_it", "tetrabft", "simple_it", "simple_it_bracha"):
+        run(path, 4, protocol, "off", 400, crashes=(1,), delay_us=2000)
+    for protocol in ("forget_it", "pbft_rotating"):
+        run(path, 4, protocol, "off", 400, crashes=(1,), skip=False)
     # The other protocols use the same delay on remote consensus deliveries.
     for protocol in ("shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha"):
         run(path, 4, protocol, "on", 400, "off", delay_us=5000)

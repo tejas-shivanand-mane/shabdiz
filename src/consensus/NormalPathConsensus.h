@@ -35,10 +35,10 @@ template <typename Node, typename Digest> class DigestVotes
     }
 };
 
-// Simple-IT Fig. 2, with a safe consecutive parent provided by the caller.
+// Simple-IT Fig. 2, with parent and timeout eligibility supplied by the caller.
 // Bracha RBC: proposal/echo/ready followed by consensus commit.
 // Opt-RBC: Fig. 1 of arXiv:2505.02761v4; only nonleader votes count
-// toward echo/vote/ack thresholds. No timeout/disable or speculation.
+// toward echo/vote/ack thresholds. The caller handles reliable notification.
 template <typename Node, typename Digest> class SimpleITNormal
 {
     std::optional<Digest> mProposal;
@@ -82,7 +82,7 @@ template <typename Node, typename Digest> class SimpleITNormal
         mCommits.insert(sender);
     }
     std::vector<unsigned> advance(Node const& self, Node const& leader,
-                                  size_t n, bool optimistic, bool safeParent)
+                                  size_t n, bool optimistic, bool canCommit, bool direct = true)
     {
         std::vector<unsigned> result;
         if (!mProposal)
@@ -97,7 +97,8 @@ template <typename Node, typename Digest> class SimpleITNormal
                 result.push_back(phase);
             }
         };
-        send(Echo);
+        if (direct)
+            send(Echo);
         if (optimistic)
         {
             // ceil(n/2), ceil((n+f-1)/2), ceil((n+2f-2)/2).
@@ -117,9 +118,15 @@ template <typename Node, typename Digest> class SimpleITNormal
             send(Ready);
         if (count(Ready, leader, false) >= q)
             mDelivered = true;
-        if (mDelivered && safeParent)
+        if (mDelivered && canCommit)
             send(Commit);
         return result;
+    }
+    bool delivered() const { return mDelivered; }
+    bool supported(Digest const& value, size_t threshold) const
+    {
+        return mVotes[Echo - 1].count(value) >= threshold ||
+               mVotes[Ready - 1].count(value) >= threshold;
     }
     bool decide(size_t quorum, Node const& /*leader*/, bool safeParent)
     {

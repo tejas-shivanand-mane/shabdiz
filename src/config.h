@@ -16,6 +16,8 @@ struct Config
     bool pipeline = true;
     bool catchUp = true;
     unsigned replicaDelayUs = 0;
+    bool skipFailedLeaders = true;
+    unsigned deltaMs = 1000;
     unsigned pbftTimeoutMs = 2000;
     unsigned batchSize = 100;
     unsigned inFlight = 400;
@@ -27,10 +29,9 @@ struct Config
 
     unsigned count() const { return replicas.size(); }
     bool pbft() const { return protocol == "pbft_fixed" || protocol == "pbft_rotating"; }
-    bool toleratesCrashes() const { return protocol == "shabdiz" || pbft(); }
     unsigned quorum() const
     {
-        return toleratesCrashes() ? count() - (count() - 1) / 3 : count();
+        return count() - (count() - 1) / 3;
     }
     std::vector<unsigned> members() const;
     static Config load(std::string const& path);

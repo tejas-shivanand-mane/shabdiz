@@ -97,6 +97,17 @@ healthy(int n, unsigned seed)
 void
 missingLeader(int n, unsigned seed)
 {
+    Network fast(n, seed, 0);
+    fast.nodes[1]->suspectLeader(0);
+    fast.collect();
+    fast.drain();
+    assert(!fast.nodes[1]->state().decision && fast.nodes[1]->state().view == 1);
+    for (int i = 2; i < n; ++i)
+        fast.nodes[i]->suspectLeader(0);
+    fast.collect();
+    fast.drain();
+    fast.agree("input-1");
+
     Network net(n, seed, 0);
     net.drain();
     net.tick(29);

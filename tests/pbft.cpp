@@ -237,6 +237,30 @@ void replay(bool rotating)
     c.finish(5);
 }
 
+void skipFailed(bool rotating)
+{
+    Cluster c(7, rotating, 76);
+    c.stopped = {1, 2};
+    // Advance many rotations with a frozen clock. A disconnect must not
+    // install a view by itself or lower the prepare/commit threshold.
+    auto& first = c.state(3);
+    first.suspect(c.stopped);
+    assert(first.changing && !first.installedViews && first.quorum == 5);
+    c.supply(20);
+    c.drain();
+    assert(first.history.empty());
+    for (auto id : {4, 5, 6, 7})
+        c.state(id).suspect(c.stopped);
+    c.drain();
+    for (unsigned seq = 1; seq <= 20; ++seq)
+    {
+        unsigned expected = rotating ? 3 + (seq - 1) % 5 : 3;
+        assert(c.primaries[seq] == std::set<unsigned>{expected});
+        for (auto id : {3, 4, 5, 6, 7})
+            assert(c.state(id).history.at(seq).proof.size() == 5);
+    }
+}
+
 int main()
 {
     for (bool rotating : {false, true})
@@ -257,6 +281,7 @@ int main()
                         assert(c.installed[s].empty());
                 }
             }
+        skipFailed(rotating);
         preparedRecovery(rotating);
         replay(rotating);
     }

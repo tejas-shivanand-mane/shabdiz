@@ -1,6 +1,8 @@
 """Launch replicas and a client on this machine, then clean up on exit."""
 
 import argparse
+import json
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -13,13 +15,17 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "build" / "bench"
 
 
-def run(config, ids, keys, crashes, budget):
+def run(config, ids, keys, crashes, warmup, duration):
+    schedule = dict(crashes)
+    samples = {}
     processes = {}
+    stopped = set()
     try:
         for role in reversed(ids):
             processes[role] = subprocess.Popen([BINARY, config, str(role), keys])
         client = processes["client"] = subprocess.Popen(
-            [BINARY, config, "client", keys], stderr=subprocess.PIPE if crashes else None, text=True)
+            [BINARY, config, "client", keys], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if crashes else None, text=True)
         # The client clock starts when the replicas are ready. Use its completed
         # seconds, including warmup, so startup time cannot shift the failures.
         if crashes:
@@ -27,10 +33,14 @@ def run(config, ids, keys, crashes, budget):
                 sys.stderr.write(line)
                 if line.startswith("[CLIENT_SEC] "):
                     second = int(line.split()[1].split("=")[1])
+                    samples[second] = int(line.split()[2].split("=")[1])
                     for role in list(crashes):
                         if crashes[role] == second:
                             print(f"Stopping replica {role} after second {second}", file=sys.stderr)
+                            if processes[role].poll() is not None:
+                                raise SystemExit(f"Replica {role} exited before its scheduled crash")
                             processes[role].kill()
+                            stopped.add(role)
                             del crashes[role]
             if crashes:
                 raise SystemExit("The trial ended before the requested failures")
@@ -43,14 +53,29 @@ def run(config, ids, keys, crashes, budget):
                 if code is None:
                     continue
                 if code != 0:
-                    if role == "client" or not budget:
+                    if role not in stopped or code != -signal.SIGKILL:
                         raise SystemExit(f"{role} exited with code {code}")
-                    budget -= 1
                     print(f"Replica {role} exited with code {code}", file=sys.stderr)
                 if role == "client":
                     stop_by = time.monotonic() + 2
                 del processes[role]
             time.sleep(0.02)
+        if processes:
+            raise SystemExit("A process failed to exit after verification")
+        result = json.load(client.stdout)
+        expected = set(ids) - stopped
+        verified = set(map(int, result["verified_ids"].split(",")))
+        if verified != expected:
+            raise SystemExit(f"Expected survivors {sorted(expected)}, verified {sorted(verified)}")
+        result["crashes"] = ",".join(f"{i}@{s}" for i, s in schedule.items()) or "none"
+        if schedule:
+            # Ignore the one-second bucket overlapping the supervisor's kill.
+            # Keep every subsequent measurement bucket, including zero ACKs.
+            start = max(warmup, max(schedule.values()) + 1)
+            after = [samples[s] for s in range(start + 1, duration + 1)]
+            result.update(post_crash_seconds=len(after), post_crash_zero_seconds=after.count(0),
+                          post_crash_ops_sec=sum(after) / len(after) if after else None)
+        print(json.dumps(result))
     finally:
         for process in processes.values():
             process.terminate()
@@ -68,18 +93,21 @@ def main():
     parser.add_argument("--protocol", choices=[
         "shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha",
         "pbft", "pbft_fixed", "pbft_rotating"])
+    parser.add_argument("--skip-failed-leaders", choices=["on", "off"])
+    parser.add_argument("--delta-ms", type=int, help="Network delay bound for Forget-IT, Simple-IT and TetraBFT")
     parser.add_argument("--pbft-timeout-ms", type=int, help="PBFT initial view timeout (default 2000)")
     parser.add_argument("--pipeline", choices=["on", "off"])
     parser.add_argument("--catch-up", choices=["on", "off"])
     parser.add_argument("--in-flight", type=int)
     parser.add_argument("--crash", action="append", metavar="ID@SECOND", default=[],
-                        help="Stop a local Shabdiz or PBFT replica after a client second. Repeat up to f times.")
+                        help="Stop a local replica after a client second. Repeat up to f times.")
     args = parser.parse_args()
     if not BINARY.is_file():
         raise SystemExit("Run make -j4 first")
     ids = replica_ids(args.config)
     overrides = {"protocol": args.protocol, "pipeline": args.pipeline,
                  "catch_up": args.catch_up, "in_flight": args.in_flight,
+                 "skip_failed_leaders": args.skip_failed_leaders, "delta_ms": args.delta_ms,
                  "pbft_timeout_ms": args.pbft_timeout_ms}
     lines = []
     for line in args.config.read_text().splitlines():
@@ -94,7 +122,7 @@ def main():
                 if len(parts := line.partition("#")[0].split()) == 2}
     protocol = settings.get("protocol")
     pbft = protocol in ("pbft", "pbft_fixed", "pbft_rotating")
-    budget = (len(ids) - 1) // 3 if protocol == "shabdiz" or pbft else 0
+    budget = (len(ids) - 1) // 3
     duration = int(settings.get("warmup_seconds", 2)) + int(settings.get("seconds", 10))
     crashes = {}
     for spec in args.crash:
@@ -112,7 +140,7 @@ def main():
         config.write_text("\n".join(lines) + "\n")
         keys = Path(tmp) / "keys"
         generate(ids, keys, pbft=pbft)
-        run(config, ids, keys, crashes, budget)
+        run(config, ids, keys, crashes, int(settings.get("warmup_seconds", 2)), duration)
 
 
 if __name__ == "__main__":

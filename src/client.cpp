@@ -111,10 +111,21 @@ Client::report() const
     auto pipeline = config.protocol != "shabdiz" ? "null" : config.pipeline ? "true" : "false";
     auto catchUp = config.protocol != "shabdiz" ? "null" : config.catchUp ? "true" : "false";
     auto pbftTimeout = config.pbft() ? std::to_string(config.pbftTimeoutMs) : "null";
+    auto recovery = config.protocol == "tetrabft" ? "first_unresolved_slot"
+                  : config.protocol.starts_with("simple_it") ? "reliable_notification"
+                  : config.pbft() ? "signed_view_change"
+                  : config.protocol == "forget_it" ? "guarded_view_change" : "wish";
+    std::string verified;
+    for (auto id : results)
+        verified += (verified.empty() ? "" : ",") + std::to_string(id);
     std::cout << std::fixed << std::setprecision(4)
               << "{\"protocol\":\"" << config.protocol << "\""
               << ",\"pipeline\":" << pipeline
               << ",\"catch_up\":" << catchUp
+              << ",\"recovery\":\"" << recovery << "\""
+              << ",\"skip_failed_leaders\":" << (config.skipFailedLeaders ? "true" : "false")
+              << ",\"delta_ms\":" << ((config.pbft() || config.protocol == "shabdiz")
+                                            ? "null" : std::to_string(config.deltaMs))
               << ",\"pbft_timeout_ms\":" << pbftTimeout
               << ",\"replica_delay_us\":" << config.replicaDelayUs
               << ",\"delayed_frames\":" << delay.frames
@@ -136,5 +147,6 @@ Client::report() const
               << ",\"executed_batches\":" << trial.acked / config.batchSize
               << ",\"proposals\":" << proposals
               << ",\"early_proposal_pct\":" << (proposals ? 100.0 * early / proposals : 0.0)
+              << ",\"verified_ids\":\"" << verified << "\""
               << ",\"verified_replicas\":" << results.size() << "}\n";
 }

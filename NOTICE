@@ -18,7 +18,7 @@ portable network-order ACKs for Linux, standalone event loop and shutdown
 integration, deadline wakeups, ACK failover after replica loss, and per-trial
 reporting and verification.
 
-The TetraBFT and Simple-IT adapter in src/multishot.h, the vote and reliable
+The adapters in src/consensus/TetraBFT.h and SimpleIT.h, the vote and reliable
 broadcast rules in src/consensus/NormalPathConsensus.h and tests/multishot.cpp
 are adapted from the same revision of the Stellar Core research fork.
 Sources include src/overlay/NormalPathConsensus.h, experiments/NormalPathProtocol.cpp,
@@ -27,6 +27,9 @@ Copyright 2014 Stellar Development Foundation and contributors. Apache-2.0.
 The port replaces overlay identities and XDR messages with standalone replica
 IDs and frames, uses the shared benchmark input and execution paths, and tests
 the multi-shot behavior with simulated delivery and live loopback processes.
+The standalone benchmark adds crash-stop recovery to these healthy paths,
+including per-slot view evidence and timeout notifications. It also adds
+disconnect-assisted recovery to Forget-IT and PBFT without changing quorum sizes.
 
 The PBFT adapter in src/pbft.cpp, engine and codec in src/consensus/PBFT*.h,
 and tests/pbft.cpp adapt src/overlay/experiments/PBFT.cpp and
