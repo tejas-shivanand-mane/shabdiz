@@ -24,7 +24,7 @@ Config::load(std::string const& path)
     std::ostringstream contents;
     contents << file.rdbuf();
     Config config;
-    config.fingerprint = digest("bench-v4\n" + contents.str());
+    config.fingerprint = digest("bench-v5\n" + contents.str());
     std::istringstream lines(contents.str());
     std::set<std::string> settings;
     std::set<std::pair<std::string, unsigned>> endpoints;
@@ -76,6 +76,12 @@ Config::load(std::string const& path)
             if (mode != "on" && mode != "off")
                 invalid();
             (key == "pipeline" ? config.pipeline : config.catchUp) = mode == "on";
+        }
+        else if (key == "replica_delay_us")
+        {
+            row >> config.replicaDelayUs;
+            if (config.replicaDelayUs > 1000000)
+                invalid();
         }
         else if (key == "batch_size")
             row >> config.batchSize;

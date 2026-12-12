@@ -96,6 +96,9 @@ Replica::reportIfFinished()
     result.string(history);
     result.u64(proposals);
     result.u64(early);
+    auto delay = network.delayStats();
+    result.u64(delay.frames);
+    result.u64(delay.totalNs);
     network.send(0, result.bytes);
     resultSent = true;
     network.allowPeerShutdown();

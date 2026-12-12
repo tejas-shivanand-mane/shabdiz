@@ -11,7 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=()):
+def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=(), delay_us=0):
     with socket.socket() as listener:
         listener.bind(("0.0.0.0", 0))
         port = listener.getsockname()[1]
@@ -24,7 +24,7 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
     for second, replica in enumerate(crashes, 1):
         failures.extend(["--crash", f"{replica}@{second}"])
     config.write_text(f"protocol shabdiz\nbatch_size 100\nwarmup_seconds 0\nseconds {duration}\n"
-                      + "\n".join(endpoints) + "\n")
+                      + f"replica_delay_us {delay_us}\n" + "\n".join(endpoints) + "\n")
     completed = subprocess.run([
         sys.executable, ROOT / "scripts/local.py", config,
         "--protocol", protocol, "--pipeline", pipeline, "--in-flight", str(in_flight),
@@ -41,6 +41,12 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
     assert result["protocol"] == protocol
     assert result["verified_replicas"] == replicas - len(crashes)
     assert result["in_flight"] == in_flight
+    assert result["replica_delay_us"] == delay_us
+    assert result["mean_injected_us"] >= delay_us
+    if delay_us:
+        assert result["delayed_frames"] > 0
+    else:
+        assert result["delayed_frames"] == result["mean_injected_us"] == 0
     assert 0 < result["acked_ops"] <= result["executed_batches"] * 100
     assert abs(result["acked_ops"] / duration - result["throughput_ops_sec"]) < 0.0001
     assert result["workload"] == "WORKLOAD_W" and result["client_threads"] == 2
@@ -72,7 +78,16 @@ with tempfile.TemporaryDirectory() as directory:
     run(path, 4, "shabdiz", "on", 400, "off", (1,))
     run(path, 7, "shabdiz", "off", 400, "on", (1, 2))
 
-    bad = path.read_text().replace("batch_size 100", "batch_size 100\nin_flight 101")
+    # Both protocols use the same delay on remote consensus deliveries.
+    for protocol in ("shabdiz", "forget_it"):
+        run(path, 4, protocol, "on", 400, "off", delay_us=5000)
+    valid = path.read_text()
+    path.write_text(valid.replace("replica_delay_us 5000", "replica_delay_us -1"))
+    rejected = subprocess.run([ROOT / "build/bench", path, "client"], text=True,
+                              capture_output=True, timeout=3)
+    assert rejected.returncode != 0 and "replica_delay_us" in rejected.stderr
+
+    bad = valid.replace("batch_size 100", "batch_size 100\nin_flight 101")
     path.write_text(bad)
     rejected = subprocess.run([ROOT / "build/bench", path, "client"], text=True,
                               capture_output=True, timeout=3)

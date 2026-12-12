@@ -38,6 +38,7 @@ struct Network::Impl
     asio::steady_timer timer{io};
     std::map<unsigned, std::shared_ptr<Link>> peers;
     Handler* handler = nullptr;
+    DelayStats stats;
     bool closing = false;
     bool reported = false;
     bool active = false;
@@ -74,6 +75,14 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
     std::array<char, 4> header{};
     std::string body;
     std::deque<Frame> outgoing;
+    struct Arrival
+    {
+        Clock::time_point received;
+        std::string bytes;
+    };
+    std::deque<Arrival> delayed;
+    asio::steady_timer delivery{net.io};
+    size_t delayedBytes = 0;
     size_t queuedBytes = 0;
 
     Link(Impl& owner, unsigned target)
@@ -144,21 +153,63 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
                             auto tag = static_cast<Tag>(input.u8());
                             if (net.self && id && tag != Tag::Consensus)
                                 return disconnected(asio::error::invalid_argument);
-                            try
+                            if (net.self && id && tag == Tag::Consensus && net.config.replicaDelayUs)
                             {
-                                net.handler->receive(id, tag, input);
-                                input.finish();
+                                delayedBytes += body.size();
+                                if (delayedBytes > 64 * 1024 * 1024)
+                                    return disconnected(asio::error::no_buffer_space);
+                                delayed.push_back({Clock::now(), std::move(body)});
+                                if (delayed.size() == 1)
+                                    scheduleDelivery();
                             }
-                            catch (FrameError const&)
-                            {
-                                if (!id || !net.self || net.config.protocol != "shabdiz")
-                                    throw;
-                                return disconnected(asio::error::invalid_argument);
-                            }
+                            else
+                                dispatch(tag, input);
                         }
                         read();
                     });
             });
+    }
+
+    void dispatch(Tag tag, Reader& input)
+    {
+        try
+        {
+            net.handler->receive(id, tag, input);
+            input.finish();
+        }
+        catch (FrameError const&)
+        {
+            if (!id || !net.self || net.config.protocol != "shabdiz")
+                throw;
+            disconnected(asio::error::invalid_argument);
+        }
+    }
+
+    // Keep reading TLS frames while earlier ones are in flight. Each frame
+    // has its own release time. Waiting a full delay after the previous
+    // delivery would serialize the link and introduce an artificial rate cap.
+    void scheduleDelivery()
+    {
+        auto delay = std::chrono::microseconds(net.config.replicaDelayUs);
+        delivery.expires_at(delayed.front().received + delay);
+        delivery.async_wait([this, keep = shared_from_this(), delay](asio::error_code ec) {
+            if (ec || lost || net.closing)
+                return;
+            while (!delayed.empty() && !lost && !net.closing)
+            {
+                auto& frame = delayed.front();
+                auto elapsed = Clock::now() - frame.received;
+                if (elapsed < delay)
+                    return scheduleDelivery();
+                ++net.stats.frames;
+                net.stats.totalNs += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+                Reader input(frame.bytes);
+                auto tag = static_cast<Tag>(input.u8());
+                dispatch(tag, input);
+                delayedBytes -= frame.bytes.size();
+                delayed.pop_front();
+            }
+        });
     }
 
     void disconnected(asio::error_code ec)
@@ -167,6 +218,7 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
         if (lost)
             return;
         lost = true;
+        delivery.cancel();
         asio::error_code ignored;
         stream.next_layer().close(ignored);
         if (!identified)
@@ -364,6 +416,12 @@ void
 Network::post(std::function<void()> callback)
 {
     asio::post(impl->io, std::move(callback));
+}
+
+Network::DelayStats
+Network::delayStats() const
+{
+    return impl->stats;
 }
 
 // A faster replica may receive Stop before its peers do.

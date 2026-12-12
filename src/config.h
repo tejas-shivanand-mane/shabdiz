@@ -15,6 +15,7 @@ struct Config
     std::string protocol;
     bool pipeline = true;
     bool catchUp = true;
+    unsigned replicaDelayUs = 0;
     unsigned batchSize = 100;
     unsigned inFlight = 400;
     unsigned clientThreads = 2;

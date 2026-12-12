@@ -87,6 +87,8 @@ Client::receive(unsigned from, Tag tag, Reader& frame)
                                      std::to_string(from));
         proposals += frame.u64();
         early += frame.u64();
+        delay.frames += frame.u64();
+        delay.totalNs += frame.u64();
         frame.finish();
         finishIfVerified();
     }
@@ -112,6 +114,9 @@ Client::report() const
               << "{\"protocol\":\"" << config.protocol << "\""
               << ",\"pipeline\":" << pipeline
               << ",\"catch_up\":" << catchUp
+              << ",\"replica_delay_us\":" << config.replicaDelayUs
+              << ",\"delayed_frames\":" << delay.frames
+              << ",\"mean_injected_us\":" << (delay.frames ? delay.totalNs / (1000.0 * delay.frames) : 0)
               << ",\"replicas\":" << config.count()
               << ",\"batch_size\":" << config.batchSize
               << ",\"in_flight\":" << config.inFlight

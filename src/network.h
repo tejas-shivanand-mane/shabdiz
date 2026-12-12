@@ -32,6 +32,12 @@ class Network
     void send(unsigned to, std::string const& data);
     void broadcast(std::string const& data);
     void post(std::function<void()> callback);
+    // Local timing of the delay injected before consensus delivery.
+    struct DelayStats
+    {
+        uint64_t frames = 0, totalNs = 0;
+    };
+    DelayStats delayStats() const;
     void allowPeerShutdown();
     void finish();
 };
