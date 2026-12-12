@@ -24,7 +24,8 @@ main(int argc, char** argv)
                 throw std::runtime_error("Replica ID must appear in the config");
         }
         std::string root = argc == 4 ? argv[3] : "keys";
-        Network network(config, id, root + "/" + std::to_string(id));
+        auto keyDir = root + "/" + std::to_string(id);
+        Network network(config, id, keyDir);
         if (id == 0)
         {
             Client client(config, network);
@@ -32,7 +33,7 @@ main(int argc, char** argv)
         }
         else
         {
-            Replica replica(config, id, network);
+            Replica replica(config, id, network, keyDir);
             network.run(replica);
         }
         return 0;

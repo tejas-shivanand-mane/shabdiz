@@ -27,3 +27,10 @@ Copyright 2014 Stellar Development Foundation and contributors. Apache-2.0.
 The port replaces overlay identities and XDR messages with standalone replica
 IDs and frames, uses the shared benchmark input and execution paths, and tests
 the multi-shot behavior with simulated delivery and live loopback processes.
+
+The PBFT adapter in src/pbft.cpp, engine and codec in src/consensus/PBFT*.h,
+and tests/pbft.cpp adapt src/overlay/experiments/PBFT.cpp and
+tests/pbft/recovery.py at the same Stellar Core fork revision.
+Copyright 2014 Stellar Development Foundation and contributors. Apache-2.0.
+The port uses one-based replica IDs, the standalone message codec and event
+loop, and OpenSSL Ed25519 keys bound to the trial configuration and roster.

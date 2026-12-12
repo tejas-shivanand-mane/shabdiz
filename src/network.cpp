@@ -3,6 +3,7 @@
 #include <asio.hpp>
 #include <asio/ssl.hpp>
 #include <openssl/x509v3.h>
+#include <algorithm>
 #include <deque>
 #include <iostream>
 #include <map>
@@ -179,7 +180,7 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
         }
         catch (FrameError const&)
         {
-            if (!id || !net.self || net.config.protocol != "shabdiz")
+            if (!id || !net.self || !net.config.toleratesCrashes())
                 throw;
             disconnected(asio::error::invalid_argument);
         }
@@ -232,7 +233,7 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
             return net.checkDrained();
         if (net.reported && id)
             return;
-        if (!id || net.config.protocol != "shabdiz")
+        if (!id || !net.config.toleratesCrashes())
             throw std::runtime_error("Connection to peer " + std::to_string(id) +
                                      " ended: " + ec.message());
         std::cerr << "Replica " << id << " disconnected: " << ec.message() << '\n';
@@ -249,7 +250,7 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
         queuedBytes += frame->size();
         if (queuedBytes > 64 * 1024 * 1024)
         {
-            if (!net.self || !id || net.config.protocol != "shabdiz")
+            if (!net.self || !id || !net.config.toleratesCrashes())
                 throw std::runtime_error("Peer write queue exceeds 64 MiB");
             // Defer removal until after broadcast finishes iterating the peers.
             overloaded = true;
@@ -347,7 +348,9 @@ Network::Impl::checkReady()
 void
 Network::Impl::checkTimer()
 {
-    timer.expires_after(50ms);
+    // Match the fork's PBFT replica timer without changing client polling.
+    auto interval = self && config.pbft() ? std::min(100u, config.pbftTimeoutMs) : 50u;
+    timer.expires_after(std::chrono::milliseconds(interval));
     timer.async_wait([this](asio::error_code ec) {
         if (ec || closing)
             return;
@@ -399,7 +402,7 @@ Network::send(unsigned to, std::string const& data)
 {
     if (auto it = impl->peers.find(to); it != impl->peers.end())
         it->second->write(pack(data));
-    else if (!to || impl->config.protocol != "shabdiz")
+    else if (!to || !impl->config.toleratesCrashes())
         throw std::runtime_error("No connection to peer " + std::to_string(to));
 }
 

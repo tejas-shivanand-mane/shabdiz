@@ -3,10 +3,11 @@
 
 using namespace stellar::experiment;
 
-Replica::Replica(Config const& cfg, unsigned id, Network& transport)
+Replica::Replica(Config const& cfg, unsigned id, Network& transport, std::string const& keyDir)
     : config(cfg), self(id), network(transport),
       cache(cfg.protocol == "shabdiz" ? stellar::BatchRules::Shabdiz
-                                      : stellar::BatchRules::NormalPath, cfg.batchSize),
+                                      : cfg.pbft() ? stellar::BatchRules::PBFT
+                                                   : stellar::BatchRules::NormalPath, cfg.batchSize),
       ingress(cfg, id, transport, [this] {
           stage();
           protocol->inputAvailable();
@@ -14,6 +15,8 @@ Replica::Replica(Config const& cfg, unsigned id, Network& transport)
 {
     if (config.protocol == "shabdiz")
         protocol = makeShabdiz(*this);
+    else if (config.pbft())
+        protocol = makePBFT(*this, keyDir);
     else if (config.protocol == "forget_it")
         protocol = makeForgetIT(*this);
     else

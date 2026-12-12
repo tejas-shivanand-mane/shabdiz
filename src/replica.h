@@ -24,7 +24,7 @@ struct Replica : Network::Handler
     uint64_t proposals = 0;
     uint64_t early = 0;
 
-    Replica(Config const& config, unsigned id, Network& network);
+    Replica(Config const& config, unsigned id, Network& network, std::string const& keyDir);
     void ready() override;
     void receive(unsigned from, Tag tag, Reader& frame) override;
     void unavailable(std::set<unsigned> const& missing) override
@@ -56,3 +56,4 @@ struct Replica : Network::Handler
 
 std::unique_ptr<Protocol> makeShabdiz(Replica& node);
 std::unique_ptr<Protocol> makeForgetIT(Replica& node);
+std::unique_ptr<Protocol> makePBFT(Replica& node, std::string const& keyDir);

@@ -23,6 +23,9 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
     failures = []
     for second, replica in enumerate(crashes, 1):
         failures.extend(["--crash", f"{replica}@{second}"])
+    pbft = protocol.startswith("pbft")
+    if pbft and crashes:
+        failures.extend(["--pbft-timeout-ms", "180"])
     config.write_text(f"protocol shabdiz\nbatch_size 100\nwarmup_seconds 0\nseconds {duration}\n"
                       + f"replica_delay_us {delay_us}\n" + "\n".join(endpoints) + "\n")
     completed = subprocess.run([
@@ -38,7 +41,17 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
         if 1 in crashes:
             assert "switched ACKs" in completed.stderr
     result = json.loads(completed.stdout)
-    assert result["protocol"] == protocol
+    assert result["protocol"] == ("pbft_fixed" if protocol == "pbft" else protocol)
+    if pbft:
+        assert result["pbft_timeout_ms"] == (180 if crashes else 2000)
+        changes = [int(v) for v in re.findall(r"new_views=(\d+)", completed.stderr)]
+        assert len(changes) == replicas - len(crashes)
+        if crashes or protocol == "pbft_rotating":
+            assert min(changes) > 0
+        else:
+            assert max(changes) == 0
+    else:
+        assert result["pbft_timeout_ms"] is None
     assert result["verified_replicas"] == replicas - len(crashes)
     assert result["in_flight"] == in_flight
     assert result["replica_delay_us"] == delay_us
@@ -87,10 +100,20 @@ with tempfile.TemporaryDirectory() as directory:
 
     for protocol in ("tetrabft", "simple_it", "simple_it_bracha"):
         run(path, 4, protocol, "off", 100)
-    # All protocols use the same delay on remote consensus deliveries.
+    run(path, 4, "pbft", "off", 100)
+    for protocol in ("pbft_fixed", "pbft_rotating"):
+        run(path, 4, protocol, "off", 400, crashes=(1,))
+        run(path, 4, protocol, "off", 400, delay_us=5000)
+    # The other protocols use the same delay on remote consensus deliveries.
     for protocol in ("shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha"):
         run(path, 4, protocol, "on", 400, "off", delay_us=5000)
     valid = path.read_text()
+    for bad_timeout in (0, 600001):
+        path.write_text(valid.replace("protocol shabdiz", "protocol pbft_fixed") +
+                        f"pbft_timeout_ms {bad_timeout}\n")
+        rejected = subprocess.run([ROOT / "build/bench", path, "client"], text=True,
+                                  capture_output=True, timeout=3)
+        assert rejected.returncode != 0 and "pbft_timeout_ms" in rejected.stderr
     path.write_text(valid.replace("replica_delay_us 5000", "replica_delay_us -1"))
     rejected = subprocess.run([ROOT / "build/bench", path, "client"], text=True,
                               capture_output=True, timeout=3)

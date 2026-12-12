@@ -110,10 +110,12 @@ Client::report() const
 {
     auto pipeline = config.protocol != "shabdiz" ? "null" : config.pipeline ? "true" : "false";
     auto catchUp = config.protocol != "shabdiz" ? "null" : config.catchUp ? "true" : "false";
+    auto pbftTimeout = config.pbft() ? std::to_string(config.pbftTimeoutMs) : "null";
     std::cout << std::fixed << std::setprecision(4)
               << "{\"protocol\":\"" << config.protocol << "\""
               << ",\"pipeline\":" << pipeline
               << ",\"catch_up\":" << catchUp
+              << ",\"pbft_timeout_ms\":" << pbftTimeout
               << ",\"replica_delay_us\":" << config.replicaDelayUs
               << ",\"delayed_frames\":" << delay.frames
               << ",\"mean_injected_us\":" << (delay.frames ? delay.totalNs / (1000.0 * delay.frames) : 0)

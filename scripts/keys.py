@@ -16,11 +16,12 @@ def replica_ids(config):
     return ids
 
 
-def generate(ids, root):
+def generate(ids, root, pbft=True):
     if root.exists():
         raise FileExistsError(f"{root} already exists. Use a new directory or reuse your keys.")
     root.mkdir(mode=0o700, parents=True)
     bundle = bytearray()
+    signers = bytearray()
     for node in [0, *ids]:
         folder = root / str(node)
         folder.mkdir(mode=0o700)
@@ -35,8 +36,18 @@ def generate(ids, root):
         ], check=True, capture_output=True)
         (folder / "key.pem").chmod(0o600)
         bundle.extend((folder / "cert.pem").read_bytes())
+        if pbft and node:
+            # Separate PBFT voting keys from the certificates used for TLS.
+            key = folder / "pbft-key.pem"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", key],
+                           check=True, capture_output=True)
+            key.chmod(0o600)
+            signers.extend(subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout"]))
     for node in [0, *ids]:
-        (root / str(node) / "trust.pem").write_bytes(bundle)
+        folder = root / str(node)
+        (folder / "trust.pem").write_bytes(bundle)
+        if pbft and node:
+            (folder / "pbft-public.pem").write_bytes(signers)
 
 
 if __name__ == "__main__":

@@ -77,6 +77,12 @@ Config::load(std::string const& path)
                 invalid();
             (key == "pipeline" ? config.pipeline : config.catchUp) = mode == "on";
         }
+        else if (key == "pbft_timeout_ms")
+        {
+            row >> config.pbftTimeoutMs;
+            if (!config.pbftTimeoutMs || config.pbftTimeoutMs > 600000)
+                invalid();
+        }
         else if (key == "replica_delay_us")
         {
             row >> config.replicaDelayUs;
@@ -98,10 +104,13 @@ Config::load(std::string const& path)
         if (!row || row >> extra)
             invalid();
     }
-    if (config.protocol != "shabdiz" && config.protocol != "forget_it" &&
+    if (config.protocol == "pbft")
+        config.protocol = "pbft_fixed";
+    if (!config.pbft() && config.protocol != "shabdiz" && config.protocol != "forget_it" &&
         config.protocol != "tetrabft" && config.protocol != "simple_it" &&
         config.protocol != "simple_it_bracha")
-        throw std::runtime_error("Choose shabdiz, forget_it, tetrabft, simple_it or simple_it_bracha");
+        throw std::runtime_error("Choose shabdiz, forget_it, tetrabft, simple_it, "
+                                 "simple_it_bracha, pbft_fixed or pbft_rotating");
     if (config.count() < 4 || config.count() > 256 ||
         (config.protocol == "forget_it" && config.count() % 3 != 1))
         throw std::runtime_error("Use 4..256 replicas, with n=3f+1 for Forget-IT");

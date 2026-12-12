@@ -66,18 +66,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", nargs="?", type=Path, default=ROOT / "configs/local.conf")
     parser.add_argument("--protocol", choices=[
-        "shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha"])
+        "shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha",
+        "pbft", "pbft_fixed", "pbft_rotating"])
+    parser.add_argument("--pbft-timeout-ms", type=int, help="PBFT initial view timeout (default 2000)")
     parser.add_argument("--pipeline", choices=["on", "off"])
     parser.add_argument("--catch-up", choices=["on", "off"])
     parser.add_argument("--in-flight", type=int)
     parser.add_argument("--crash", action="append", metavar="ID@SECOND", default=[],
-                        help="Stop a local Shabdiz replica after a client second. Repeat up to f times.")
+                        help="Stop a local Shabdiz or PBFT replica after a client second. Repeat up to f times.")
     args = parser.parse_args()
     if not BINARY.is_file():
         raise SystemExit("Run make -j4 first")
     ids = replica_ids(args.config)
     overrides = {"protocol": args.protocol, "pipeline": args.pipeline,
-                 "catch_up": args.catch_up, "in_flight": args.in_flight}
+                 "catch_up": args.catch_up, "in_flight": args.in_flight,
+                 "pbft_timeout_ms": args.pbft_timeout_ms}
     lines = []
     for line in args.config.read_text().splitlines():
         fields = line.partition("#")[0].split()
@@ -89,7 +92,9 @@ def main():
             lines.append(f"{key} {value}")
     settings = {parts[0]: parts[1] for line in lines
                 if len(parts := line.partition("#")[0].split()) == 2}
-    budget = (len(ids) - 1) // 3 if settings.get("protocol") == "shabdiz" else 0
+    protocol = settings.get("protocol")
+    pbft = protocol in ("pbft", "pbft_fixed", "pbft_rotating")
+    budget = (len(ids) - 1) // 3 if protocol == "shabdiz" or pbft else 0
     duration = int(settings.get("warmup_seconds", 2)) + int(settings.get("seconds", 10))
     crashes = {}
     for spec in args.crash:
@@ -106,7 +111,7 @@ def main():
         config = Path(tmp) / "run.conf"
         config.write_text("\n".join(lines) + "\n")
         keys = Path(tmp) / "keys"
-        generate(ids, keys)
+        generate(ids, keys, pbft=pbft)
         run(config, ids, keys, crashes, budget)
 
 

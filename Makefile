@@ -3,7 +3,7 @@ CPPFLAGS += -Isrc -DASIO_STANDALONE
 CXXFLAGS ?= -O2 -g0
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -pthread
 LDLIBS += -lssl -lcrypto -pthread
-OBJECTS = build/main.o build/config.o build/network.o build/replica.o build/client.o build/ingress.o build/shab_client.o build/shabdiz.o build/forget_it.o
+OBJECTS = build/main.o build/config.o build/network.o build/replica.o build/client.o build/ingress.o build/shab_client.o build/shabdiz.o build/forget_it.o build/pbft.o
 
 .PHONY: all test clean
 all: build/bench
@@ -23,11 +23,12 @@ build/test_%: tests/%.cpp | build
 build:
 	mkdir -p $@
 
-test: build/test_workload build/bench build/test_shabdiz build/test_forgetit build/test_multishot
+test: build/test_workload build/bench build/test_shabdiz build/test_forgetit build/test_multishot build/test_pbft
 	build/test_workload
 	build/test_shabdiz
 	build/test_forgetit
 	build/test_multishot
+	build/test_pbft
 	python3 tests/loopback.py
 
 clean:
