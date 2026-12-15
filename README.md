@@ -132,7 +132,7 @@ On Ubuntu or Debian with a C++20 compiler and OpenSSL 3, run
 
 ```bash
 sudo apt install build-essential git libasio-dev libssl-dev openssl python3
-git clone -b iths-experiments https://github.com/tejas-shivanand-mane/shabdiz.git
+git clone https://github.com/tejas-shivanand-mane/shabdiz.git
 cd shabdiz
 make -j4
 python3 scripts/local.py
