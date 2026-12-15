@@ -28,8 +28,9 @@ The port replaces overlay identities and XDR messages with standalone replica
 IDs and frames, uses the shared benchmark input and execution paths, and tests
 the multi-shot behavior with simulated delivery and live loopback processes.
 The standalone benchmark adds crash-stop recovery to these healthy paths,
-including per-slot view evidence and timeout notifications. It also adds
-disconnect-assisted recovery to Forget-IT and PBFT without changing quorum sizes.
+including TetraBFT suffix recovery with per-slot vote evidence and Simple-IT
+timeout notifications. It also adds disconnect-assisted recovery to Forget-IT
+and PBFT without changing quorum sizes.
 
 The PBFT adapter in src/pbft.cpp, engine and codec in src/consensus/PBFT*.h,
 and tests/pbft.cpp adapt src/overlay/experiments/PBFT.cpp and

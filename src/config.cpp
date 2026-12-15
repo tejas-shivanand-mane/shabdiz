@@ -24,7 +24,7 @@ Config::load(std::string const& path)
     std::ostringstream contents;
     contents << file.rdbuf();
     Config config;
-    config.fingerprint = digest("bench-v6\n" + contents.str());
+    config.fingerprint = digest("bench-v7\n" + contents.str());
     std::istringstream lines(contents.str());
     std::set<std::string> settings;
     std::set<std::pair<std::string, unsigned>> endpoints;

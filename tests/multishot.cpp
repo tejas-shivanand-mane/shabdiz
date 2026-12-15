@@ -260,7 +260,9 @@ void simpleThresholds()
 
 // Drop a proposal partway through fanout. Reorder and duplicate the rest,
 // stagger disconnect notifications, and repeat with only protocol timeouts.
-void crash(std::string const& name, unsigned n, unsigned seed, bool hints)
+enum class Failure { Fanout, Staggered, LastBatch };
+void crash(std::string const& name, unsigned n, unsigned seed, bool hints,
+           Failure failure = Failure::Fanout)
 {
     struct Packet { unsigned from, to; std::string data; };
     std::vector<Packet> queue;
@@ -273,7 +275,7 @@ void crash(std::string const& name, unsigned n, unsigned seed, bool hints)
     for (unsigned i = 1; i <= n; ++i)
     {
         nodes.push_back(std::make_unique<Node>(i, cfg));
-        nodes.back()->available = 12;
+        nodes.back()->available = failure == Failure::Fanout ? 12 : 1 + (seed % 2 == 0);
     }
     auto flush = [&](Node& node) {
         for (auto& frame : node.network.frames)
@@ -282,7 +284,7 @@ void crash(std::string const& name, unsigned n, unsigned seed, bool hints)
             in.u8();
             auto kind = in.u8();
             auto round = in.u64();
-            bool fail = !kind && round == 2 && dead.empty();
+            bool fail = failure == Failure::Fanout && !kind && round == 2 && dead.empty();
             for (unsigned id = 1; id <= n; ++id)
                 if (id != node.self && !dead.count(id) && (!fail || id <= seed % (n + 1)))
                     queue.push_back({node.self, id, frame});
@@ -296,14 +298,14 @@ void crash(std::string const& name, unsigned n, unsigned seed, bool hints)
         node.network.frames.clear();
     };
     unsigned steps = 0;
-    auto drain = [&]() {
-        while (!queue.empty())
+    auto drain = [&](unsigned limit = 400000) {
+        while (!queue.empty() && limit--)
         {
             assert(++steps < 400000);
             std::swap(queue[rng() % queue.size()], queue.back());
             auto e = std::move(queue.back());
             queue.pop_back();
-            if (dead.count(e.to))
+            if (dead.count(e.to) || (failure != Failure::Fanout && dead.count(e.from)))
                 continue;
             auto& to = *nodes.at(e.to - 1);
             to.receive(e.from, e.data);
@@ -316,6 +318,35 @@ void crash(std::string const& name, unsigned n, unsigned seed, bool hints)
     {
         node->protocol->inputAvailable();
         flush(*node);
+    }
+    if (failure != Failure::Fanout)
+    {
+        // Crash between arbitrary deliveries and drop in-flight frames
+        // from stopped senders. Survivors can see different suffix lengths
+        // or have already finalized the slot another replica is missing.
+        for (unsigned k = 0; k < f; ++k)
+        {
+            drain(rng() % (4 * n * n));
+            unsigned id;
+            do { id = 1 + rng() % n; } while (dead.count(id));
+            dead.insert(id);
+            if (hints)
+                for (auto& node : nodes)
+                    if (!dead.count(node->self))
+                    {
+                        drain(rng() % n);
+                        node->protocol->unavailable(dead);
+                        flush(*node);
+                    }
+        }
+        for (auto& node : nodes)
+            if (!dead.count(node->self))
+            {
+                if (failure == Failure::Staggered)
+                    node->available = 7;
+                node->protocol->inputAvailable();
+                flush(*node);
+            }
     }
     drain();
     assert(dead.size() == f);
@@ -331,7 +362,7 @@ void crash(std::string const& name, unsigned n, unsigned seed, bool hints)
         for (auto& node : nodes)
             if (!dead.count(node->self))
             {
-                if (hints && i == node->self % 3)
+                if (failure == Failure::Fanout && hints && i == node->self % 3)
                     node->protocol->unavailable(dead);
                 node->protocol->tick();
                 flush(*node);
@@ -346,6 +377,16 @@ void crash(std::string const& name, unsigned n, unsigned seed, bool hints)
         std::cerr << "\n";
     }
     assert(done());
+    if (name == "tetrabft")
+    {
+        // Matching batch numbers alone would miss a fork in empty blocks.
+        using Engine = consensus::TetraBFT<Node, FakeClock>;
+        std::set<std::string> tips;
+        for (auto& node : nodes)
+            if (!dead.count(node->self))
+                tips.insert(static_cast<Engine&>(*node->protocol).finalizedHash());
+        assert(tips.size() == 1);
+    }
 }
 
 void evidence()
@@ -402,8 +443,222 @@ void evidence()
     assert(!n.executed);
 }
 
-int main()
+// Exercise the real codec against one replica. The fixture supplies the
+// other authenticated senders so old and future views can be interleaved.
+struct Suffix
 {
+    using Protocol = consensus::TetraBFT<Node, FakeClock>;
+    using Block = consensus::tetra::Block;
+    using Report = consensus::tetra::Report;
+    Node node;
+    Protocol& engine;
+
+    Suffix() : node(4, config("tetrabft", 4)), engine(static_cast<Protocol&>(*node.protocol))
+    {
+        node.available = 2;
+    }
+
+    static Block block(uint64_t r, std::string parent, std::string data)
+    {
+        std::string hex;
+        for (unsigned char c : parent)
+        {
+            hex += "0123456789abcdef"[c >> 4];
+            hex += "0123456789abcdef"[c & 15];
+        }
+        return {digest("tetra:" + std::to_string(r) + ":" + hex + ":" + data), parent, data};
+    }
+    void proposal(uint64_t r, Block const& b, uint64_t view = 0)
+    {
+        Writer w(Tag::Consensus);
+        w.u8(view ? 9 : 0);
+        w.u64(r);
+        if (view)
+            w.u64(view);
+        w.string(b.hash);
+        w.string(b.parent);
+        w.string(b.data);
+        node.receive(view ? view % 4 + 1 : (r - 1) % 4 + 1, w.bytes);
+    }
+    void votes(uint64_t r, Block const& b, uint64_t view = 0)
+    {
+        Writer w(Tag::Consensus);
+        w.u8(view ? 10 : 6);
+        w.u64(r);
+        if (view)
+            w.u64(view);
+        w.string(b.hash);
+        for (auto from : {1, 2})
+            node.receive(from, w.bytes);
+    }
+    void change(unsigned from, uint64_t first, uint64_t view, uint64_t end)
+    {
+        Writer w(Tag::Consensus);
+        w.u8(7);
+        w.u64(first);
+        w.u64(view);
+        w.u64(end);
+        node.receive(from, w.bytes);
+    }
+    void evidence(uint64_t r, uint64_t view, Report const& report)
+    {
+        Writer w(Tag::Consensus);
+        w.u8(8);
+        w.u64(r);
+        w.u64(view);
+        report.encode(w);
+        for (auto from : {1, 2})
+            node.receive(from, w.bytes);
+    }
+    std::map<uint64_t, Report> reports(uint64_t view)
+    {
+        std::map<uint64_t, Report> result;
+        for (auto const& frame : node.network.frames)
+        {
+            Reader in(frame);
+            in.u8();
+            if (in.u8() != 8)
+                continue;
+            auto r = in.u64();
+            assert(in.u64() == view);
+            assert(result.emplace(r, Report::decode(in, view)).second);
+        }
+        node.network.frames.clear();
+        return result;
+    }
+};
+
+void suffixRecovery()
+{
+    using namespace std::chrono_literals;
+    Suffix x;
+    std::string parent(32, 0);
+    std::vector<Suffix::Block> chain(1);
+    for (unsigned i = 1; i <= 5; ++i)
+    {
+        auto b = x.block(i, parent, i <= 2 ? std::to_string(i) : "");
+        parent = b.hash;
+        chain.push_back(b);
+        if (i != 4) // node 4 proposes its own empty descendant
+            x.proposal(i, b);
+        if (i < 4)
+            x.votes(i, b);
+        FakeClock::t += 100ms;
+    }
+    assert(x.engine.notarizedSlot() == 3 && !x.engine.finalizedSlot());
+    x.node.network.frames.clear();
+    FakeClock::t += 8499ms;
+    x.engine.tick();
+    assert(x.node.network.frames.empty());
+    FakeClock::t += 1ms;
+    x.engine.tick(); // 9Δ after slot 1 opened, not after notarization of 3
+    assert(x.node.network.frames.size() == 1);
+    Reader timeout(x.node.network.frames.front());
+    timeout.u8();
+    assert(timeout.u8() == 7 && timeout.u64() == 1 && timeout.u64() == 1 && timeout.u64() == 5);
+    x.change(1, 1, 1, 4);
+    x.change(1, 1, 1, 4);
+    x.change(1, 1, 2, 5); // later requests do not erase the vote for view 1
+    assert(x.engine.notarizedSlot() == 3 && !x.engine.viewChanges());
+    x.change(2, 1, 1, 5);
+    assert(!x.engine.notarizedSlot() && x.engine.largestRewind() == 3);
+    auto reports = x.reports(1);
+    assert(reports.size() == 5);
+    for (unsigned i = 1; i <= 5; ++i)
+        for (unsigned phase = 0; phase < 4; ++phase)
+            assert(reports.at(i).last[phase].hash == (i + phase <= 4 ? chain[i].hash : ""));
+    x.change(2, 1, 1, 5); // duplicate certificate
+    x.votes(4, chain[4]); // late votes cannot complete the abandoned branch
+    assert(!x.node.executed && x.node.network.frames.empty());
+
+    // A retry must wait for fresh proof and fresh votes, even with the
+    // same digest. Deliver the child proposal before the parent quorum.
+    for (unsigned r = 1; r <= 5; ++r)
+        x.proposal(r, chain[r], 1);
+    assert(x.node.network.frames.empty());
+    for (unsigned r = 1; r <= 5; ++r)
+    {
+        x.evidence(r, 1, reports.at(r));
+        x.votes(r, chain[r]);
+        assert(x.engine.notarizedSlot() == r - 1);
+        x.votes(r, chain[r], 1);
+        assert(x.engine.notarizedSlot() == r);
+        assert(x.node.executed == (r >= 4 ? r - 3 : 0));
+    }
+    assert(x.engine.finalizedSlot() == 2 && x.engine.viewChanges() == 1);
+
+    // A laggard can still be helped. The finalized prefix is immutable.
+    x.change(1, 1, 2, 5);
+    x.change(2, 1, 2, 5);
+    assert(x.engine.finalizedSlot() == 2 && x.engine.notarizedSlot() == 2);
+    assert(x.node.executed == 2);
+    auto second = x.reports(2);
+    assert(second.at(1).last[3].view == 1);
+    auto bad = x.block(1, std::string(32, 0), "2");
+    x.proposal(1, bad, 2);
+    x.evidence(1, 2, {});
+    x.votes(1, bad, 2);
+    assert(x.node.network.frames.empty() && x.node.executed == 2);
+}
+
+void replaceNotarized()
+{
+    Suffix x;
+    x.node.available = 1;
+    auto a = x.block(1, std::string(32, 0), "1");
+    auto old = x.block(2, a.hash, "");
+    x.proposal(1, a);
+    x.votes(1, a);
+    x.proposal(2, old);
+    x.votes(2, old);
+    assert(x.engine.notarizedSlot() == 2);
+    x.change(1, 1, 1, 3);
+    assert(!x.engine.viewChanges());
+    x.change(2, 1, 1, 3); // f+1 triggers self-relay
+    auto reports = x.reports(1);
+    assert(reports.size() == 3 && x.engine.largestRewind() == 2);
+    x.node.available = 2;
+    // Slot 2 had no vote-3 or vote-4 lock. Replace its empty block with
+    // a real batch and rebuild slot 3 against the replacement hash.
+    auto b = x.block(2, a.hash, "2");
+    auto c = x.block(3, b.hash, "");
+    auto d = x.block(4, c.hash, "");
+    auto e = x.block(5, d.hash, "");
+    unsigned r = 0;
+    for (auto const& value : {a, b, c})
+    {
+        ++r;
+        x.evidence(r, 1, reports.at(r));
+        x.proposal(r, value, 1);
+        x.votes(r, value, 1);
+        assert(x.engine.notarizedSlot() == r);
+    }
+    x.votes(4, d); // a genuinely new slot resumes at view zero
+    assert(x.node.executed == 1);
+    x.proposal(5, e);
+    x.votes(5, e);
+    assert(x.node.executed == 2);
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 2 && std::string(argv[1]) == "--stress")
+    {
+        for (unsigned n : {4, 7, 10})
+            for (bool hints : {false, true})
+                for (unsigned seed = 1; seed <= 1200; ++seed)
+                {
+                    crash("tetrabft", n, seed, hints, Failure::Staggered);
+                    if (seed <= 200)
+                        crash("tetrabft", n, seed, hints, Failure::LastBatch);
+                }
+        std::cout << "TetraBFT passed 8400 crash schedules with matching finalized chains\n";
+        return 0;
+    }
+    if (argc != 1)
+        return 2;
+    suffixRecovery();
+    replaceNotarized();
     evidence();
     tetraChain();
     simpleThresholds();
@@ -419,5 +674,14 @@ int main()
         if (name != "tetrabft")
             simulate(name, 4, 9, true);
     }
-    std::cout << "TetraBFT and Simple-IT passed 98 healthy and 192 crash schedules plus threshold checks\n";
+    // Include prior stalls with partially delivered proposals, concurrent
+    // changes and no new client input after the last disconnect.
+    for (unsigned n : {4, 7, 10})
+        for (unsigned seed : {1, 2, 9, 27, 32, 155, 244, 501})
+            for (bool hints : {false, true})
+                for (auto failure : {Failure::Staggered, Failure::LastBatch})
+                    crash("tetrabft", n, seed, hints, failure);
+    std::cout << "TetraBFT and Simple-IT passed 98 healthy and 288 crash schedules, "
+                 "suffix recovery and threshold checks\n";
+    return 0;
 }

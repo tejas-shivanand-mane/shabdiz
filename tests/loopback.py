@@ -85,6 +85,8 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
             assert result["early_proposal_pct"] == 0
     else:
         assert result["pipeline"] is None and result["catch_up"] is None
+    if protocol == "tetrabft":
+        assert result["recovery"] == "suffix_view_change"
     # Proposal totals omit leaders killed before the final report.
     if not crashes and protocol == "tetrabft":
         # One batch in flight forces three empty descendants per real block.
@@ -116,7 +118,7 @@ with tempfile.TemporaryDirectory() as directory:
         run(path, 4, protocol, "off", 400, delay_us=5000)
     for protocol in ("forget_it", "tetrabft", "simple_it", "simple_it_bracha"):
         run(path, 4, protocol, "off", 400, crashes=(1,), delay_us=2000)
-    for protocol in ("forget_it", "pbft_rotating"):
+    for protocol in ("forget_it", "tetrabft", "pbft_rotating"):
         run(path, 4, protocol, "off", 400, crashes=(1,), skip=False)
     # The other protocols use the same delay on remote consensus deliveries.
     for protocol in ("shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha"):

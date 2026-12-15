@@ -111,7 +111,7 @@ Client::report() const
     auto pipeline = config.protocol != "shabdiz" ? "null" : config.pipeline ? "true" : "false";
     auto catchUp = config.protocol != "shabdiz" ? "null" : config.catchUp ? "true" : "false";
     auto pbftTimeout = config.pbft() ? std::to_string(config.pbftTimeoutMs) : "null";
-    auto recovery = config.protocol == "tetrabft" ? "first_unresolved_slot"
+    auto recovery = config.protocol == "tetrabft" ? "suffix_view_change"
                   : config.protocol.starts_with("simple_it") ? "reliable_notification"
                   : config.pbft() ? "signed_view_change"
                   : config.protocol == "forget_it" ? "guarded_view_change" : "wish";

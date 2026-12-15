@@ -4,40 +4,54 @@
 #include "TetraEvidence.h"
 #include "replica.h"
 #include <algorithm>
+#include <optional>
 
 namespace consensus
 {
-// Section 6, specialized to the benchmark's crash-stop workload. Keep a
-// notarized prefix and repair its first unresolved slot. Recovery uses a
-// separate vote bucket per (slot, view), even for an identical proposal.
+// Multi-shot TetraBFT (section 6). A notarization unlocks the next
+// vote. Only finalization makes the corresponding application state
+// irreversible. A view change can therefore rewind the notarization tip.
 template <class Node, class Timer = Clock> class TetraBFT final : public Protocol
 {
     using Block = tetra::Block;
     enum Kind : unsigned { Proposal = 0, Vote = 6, Change, Evidence, Retry, Revote };
     static constexpr uint64_t Window = 64;
+    static constexpr uint64_t Finality = 4;
     struct Round
     {
         Block proposal;
         DigestVotes<unsigned, std::string> votes;
         tetra::Reports reports;
         bool voted = false;
+        bool superseded = false;
     };
     struct Slot
     {
         uint64_t view = 0, requested = 0, batches = 0, lastReal = 0;
-        Block fixed;
+        Block notarizedBlock;
         tetra::Report history;
-        std::map<unsigned, uint64_t> wishes;
+        // Keep distinct requests per view until installation. A peer
+        // can request the next view while the last quorum is in flight.
+        std::map<uint64_t, std::map<unsigned, uint64_t>> wishes;
         std::map<uint64_t, Round> rounds;
-        typename Timer::time_point entered = Timer::now();
+        std::optional<typename Timer::time_point> entered;
+        typename Timer::time_point lastRequest{};
+        uint64_t installedEnd = 0;
     };
     Node& node;
     unsigned const n, q, f;
     std::set<unsigned> missing;
     std::map<uint64_t, Slot> slots;
-    uint64_t notarized = 0;
+    uint64_t notarized = 0, finalized = 0;
+    uint64_t changes = 0, maxRewind = 0;
 
-    unsigned leader(uint64_t r, uint64_t view) const { return ((r - 1) % n + view % n) % n + 1; }
+    unsigned leader(uint64_t r, uint64_t view) const
+    {
+        // Normal slots rotate. Give a recovery view one deterministic
+        // coordinator across its suffix, rotating on further failures.
+        // With n=4 a four-slot retry must not require all four leaders.
+        return view ? view % n + 1 : (r - 1) % n + 1;
+    }
 
     static std::string hash(uint64_t r, std::string const& parent, std::string const& data)
     {
@@ -66,7 +80,9 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
             out.u64(view);
         if (kind == Evidence)
             slots.at(r).history.encode(out);
-        else if (kind != Change)
+        else if (kind == Change)
+            out.u64(slots.at(r).wishes.at(view).at(node.self));
+        else
         {
             out.string(b.hash);
             if (kind == Proposal || kind == Retry)
@@ -78,72 +94,169 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
         node.network.broadcast(out.bytes);
     }
 
-    void request(uint64_t r, Slot& s, uint64_t target)
+    // Three unfinalized notarizations, the current slot and at most
+    // one pipelined child. A far-future packet cannot extend this window.
+    uint64_t activeEnd(uint64_t first) const
     {
+        // A laggard may request an already finalized slot. Include
+        // those immutable replies separately from the five open slots.
+        auto limit = std::max(first, finalized + 1) + Finality;
+        auto end = std::max(first, notarized + 1);
+        for (auto it = slots.upper_bound(end); it != slots.end() && it->first <= limit; ++it)
+        {
+            auto const& s = it->second;
+            auto round = s.rounds.find(s.view);
+            if (s.view || (round != s.rounds.end() && !round->second.proposal.hash.empty()))
+                end = it->first;
+        }
+        return end;
+    }
+
+    void request(uint64_t first, uint64_t target)
+    {
+        auto& s = slots.at(first);
         if (target <= s.requested || target <= s.view)
             return;
         s.requested = target;
-        s.wishes[node.self] = target;
-        s.entered = Timer::now();
-        send(Change, r, target);
+        // Bound pending requests even during a prolonged loss of quorum.
+        if (target > 2 * n)
+            s.wishes.erase(s.wishes.begin(), s.wishes.lower_bound(target - 2 * n));
+        s.wishes[target][node.self] = activeEnd(first);
+        s.lastRequest = Timer::now();
+        send(Change, first, target);
     }
 
-    void nextView(uint64_t r, Slot& s)
+    // Algorithm 2. Keep all four phases of prior votes, including the
+    // previous distinct votes used by the safety predicates. Discard old
+    // candidates, votes and timers, retaining buffered *new* view traffic.
+    void install(uint64_t first, uint64_t end, uint64_t view)
     {
-        auto v = std::max(s.requested, s.view) + 1;
-        while (missing.count(leader(r, v)))
-            ++v;
-        request(r, s, v);
+        auto& root = slots.at(first);
+        bool extension = root.view == view;
+        if (extension)
+        {
+            // A delayed peer may have observed one more child. Never
+            // invalidate a second time on duplicates of the same change.
+            if (end <= root.installedEnd)
+                return;
+            first = root.installedEnd + 1;
+        }
+        else
+        {
+            // The pipeline can advance while requests are in flight.
+            // Tell peers about any newly opened slots before replay.
+            auto localEnd = activeEnd(first);
+            if (localEnd > end)
+            {
+                root.wishes[view][node.self] = localEnd;
+                send(Change, first, view);
+                end = localEnd;
+            }
+            ++changes;
+        }
+        auto rewindTo = std::max(first - 1, finalized);
+        if (rewindTo < notarized)
+        {
+            maxRewind = std::max(maxRewind, notarized - rewindTo);
+            notarized = rewindTo;
+        }
+        for (auto r = first; r <= end; ++r)
+        {
+            auto& s = slots[r];
+            if (s.view >= view)
+            {
+                // An overlapping recovery has already advanced this slot.
+                // A vote made before its ancestor changed cannot supply
+                // a phase in the new chain, even if the hashes coincide.
+                if (r > finalized && s.rounds.at(s.view).voted)
+                    s.rounds.at(s.view).superseded = true;
+                continue;
+            }
+            s.view = view;
+            s.requested = std::max(s.requested, view);
+            s.installedEnd = end;
+            s.wishes.erase(s.wishes.begin(), s.wishes.lower_bound(view));
+            s.entered.reset();
+            if (r > finalized)
+            {
+                s.notarizedBlock = {};
+                s.batches = s.lastReal = 0;
+            }
+            s.rounds.erase(s.rounds.begin(), s.rounds.lower_bound(view));
+            s.rounds[view].reports.emplace(node.self, s.history);
+            send(Evidence, r, view);
+            if (r <= finalized)
+                supportFinalized(r, s);
+        }
+        root.installedEnd = end;
+        // Descendant timers restart as their parents are proposed again.
+        if (!extension && end > finalized)
+            slots.at(std::max(first, finalized + 1)).entered = Timer::now();
     }
 
-    void change(uint64_t r, Slot& s)
+    void change(uint64_t first, uint64_t target)
     {
-        // A single peer cannot install a view. Higher wishes also count
-        // toward lower targets, so differing disconnect hints can converge.
-        std::vector<uint64_t> ahead;
-        for (auto const& [id, v] : s.wishes)
-            if (v > s.view)
-                ahead.push_back(v);
-        if (ahead.size() <= f)
+        auto& s = slots.at(first);
+        if (target < s.view)
             return;
-        std::sort(ahead.begin(), ahead.end(), std::greater<uint64_t>());
-        auto target = ahead[f];
-        if (target > s.requested)
-            request(r, s, target);
-        // The f+1-th highest target may have replaced our own smaller
-        // request. Count the updated wishes, one per authenticated peer.
-        ahead.clear();
-        for (auto const& [id, v] : s.wishes)
-            if (v > s.view)
-                ahead.push_back(v);
-        if (ahead.size() < q)
+        auto& votes = s.wishes[target];
+        if (votes.size() > f && target > s.requested)
+            request(first, target);
+        if (votes.size() < q)
             return;
-        std::sort(ahead.begin(), ahead.end(), std::greater<uint64_t>());
-        uint64_t confirmed = ahead[q - 1];
-        if (confirmed < s.requested)
-            return;
-        s.view = confirmed;
-        s.entered = Timer::now();
-        s.rounds.erase(s.rounds.begin(), s.rounds.lower_bound(confirmed));
-        s.rounds[confirmed].reports.emplace(node.self, s.history);
-        send(Evidence, r, confirmed);
+        uint64_t end = first;
+        for (auto const& [id, through] : votes)
+            end = std::max(end, through);
+        install(first, end, target);
     }
 
-    // Prefer the latest voted value when it extends this prefix. This
-    // preserves a partially broadcast batch, including empty descendants.
+    void nextView(uint64_t first)
+    {
+        auto end = activeEnd(first);
+        uint64_t target = 0;
+        for (auto r = first; r <= end; ++r)
+        {
+            auto& s = slots[r];
+            target = std::max({target, s.view, s.requested});
+        }
+        do { ++target; } while (missing.count(leader(first, target)));
+        request(first, target);
+        change(first, target);
+    }
+
+    bool extends(Block const& b, Block const& parent, Slot const& prev, uint64_t r)
+    {
+        if (b.parent != parent.hash)
+            return false;
+        return b.data.empty() ? prev.lastReal && r - prev.lastReal <= 3
+                              : node.sequence(b.data) == prev.batches + 1;
+    }
+
     void propose(uint64_t r, Slot& s, Round& round, Block const& parent)
     {
         if (node.self != leader(r, s.view) || !round.proposal.hash.empty() ||
             (s.view && round.reports.size() < q))
             return;
-        Block b = s.fixed;
-        if (b.hash.empty())
+        auto safe = [&](Block const& b) {
+            return tetra::safe(round.reports, s.view, q, f, b.hash, true);
+        };
+        Block b;
+        if (r <= finalized)
         {
-            auto& prev = slots.at(r - 1);
+            b = s.notarizedBlock;
+            if (!safe(b))
+                return;
+        }
+        else
+        {
+            auto const& prev = slots.at(r - 1);
+            // A prior vote is a candidate, not a lock. Check Rule 1 and
+            // the rebuilt parent, including the client sequence number.
             tetra::Report const* best = nullptr;
             for (auto const& [id, report] : round.reports)
-                if (report.block.parent == parent.hash &&
-                    (!best || report.last[0].view > best->last[0].view))
+                if (!report.block.hash.empty() &&
+                    (!best || report.last[0].view > best->last[0].view) &&
+                    extends(report.block, parent, prev, r) && safe(report.block))
                     best = &report;
             if (best)
                 b = best->block;
@@ -156,10 +269,10 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
                 if (data)
                     b.data = std::move(*data);
                 b.hash = hash(r, b.parent, b.data);
+                if (!safe(b))
+                    return;
             }
         }
-        if (!tetra::safe(round.reports, s.view, q, f, b.hash, true))
-            return;
         round.proposal = std::move(b);
         ++node.proposals;
         send(s.view ? Retry : Proposal, r, s.view, round.proposal);
@@ -167,25 +280,23 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
 
     bool vote(uint64_t r, Slot& s, Round& round)
     {
-        if (round.voted)
-            return true;
         auto const& b = round.proposal;
-        if (b.hash.empty() || (!s.fixed.hash.empty() && s.fixed.hash != b.hash) ||
+        if (round.voted)
+            return !round.superseded;
+        if (b.hash.empty() || (!s.notarizedBlock.hash.empty() && s.notarizedBlock.hash != b.hash) ||
             !tetra::safe(round.reports, s.view, q, f, b.hash, false))
             return false;
-        if (s.fixed.hash.empty())
+        if (r > finalized)
         {
             auto const& prev = slots.at(r - 1);
-            if (b.parent != prev.fixed.hash ||
-                (b.data.empty() ? (!prev.lastReal || r - prev.lastReal > 3)
-                                : node.sequence(b.data) != prev.batches + 1))
+            if (!extends(b, prev.notarizedBlock, prev, r))
                 return false;
             s.batches = prev.batches + !b.data.empty();
             s.lastReal = b.data.empty() ? prev.lastReal : r;
-            for (unsigned phase = 1; phase < 4 && phase < r; ++phase)
+            for (unsigned phase = 1; phase < Finality && r - phase > finalized; ++phase)
             {
                 auto& ancestor = slots.at(r - phase);
-                ancestor.history.record(phase, ancestor.history.last[0].view, ancestor.fixed);
+                ancestor.history.record(phase, ancestor.view, ancestor.notarizedBlock);
             }
         }
         round.voted = true;
@@ -193,6 +304,15 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
         round.votes.record(node.self, b.hash);
         send(s.view ? Revote : Vote, r, s.view, b);
         return true;
+    }
+
+    // The retry leader and the proof quorum may have arrived before
+    // the change certificate. Only ever assist with the decided value.
+    void supportFinalized(uint64_t r, Slot& s)
+    {
+        auto& round = s.rounds.at(s.view);
+        propose(r, s, round, {});
+        vote(r, s, round);
     }
 
     void drive(bool timer = false)
@@ -203,45 +323,75 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
             auto& s = slots[r];
             auto const& prev = slots.at(notarized);
             auto& round = s.rounds[s.view];
-            if (s.requested <= s.view)
+            propose(r, s, round, prev.notarizedBlock);
+            if (!round.proposal.hash.empty())
             {
-                propose(r, s, round, prev.fixed);
+                if (!s.entered)
+                    s.entered = Timer::now();
+                auto& child = slots[r + 1];
+                if (!child.entered)
+                    child.entered = Timer::now();
                 if (vote(r, s, round))
                 {
-                    // Voting enables the next proposal. A quorum enables
-                    // the next vote, and four notarizations finalize a block.
-                    auto& child = slots[r + 1];
-                    if (child.requested <= child.view)
-                        propose(r + 1, child, child.rounds[child.view], round.proposal);
+                    propose(r + 1, child, child.rounds[child.view], round.proposal);
                     if (round.votes.count(round.proposal.hash) >= q)
                     {
-                        s.fixed = round.proposal;
+                        s.notarizedBlock = round.proposal;
                         ++notarized;
-                        if (r >= 4)
+                        if (r - finalized >= Finality)
                         {
-                            auto const& data = slots.at(r - 3).fixed.data;
-                            if (!data.empty())
-                                node.commit(data);
+                            ++finalized;
+                            auto& decided = slots.at(finalized);
+                            decided.entered.reset();
+                            if (!decided.notarizedBlock.data.empty())
+                                node.commit(decided.notarizedBlock.data);
+                            if (finalized > Window)
+                                slots.erase(finalized - Window - 1);
                         }
-                        if (r > Window + 4)
-                            slots.erase(r - Window - 5);
-                        child.entered = Timer::now();
                         continue;
                     }
                 }
             }
-            auto target = std::max(s.view, s.requested);
-            bool expired = timer && Timer::now() - s.entered >=
-                           std::chrono::milliseconds(9ull * node.config.deltaMs);
-            if ((missing.count(leader(r, target)) || expired) &&
-                (!round.proposal.hash.empty() || (prev.lastReal && r - prev.lastReal <= 3) ||
-                 node.input(prev.batches + 1)))
+            // A slot timer runs through notarization, until its fourth
+            // linked quorum. Empty drain descendants alone need no work.
+            auto first = finalized + 1;
+            auto& root = slots.at(first);
+            bool failed = missing.count(leader(r, s.view));
+            if (!timer && !failed)
+                return;
+
+            auto now = Timer::now();
+            if (!root.entered)
+                root.entered = now;
+            auto timeout = std::chrono::milliseconds(9ull * node.config.deltaMs);
+            // A peer may have missed the leader's last proposal and
+            // still need a slot that we just finalized. Only after our
+            // own timeout, coordinate on the oldest outstanding request.
+            // Finalized blocks are immutable even on a certified retry.
+            if (now - *root.entered >= timeout)
             {
-                nextView(r, s);
-                change(r, s);
-                if (target != s.view && s.requested == s.view)
-                    continue;
+                for (auto i = first > Finality ? first - Finality : 1; i < first; ++i)
+                {
+                    auto& lag = slots.at(i);
+                    if (!lag.wishes.empty() && lag.wishes.rbegin()->first > lag.view)
+                    {
+                        if (lag.requested <= lag.view || now - lag.lastRequest >= timeout)
+                            nextView(i);
+                        return;
+                    }
+                }
             }
+            if (round.proposal.hash.empty() && prev.lastReal <= finalized &&
+                !node.input(prev.batches + 1))
+                return;
+            if (root.requested > root.view)
+            {
+                if (missing.count(leader(first, root.requested)) ||
+                    now - root.lastRequest >= timeout)
+                    nextView(first);
+            }
+            else if (failed || now - *root.entered >= timeout)
+                nextView(first);
             return;
         }
     }
@@ -250,25 +400,17 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
     explicit TetraBFT(Node& replica)
         : node(replica), n(node.config.count()), q(node.config.quorum()), f(n - q)
     {
-        slots[0].fixed.hash.assign(SHA256_DIGEST_LENGTH, '\0');
+        slots[0].notarizedBlock.hash.assign(SHA256_DIGEST_LENGTH, '\0');
+        slots[1].entered = Timer::now();
     }
 
-    void tick() override
-    {
-        // Help a laggard that lost the last vote before a crash. A fixed
-        // block may only be re-voted with exactly the same digest.
-        for (auto& [r, s] : slots)
-            if (r && r <= notarized && !s.wishes.empty() && s.requested <= s.view &&
-                Timer::now() - s.entered >= std::chrono::milliseconds(9ull * node.config.deltaMs))
-                for (auto const& [id, v] : s.wishes)
-                    if (v > s.view)
-                    {
-                        request(r, s, v);
-                        change(r, s);
-                        break;
-                    }
-        drive(true);
-    }
+    uint64_t viewChanges() const { return changes; }
+    uint64_t largestRewind() const { return maxRewind; }
+    uint64_t finalizedSlot() const { return finalized; }
+    uint64_t notarizedSlot() const { return notarized; }
+    std::string const& finalizedHash() const { return slots.at(finalized).notarizedBlock.hash; }
+
+    void tick() override { drive(true); }
     void inputAvailable() override { drive(); }
     void unavailable(std::set<unsigned> const& suspects) override
     {
@@ -289,7 +431,8 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
         }
         auto& s = slots[r];
         auto view = kind > Vote ? in.u64() : 0;
-        if (view < s.view || view - s.view > 2 * n || (kind > Vote && !view) ||
+        auto horizon = kind == Change ? s.requested : s.view;
+        if (view < s.view || view > horizon + 2 * n || (kind > Vote && !view) ||
             (r <= notarized && !view))
         {
             in.rest();
@@ -297,11 +440,16 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
         }
         if (kind == Change)
         {
+            auto end = in.u64();
             in.finish();
-            s.wishes[from] = std::max(s.wishes[from], view);
-            if (r <= notarized && missing.count(leader(r, s.view)))
-                request(r, s, view);
-            change(r, s);
+            // At most one finality interval of immutable replies can
+            // precede the active pipeline when a peer is behind.
+            if (end < r || end - r > 2 * Finality || r > notarized + 1 ||
+                r + Finality < finalized + 1 || view + 2 * n < s.requested)
+                return;
+            auto& through = s.wishes[view][from];
+            through = std::max(end, through);
+            change(r, view);
         }
         else
         {
@@ -330,14 +478,11 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
                 round.votes.record(from, h);
             }
         }
-        if (r <= notarized && s.view && s.requested <= s.view)
-        {
-            auto& round = s.rounds[s.view];
-            propose(r, s, round, {});
-            vote(r, s, round);
-        }
-        else
-            drive();
+        // A peer can be one quorum behind at a disconnect. Support
+        // recovery of a finalized slot only for the identical block.
+        if (r <= finalized && view == s.view && view)
+            supportFinalized(r, s);
+        drive();
     }
 };
 } // namespace consensus
