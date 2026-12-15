@@ -1,18 +1,20 @@
 # Shabdiz
 
-A standalone C++20 benchmark for Shabdiz, Forget-IT, TetraBFT, Simple-IT and PBFT.
-They share a transport, client, write workload and measurements. One binary
-runs either a replica or the client. There is no Stellar Core build step.
+A standalone C++20 benchmark for Shabdiz, IT-HS, Forget-IT, TetraBFT, Simple-IT and PBFT.
+They share a transport, client, workload and measurements. One binary
+runs a replica, a coordinating client or an auxiliary load generator. There is no Stellar Core build step.
 
 ## Benchmark scope
 
 Use these labels when comparing implementations. The benchmark measures
-client acknowledgments for individual writes in a common replicated log.
+client acknowledgments for individual requests. Writes use a common replicated log.
+The synthetic read workload acknowledges reads without performing a lookup.
 The protocol paths and their limitations are described below.
 
 | Series | Protocol reference | Scope of this implementation |
 | --- | --- | --- |
 | Shabdiz on / off | Algorithms 1 and 2, §10.2 | On allows proposing over the prepared parent. Off gates the fast proposal on local parent commit, while retaining early view advancement. Catch-up reports are independently configurable. |
+| IT-HS | [Blog Part One](https://decentralizedthoughts.github.io/2021-09-20-information-theoretic-hotstuff-it-hs-part-one/) | One agreement per batch, full values, synchronized views, fixed initial leader by default. |
 | Forget-IT | [Algorithm 1](https://eprint.iacr.org/2026/355) | Repeated agreement instances with rotating initial leaders, ordered connections and in-memory retention. |
 | TetraBFT | [§§3.2 and 6.2](https://arxiv.org/pdf/2405.02615) | Multi-shot path with bounded suffix recovery, one coordinator per retry view and combined evidence. |
 | Simple-IT (Opt-RBC / Bracha) | [Figures 2 and 4](https://arxiv.org/abs/2606.14404) and [Opt-RBC Figure 1](https://arxiv.org/pdf/2505.02761#page=4) | Non-speculative, input-driven, with digest broadcasts and proposal retrieval. |
@@ -25,55 +27,97 @@ references, a single ACK source per worker, and the two-group input window
 are implementation choices. These trials cannot establish information-
 theoretic security, Byzantine client guarantees or restart safety.
 
-Version 8 applies the same strict, single-pass batch validator to staged
-client groups and remote values in all modes. Protocols can still perform
-different numbers of validations and cache lookups. The trial JSON and
-`trials.csv` include `benchmark_version`. Re-run all modes together after
-updating. Keep earlier measurements separate. Notebook replay checks for
-mixed versions and marks unversioned results as legacy.
+Benchmark version 9 retains the shared batch validator and adds IT-HS,
+multiple load generators, read ACKs and intervention logging. Keep versions
+separate. Use the [previous notebook](https://github.com/tejas-shivanand-mane/shabdiz/blob/71f64ae3f5b9dfcf3b6adacd4cc414d3768e37f6/RunLocal.ipynb)
+for legacy data.
 
-## Run the local notebook
+## Experiment notebooks
 
-Open [RunLocal.ipynb](RunLocal.ipynb) in Jupyter. Edit the settings at the
-top of either experiment cell, then **run that cell**. It builds the
-benchmark, starts the replicas and client, and saves results. Use a Python 3
-kernel with pandas and Matplotlib and install the system packages listed
-below. A standalone notebook fetches a pinned revision of this repository
-on first use. In a checkout it builds the current source.
+| Environment | Launch | Analyze |
+| --- | --- | --- |
+| Linux loopback | [RunLocal.ipynb](RunLocal.ipynb) | [PostProcessLocal.ipynb](PostProcessLocal.ipynb) |
+| Google Compute Engine | [RunGCP.ipynb](RunGCP.ipynb) | [PostProcessGCP.ipynb](PostProcessGCP.ipynb) |
 
-The first cell compares Shabdiz off, Shabdiz on, Forget-IT, TetraBFT,
-Simple-IT and both PBFT variants at 200 and 400 outstanding writes on four
-replicas. The order rotates over three repeats, for 42 trials. In either cell, use the
-`INCLUDE_*` flags to select baselines. Set `INCLUDE_SIMPLE_IT_BRACHA = True`
-to add Simple-IT with Bracha reliable broadcast. Set `INCLUDE_FORGET_IT`,
-`INCLUDE_TETRABFT`, `INCLUDE_SIMPLE_IT`, `INCLUDE_PBFT_FIXED` or
-`INCLUDE_PBFT_ROTATING` to `False` to omit a baseline.
-The short defaults use one second of warmup and three seconds of measurement.
-For the research fork's 60-second local trial, set `WARMUP_SECONDS = 10`
-and `MEASURE_SECONDS = 50`.
+Each study is one independent code cell. Use a Python 3.10+ Jupyter kernel
+with pandas and Matplotlib, Git and OpenSSL. The local runner also needs
+the build packages below. Inside a checkout the notebooks use the current
+source. A standalone notebook clones a pinned source revision under the
+working directory. Restart the kernel after switching revisions.
 
-Set `CATCH_UP = False` to run Algorithm 1 without the optional reports.
-In either cell, set `CRASHES = ["1@2"]` to stop replica 1 after two client
-seconds in every selected mode. The local runner checks the exact set of
-survivors and their execution histories. A healthy run expects all replicas.
-See [failure comparisons](#failure-comparisons) for longer experiments.
+The local launch cells build, execute and plot. Set `EXECUTE=False` to
+inspect a plan. For a quick smoke test, edit the first cell's `OPTIONS`
+before running it. For example, use
 
-Each `results/local-*/` folder contains trial configs, per-second client logs,
-`trials.csv`, `summary.csv`, `comparison.csv`, and separate throughput and
-latency figures in PNG and PDF. Set `REPLAY` to a folder to regenerate the
-analysis. Comparisons use matched repetitions and report the percent change
-in the mean of A relative to B and how often A had higher throughput.
+```python
+OPTIONS.update(protocols=["shabdiz_off", "shabdiz", "forget_it", "iths"],
+               sizes=[4], loads=[(1, 2, 100)], repeats=1,
+               start=1, end=6, duration=6)
+```
 
-## Vary the delay between replicas
+A load is (client processes, threads per process, outstanding requests per
+thread). The example has 200 outstanding requests. Every request travels
+individually. Replica-side batches default to 100 writes. Increasing the
+thread count while keeping the per-thread limit increases total concurrency.
+Local comparisons rotate protocol order across repetitions. Run one study
+at a time on a host. The short defaults are smoke tests. With the default
+IT-HS delay bound, use long windows covering many batches for actual comparisons.
 
-Run the second code cell in [RunLocal.ipynb](RunLocal.ipynb) independently.
-It tests the same seven modes by default, with four replicas,
-two client workers, up to 400 outstanding individual writes, and batches
-of 100. Algorithm 2 is on in both cells. The default sweep adds 0, 0.5, 1, 5, 10 and
-25 ms one way, with one second of warmup and three seconds of measurement
-per trial. Three repetitions give 126 trials. The starting protocol rotates
-and the sweep reverses direction on alternating repetitions.
-For a one-batch control at 10 ms, use `LOADS = [100]` and `DELAYS_MS = [10]`.
+### GCP study coverage
+
+[RunGCP from the research fork](https://github.com/tejas-shivanand-mane/stellar-core/blob/431cf4fc717754b52d97c3adb29d8e18f2f45bab/RunGCP.ipynb)
+defines eight active studies. The table gives one repetition of its active
+settings, with a total of 47 trials. Intervals use elapsed client seconds.
+Collection and memory summaries use the full workload.
+
+| Study | Default plan | Duration and measurement | Trials |
+| --- | --- | --- | ---: |
+| Load | Shabdiz, n=10, 100 / 150 / 200 / 300 / 400 / 500 outstanding, two client VMs from 300 | 210 s, [150, 210) | 6 |
+| Size | Forget-IT and Shabdiz, n=49 / 31 / 16 / 7 / 4, 200 outstanding | 210 s, [150, 210) | 10 |
+| Crashes | Shabdiz, n=10, stop replicas 5, 6, 7 at 100, 120, 140 s | 210 s, [0, 210) | 1 |
+| Reads | Eight modes including IT-HS, n=10, 300 outstanding, 10% and 40% reads | 210 s, [110, 150) | 16 |
+| Collection rounds | n=10, force 50 views after 90 s | 180 s | 1 |
+| Collection by placement | n=10, five replicas and client in us-west1-b, five replicas in each selected zone, 5 views after 100 s | 210 s | 5 |
+| Collection by size | n=24 / 16 / 8 / 4, 50 views after 90 s | 180 s | 4 |
+| Memory | n=4, replica 2, no pruning / normal pruning / periodic vote loss / periodic pruning pauses, 300 outstanding | 360 s | 4 |
+
+The latency placements include europe-west3-c, northamerica-northeast2-b,
+asia-northeast1-b, asia-south1-c and a same-zone control in us-west1-b.
+Report the placements or measure RTTs separately. Collection timers are
+relative to each replica's startup. Their windows can intersect different
+views. The event logs and graphs distinguish requested and observed counts.
+Memory perturbations start at view 30,000, repeat every 10,000 views and
+last 3,000 views. Shorten this schedule for a small smoke test. The
+native SCP cell is commented out in the source notebook and uses a different
+client interface. Its workload and the fleet-wide cleanup utilities are excluded.
+
+The protocol selections above reproduce the fork. Add `"iths"` to a cell's
+`protocols` for additional comparisons. The size sweep preserves the fork's
+optional IT-HS load of 100 and TetraBFT load of 600. Set `protocol_loads={}`
+for matched concurrency. Repeat measurements and keep the same configuration
+for each pair. The local delay sweep adds 0, 0.5, 1, 5, 10 and 25 ms to
+remote consensus deliveries. Compare Shabdiz on and off to isolate pipelining.
+
+### Data and figures
+
+Results live under `results/<platform>/<study>/<timestamp>/`. Archive that
+whole folder. It contains a versioned manifest, revision and source hash,
+per-trial configs, plans, raw logs and verified JSON. GCP also records the
+resolved image, host placements, build logs and source archive.
+Set `SESSION` in the matching analysis notebook to the timestamp folder.
+The default selects the newest session. Incomplete sessions raise an error.
+Use `WINDOW=(start,end)` to recompute client metrics with a different
+half-open measurement window and `TIMELINE=True` for per-second plots.
+
+The `analysis/` folder includes trials.csv, summary.csv, seconds.csv, PNG
+and PDF plots. Paired comparisons use equal loads and the same repetition.
+Positive values in paired.csv favor Shabdiz. When applicable, post_crash.csv,
+events.csv and memory.csv preserve the intervention details. Mean latency is
+weighted by ACK count within a trial. Repetitions get equal weight and
+sample standard deviations are omitted for a single run. Per-second
+percentiles stay in the raw logs. They cannot be averaged into a pooled p99.
+
+### Injected network delay
 
 The receiver timestamps each complete replica consensus frame after TLS.
 It schedules delivery for that timestamp plus the configured delay, keeps
@@ -82,23 +126,13 @@ applies once per remote message. Local votes, client writes, acknowledgments
 and trial controls bypass it. This local experiment isolates delivery delay.
 It does not emulate bandwidth, asymmetric paths, congestion or WAN TCP.
 
-Each `results/delay-*/` directory holds raw trials, logs, configs, per-mode
-means and sample standard deviations, matched comparisons, an overview and plots. Set
-`REPLAY` to that folder to regenerate the analysis. Compare Shabdiz on
-with Shabdiz off to isolate pipelining. Comparisons with the other protocols
-also include implementation differences. The recorded
-`mean_injected_us` is the average time a delayed frame spent waiting for
-delivery, including timer scheduling overhead. It excludes socket transit
-and is zero on the direct path. Delay and early-proposal diagnostics cover
-the full trial, while throughput and ACK latency cover the measurement window.
-
 ## Run from the command line
 
 On Ubuntu or Debian with a C++20 compiler and OpenSSL 3, run
 
 ```bash
 sudo apt install build-essential git libasio-dev libssl-dev openssl python3
-git clone https://github.com/tejas-shivanand-mane/shabdiz.git
+git clone -b iths-experiments https://github.com/tejas-shivanand-mane/shabdiz.git
 cd shabdiz
 make -j4
 python3 scripts/local.py
@@ -136,6 +170,7 @@ Choose a baseline with one of the following commands. Each flag applies to
 one run and leaves the config file unchanged.
 
 ```bash
+python3 scripts/local.py --protocol iths
 python3 scripts/local.py --protocol forget_it
 python3 scripts/local.py --protocol tetrabft
 python3 scripts/local.py --protocol simple_it
@@ -153,17 +188,15 @@ kills processes at the requested client seconds. It gives the replicas no
 advance notice of whom it will kill. Dropping a connection to a peer is a
 local suspicion. Each protocol still requires its own quorum evidence.
 
-Both notebook cells support these settings. For example, use ten replicas,
-400 outstanding writes, ten seconds of warmup, and 50 measured seconds with
+In the failure cell, use the following options to run ten replicas with
+400 outstanding writes for 60 seconds, including ten seconds of warmup.
 
 ```python
-CRASHES = ["1@20", "2@30", "3@40"]
-SKIP_FAILED_LEADERS = True
-DELTA_MS = 1000
-PBFT_TIMEOUT_MS = 2000
+OPTIONS.update(sizes=[10], loads=[(1, 2, 200)], start=10, end=60, duration=60,
+               crashes=[(20, 1), (30, 2), (40, 3)], hints=True)
 ```
 
-Run a matched control with `SKIP_FAILED_LEADERS = False`. This disables
+Run a matched control with `hints=False`. This disables
 disconnect hints to consensus in **every** mode. It keeps client ACK failover
 and the protocols' own timers. The equivalent CLI flag is
 `--skip-failed-leaders off`. To set the delay bound use `--delta-ms`.
@@ -171,11 +204,13 @@ The experimental protocol timers have different multipliers. A common
 delay bound does not give identical timeout durations. Choose a bound
 that covers normal processing and network delay, document it, and leave
 time for multiple recovery rounds. The client gives complete batches up
-to 15 seconds to drain after the workload ends.
+to 15 seconds to drain after the workload ends. IT-HS extends this bound
+for timed views, up to 180 seconds. Drain ACKs stay outside the window.
 
 | Mode | Response to a suspected leader | Timer without a hint |
 | --- | --- | --- |
 | Shabdiz | Issue an early Wish and collect a quorum before advancing | Initially about 2 seconds, increasing with confirmed view |
+| IT-HS | Advance the local clock past suspected leaders while keeping view numbers and quorum evidence | 10Δ views, 2Δ before a proposal |
 | PBFT | Request a signed handoff to a view with an available primary | Configured initial timeout and exponential backoff |
 | Forget-IT | Trigger the current view's vote-2 and guarded echo path | Vote-2 at 3Δ and change at 4Δ |
 | Simple-IT | Raise a timeout flag if still eligible, then use reliable notification | 8Δ for optimistic RBC or 5Δ for Bracha |
@@ -202,7 +237,7 @@ each setting. Replica 1 is also the initial ACK source. A scheduled ID
 may be a leader in one protocol and a follower in another. Separate
 targeted leader failures from fixed-ID experiments in the analysis.
 
-To check all eight settings with two crashes, run the optional matrix
+To check all nine settings with two crashes, run the optional matrix
 after building. It uses seven replicas, 2 ms injected delay, 400 outstanding
 writes, and failures of replicas 1 and 2 after client seconds 1 and 2.
 Each setting runs once with hints and once without. The script requires
@@ -215,6 +250,38 @@ make -j4 test
 build/test_multishot --stress
 python3 tests/crash_matrix.py
 ```
+
+For the experiment checks, install pandas and Matplotlib and run the
+following after building a clean checkout.
+
+```bash
+MPLBACKEND=Agg python3 tests/experiments.py
+python3 tests/cloud_loopback.py
+```
+
+The second test substitutes local directories and loopback IPs for GCE and
+runs real role processes. It does not test billing, IAM, SSH, firewall policy,
+VM dependencies, quotas or physical inter-region delay.
+
+## IT-HS
+
+This port uses the fork's [IT-HS Part One engine](https://github.com/tejas-shivanand-mane/stellar-core/blob/431cf4fc717754b52d97c3adb29d8e18f2f45bab/src/overlay/ITHSBlogConsensus.h).
+One complete write batch starts one agreement instance. The initial
+leader sends a synchronized epoch. The proposer waits 2Δ even on a healthy
+path. Views advance every 10Δ. With Δ = 1,000 ms, a sequential 100-write
+batch already has a two-second wait. State the selected Δ and variant
+when reporting these numbers. Do not generalize them to other IT-HS variants.
+
+The adapter uses replica 1 as the first leader by default. Set
+`iths_rotate=True` to rotate initial leaders by batch. Both settings
+rotate on view changes. Replicas identify each instance by batch number.
+If the start announcement is lost, replicas can fall back to their local
+batch-ready time after 2Δ. A late announcement cannot restart an instance.
+Disconnect hints accelerate the logical view clock without reducing the
+quorum or changing the lock evidence requirement. These are benchmark
+adaptations for crash-stop tests. Use `hints=False` for normal timed views.
+The delay bound, clock synchronization and measured network delay are
+distinct experimental parameters.
 
 ## PBFT
 
@@ -242,8 +309,8 @@ prepared certificate. Rotating primary handoffs are an experimental policy.
 Both modes require a connected quorum and retained history.
 After a timeout, replicas change views and carry forward the highest
 prepared value in the new view's evidence, if any. The initial timeout
-is 2,000 ms and backs off on repeated failures. Set `PBFT_TIMEOUT_MS` in
-either notebook cell or use the CLI. For a short local failover test, run
+is 2,000 ms and backs off on repeated failures. Set `pbft_timeout_ms` in
+the study options or use the CLI. For a short local failover test, run
 
 ```bash
 python3 scripts/local.py --protocol pbft_fixed --pbft-timeout-ms 200 --crash 1@4
@@ -319,9 +386,8 @@ with their native overlap enabled.
   slots, only for their exact decided values. These replies are separate
   from the five open positions in the local pipeline.
 
-  New trials record `recovery=suffix_view_change`. Both notebook cells
-  reject mixed recovery implementations. Replaying older failure runs
-  with `first_unresolved_slot` keeps their **TetraBFT (adapted)** label.
+  New trials record `recovery=suffix_view_change`. The analysis
+  rejects earlier recovery implementations.
   Rerun failure experiments before reporting suffix recovery. Crash-stop
   tests check progress and agreement under the tested schedules. They
   do not establish Byzantine safety or liveness.
@@ -357,10 +423,15 @@ Connections fail at startup if the file contents differ.
 
 | Setting | Meaning |
 | --- | --- |
-| `protocol shabdiz` | Choose `shabdiz`, `forget_it`, `tetrabft`, `simple_it`, `simple_it_bracha`, `pbft_fixed` or `pbft_rotating`. |
+| `protocol shabdiz` | Choose `shabdiz`, `iths`, `forget_it`, `tetrabft`, `simple_it`, `simple_it_bracha`, `pbft_fixed` or `pbft_rotating`. |
 | `pbft_timeout_ms 2000` | Initial PBFT view timeout in milliseconds, from 1 to 600,000. |
 | `skip_failed_leaders on` | Allow disconnect hints to expedite consensus recovery. Set `off` for the timer-only control. |
-| `delta_ms 1000` | Delay bound Δ in milliseconds for Forget-IT, TetraBFT and Simple-IT, from 1 to 600,000. This setting does not inject delay. |
+| `delta_ms 1000` | Delay bound Δ in milliseconds for IT-HS, Forget-IT, TetraBFT and Simple-IT, from 1 to 600,000. This setting does not inject delay. |
+| `iths_rotate off` | Rotate the first leader for each IT-HS instance when enabled. |
+| `read_percent 0` | Integer read percentage from 0 to 100. Reads receive an immediate ACK. |
+| `cooldown_seconds 0` | Continue traffic after the measurement interval. |
+| `client_lead_seconds 0` | Scheduled lead time after readiness. Multiple generators require a positive value. |
+| `extra_client 10.0.0.9 12100` | Auxiliary generator listening address. Each generator gets an equal share of the worker count and of each batch. |
 | `pipeline on` | Shabdiz can propose on a prepared parent. With `off` the leader waits for local parent commit. Only Shabdiz uses this setting. |
 | `catch_up on` | Enable the paper’s Algorithm 2 for Shabdiz (default). Set `off` for Algorithm 1 alone. Independent of pipelining. |
 | `replica_delay_us 0` | Added one-way consensus delivery delay in whole microseconds, from 0 to 1,000,000. Omit for normal delivery. |
@@ -371,7 +442,7 @@ Connections fail at startup if the file contents differ.
 | `seconds 10` | Measurement duration after warmup. |
 | `replica 1 127.0.0.1 9101 12000` | Replica ID, IPv4 address, consensus port and client port. |
 
-Use consecutive replica IDs from 1, in order. Shabdiz, TetraBFT, Simple-IT and PBFT accept 4 to 256 replicas.
+Use consecutive replica IDs from 1, in order. Shabdiz, IT-HS, TetraBFT, Simple-IT and PBFT accept 4 to 256 replicas.
 Forget-IT requires `n = 3f + 1`, for example 4, 7, 16, 31, or 49.
 Add or remove replica lines to change the size. Each IP and port pair must be
 unique. If omitted, the client port is 12000 + ID − 1. The client needs no
@@ -411,6 +482,32 @@ phase. The standalone application checks that a block's client group
 immediately follows its parent, including when recovering a chain.
 
 ## Run on GCP
+
+[RunGCP.ipynb](RunGCP.ipynb) previews each study by default. Review
+`CLOUD` in the selected cell and set `EXECUTE=True` to create billable
+resources. The defaults use research-488322, the tsm-sc-family image,
+tejas, default network, e2-standard-2 VMs and 50 GB balanced disks. The
+largest default placement needs 49 replicas plus one client. Check CPU
+and disk quota, SSH access and image availability first.
+
+The controller needs gcloud authentication, a synchronized clock, Git
+and OpenSSL. Internal connections need TCP 9100 for replica/control,
+12000 for requests, and 12100 between load generators. Restrict these
+ports to the VPC participants. Use `iap=True` for IAP SSH transport.
+The runner checks VM clock synchronization and builds a git archive of
+the current commit. For a preinstalled toolchain, set `install_deps=False`.
+The default installation assumes apt and passwordless sudo on fresh VMs.
+
+Each session creates a dedicated fleet. The runner reuses matching roles,
+retires surplus VMs when shrinking, and replaces roles that change zones.
+It never adopts existing VMs by prefix. It checks the session label before
+deleting its instances at exit. A hard kernel shutdown or API failure can
+leave chargeable VMs running. Inspect fleet.json and list the recorded
+label with `gcloud compute instances list --project PROJECT --filter="labels.shabdiz-run=RUN_ID"`.
+The runner does not modify VPC firewall rules. Use a clean checkout of
+src, scripts and Makefile. Notebook edits are allowed.
+
+### Manual deployment
 
 Use one VM per replica and one for the client. Build the same revision on
 each VM using the commands above, stopping after `make -j4`. The process
@@ -473,12 +570,12 @@ two-second grace period at each readiness stage.
 ## Read the results
 
 The workload comes from the [Stellar Core research fork](https://github.com/tejas-shivanand-mane/stellar-core/tree/431cf4fc717754b52d97c3adb29d8e18f2f45bab).
-One client process runs the fork's `shab_client` workers with `WORKLOAD_W`,
+Each client process runs the fork's `shab_client` workers, defaulting to `WORKLOAD_W`,
 zero inter-request delay and a per-worker window. With two workers and
 `in_flight 400`, each worker can have 200 requests outstanding.
 
 1. Each worker sends one length-prefixed `requestId|transaction` frame per
-   write to every replica over a separate TCP connection. A request ID
+   request to every replica over a separate TCP connection. A request ID
    identifies its ACK. A write ID determines its group and position.
 2. Each replica uses the fork's two-group window to order writes by ID
    across connections. Leaders propose complete serialized groups. Replicas
@@ -491,7 +588,16 @@ zero inter-request delay and a per-worker window. With two workers and
    replacement connection so that executed requests can be acknowledged
    immediately and pending ones upon execution. This control frame does
    not replay any transaction. Worker socket waits are bounded at six seconds
-   to handle silent endpoints.
+   to handle silent endpoints. IT-HS keeps a live ACK stream through
+   receive timeouts because legitimate timed views can be longer.
+
+With k load generators, generator i sends writes i, i+k, i+2k and so on.
+The coordinator synchronizes their start and computes the largest complete
+prefix at shutdown. A mixed-read multi-generator run allows extra input
+buffering behind the active groups so reads can drain behind an incomplete
+tail. In the fork's synthetic read path, a read receives an immediate ACK
+without consensus or a value lookup. These results do not measure the cost
+of linearizable reads.
 
 - `acked_ops` counts individual ACK samples received during the measurement
   window. `throughput_ops_sec` divides that count by the window duration.
@@ -503,8 +609,9 @@ zero inter-request delay and a per-worker window. With two workers and
   parent locally. The other protocols report null for `pipeline` and `catch_up`.
   The notebook leaves their early-proposal percentage blank.
 - `client_frames_per_replica` counts individual requests sent during the run.
-  Every verified replica must receive that many frames. `executed_ops` must match all
-  ACKs including warmup and drain and equal `executed_batches × batch_size`.
+  Every verified replica must receive that many frames. The total equals
+  `executed_ops + reads_acked_total + partial_ops`. Committed writes equal
+  `executed_batches × batch_size`.
   Every verified replica must report the same digest of its ordered execution history.
   The supervisor waits for complete groups and reports the uncommitted tail
   as `partial_ops`. It never adds padding requests.
@@ -528,6 +635,10 @@ from the client. Keep those results separate from individual-request runs.
 
 | File | Responsibility |
 | --- | --- |
+| [studies.py](scripts/studies.py), [experiments.py](scripts/experiments.py) and [cloud.py](scripts/cloud.py) | Expand trial plans and run local or GCP roles. |
+| [records.py](scripts/records.py) and [analysis.py](scripts/analysis.py) | Validate raw data and render figures. |
+| [iths.cpp](src/iths.cpp) and [ITHSBlogConsensus.h](src/consensus/ITHSBlogConsensus.h) | Sequential IT-HS adapter and protocol core. |
+| [distributed.cpp](src/distributed.cpp) | Coordinate multiple load generators over TLS. |
 | [main.cpp](src/main.cpp) and [config.cpp](src/config.cpp) | Select a process role and validate shared settings. |
 | [network.cpp](src/network.cpp) and [wire.h](src/wire.h) | Asio event loop, TLS connections, and length-prefixed binary frames. |
 | [client.cpp](src/client.cpp) and [shab_client.cpp](src/stellar/shab_client.cpp) | Supervise a trial, send requests and measure ACKs. |
