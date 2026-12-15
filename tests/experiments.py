@@ -1,0 +1,66 @@
+"""Check the fork's active settings and exercise validation with short local processes."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts.analysis import analyze
+from scripts.experiments import run
+from scripts.studies import GCP, LOCAL, plan
+
+
+def expect_rejection(action):
+    try:
+        action()
+    except ValueError:
+        return
+    raise AssertionError("Invalid trial accepted")
+
+
+def plans():
+    cloud = {s:plan(s,"gcp") for s in GCP}
+    assert {k:len(v) for k,v in cloud.items()} == dict(load=6,size=10,failure=1,reads=16,
+        collection_rounds=1,collection_latency=5,collection_size=4,memory=4)
+    assert [t["in_flight"] for t in cloud["load"]] == [100,150,200,300,400,500]
+    assert [t["active_clients"] for t in cloud["load"]] == [1,1,1,2,2,2]
+    assert [t["replicas"] for t in cloud["size"][::2]] == [49,31,16,7,4]
+    assert [t["replicas"] for t in cloud["collection_size"]] == [24,16,8,4]
+    assert cloud["failure"][0]["events"] == [(100,5),(120,6),(140,7)]
+    assert {(t["start"],t["end"],t["duration"]) for t in cloud["reads"]} == {(110,150,210)}
+    assert all(t["replica_zones"]==["us-west1-b"]*5+[t["remote"]]*5 for t in cloud["collection_latency"])
+    assert {t["memory_scenario"] for t in cloud["memory"]} == {
+        "drop_votes","normal_pruning","pause_pruning","never_pruned"}
+    assert all(plan(key,"local") for key in LOCAL)
+    expect_rejection(lambda:plan("failure","gcp",sizes=[7]))
+    expect_rejection(lambda:plan("size","local",sizes=[8]))
+    expect_rejection(lambda:plan("load","local",loads=[(3,1,100)]))
+    expect_rejection(lambda:plan("reads","gcp",ratios=[101]))
+    print("Verified 47 GCP trial definitions and all local plans")
+
+
+def process_checks():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = run("failure",execute=True,results=tmp,protocols=["iths","shabdiz"],
+                   sizes=[4],crashes=[(1,1)],duration=4,iths_delta_ms=20,loads=[(2,2,75)])
+        summary = analyze("failure",session=path,show=False)
+        assert (summary.post_crash_ops_sec>0).all()
+        assert (path/"analysis/post_crash.csv").exists() and (path/"analysis/paired.csv").exists()
+        folder = path/"trial-0001"
+        result = json.loads((folder/"verified.json").read_text())
+        assert result["verified_ids"]=="2,3,4" and result["active_clients"]==2
+        assert result["post_crash_ops_sec"]==json.loads((folder/"client.json").read_text())["post_crash_ops_sec"]
+        log = folder/"local.log"
+        log.write_text(log.read_text().replace("[CLIENT_SEC]", "[MISSING]", 1))
+        expect_rejection(lambda:analyze("failure",session=path,show=False))
+        path = run("reads",execute=True,results=tmp,protocols=["shabdiz"],ratios=[40,100],
+                   loads=[(2,2,75)],duration=3, start=0, end=2)
+        result = json.loads((path/"trial-0002/verified.json").read_text())
+        assert result["executed_ops"]==0 and result["reads_acked_total"]>0
+        assert len(analyze("reads",session=path,window=(1,3),show=False))==2
+
+
+if __name__=="__main__":
+    plans()
+    process_checks()

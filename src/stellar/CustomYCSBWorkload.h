@@ -57,11 +57,13 @@ generateReadUpdateOp(std::string const& key, double r, double readRatio)
 }
 
 static std::string
-generateYCSBOp()
+generateYCSBOp(unsigned readPercent = 0)
 {
     std::string key = "user" + std::to_string(zipfianNext());
     double r = static_cast<double>(std::rand()) / RAND_MAX;
 
+    if (readPercent)
+        return generateReadUpdateOp(key, r, readPercent == 100 ? 2.0 : readPercent / 100.0);
     switch (currentWorkload)
     {
         case WORKLOAD_A:

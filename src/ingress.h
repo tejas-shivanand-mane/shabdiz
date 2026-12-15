@@ -11,7 +11,7 @@ class Ingress
 {
     using Stream = stellar::experiment::ClientAckStream;
     Network& network;
-    bool initialReply;
+    bool initialReply, allowReads;
     unsigned maxPending;
     std::function<void()> onReady;
     int listener = -1;

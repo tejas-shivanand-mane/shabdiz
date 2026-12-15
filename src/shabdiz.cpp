@@ -2,6 +2,10 @@
 #include "consensus/ShabdizConsensus.h"
 #include "consensus/ShabdizTimeout.h"
 #include <deque>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include "driver.h"
 
 namespace
 {
@@ -86,7 +90,45 @@ class Shabdiz final : public Protocol
     std::deque<std::string> committed;
     Engine engine;
     uint64_t generation = 0;
-    Clock::time_point deadline{}, retry{};
+    Clock::time_point deadline{}, retry{}, started = Clock::now(), nextSample{};
+    uint64_t firstForced = 0;
+    bool complete = false;
+
+    void sample(Clock::time_point now)
+    {
+        auto const& c = node.config;
+        if (c.collectRounds && !firstForced &&
+            now - started >= std::chrono::seconds(c.collectAfter))
+        {
+            firstForced = engine.view() + 1;
+            engine.setCollectionWindow(firstForced, c.collectRounds);
+            event("armed", firstForced);
+        }
+        if (c.memory == "none" || node.self != c.measuredReplica || now < nextSample)
+            return;
+        nextSample = now + std::chrono::seconds(1);
+        std::ifstream status("/proc/self/status");
+        std::string line;
+        uint64_t rss = 0;
+        while (std::getline(status, line))
+            if (line.starts_with("VmRSS:"))
+                std::istringstream(line.substr(6)) >> rss;
+        std::ostringstream out;
+        out << "[MEMORY] unix_ms=" << unixMs() << " replica=" << node.self
+            << " scenario=" << c.memory << " view=" << engine.view()
+            << " retained_ballots=" << engine.prepareHistorySize() << " rss_kib=" << rss
+            << " dropped_votes=" << engine.droppedVotes()
+            << " skipped_prunes=" << engine.skippedPrunes() << '\n';
+        std::cerr << out.str();
+    }
+
+    void event(char const* kind, uint64_t view)
+    {
+        std::ostringstream out;
+        out << "[COLLECTION] unix_ms=" << unixMs() << " replica=" << node.self
+            << " event=" << kind << " view=" << view << '\n';
+        std::cerr << out.str();
+    }
 
     std::optional<std::string> nextBatch(std::string const& parent) const
     {
@@ -109,6 +151,13 @@ class Shabdiz final : public Protocol
                 node.early += msg.kind == Kind::FastProposal &&
                               engine.committed().view < msg.view - 1;
             }
+            if (firstForced && engine.inCollectionWindow(msg.view))
+            {
+                if (msg.kind == Kind::Collect)
+                    event("collect", msg.view);
+                if (msg.kind == Kind::SlowProposal)
+                    event("proposal", msg.view);
+            }
             auto bytes = encode(msg);
             if (!out.to)
                 node.network.broadcast(bytes);
@@ -124,6 +173,12 @@ class Shabdiz final : public Protocol
                 blocks.erase(committed.front());
                 committed.pop_front();
             }
+        }
+        if (firstForced && !complete &&
+            engine.committed().view >= firstForced + node.config.collectRounds)
+        {
+            complete = true;
+            event("complete", engine.committed().view);
         }
         if (generation != engine.timerGeneration())
         {
@@ -145,7 +200,7 @@ class Shabdiz final : public Protocol
                  [this](Block const& block) { blocks.emplace(block.hash, block); },
                  blockHash, [this](auto const& parent) { return nextBatch(parent); },
                  [this](auto const& data) { return node.valid(data); },
-                 false, false, node.config.pipeline, node.config.catchUp,
+                 node.config.memory == "never_pruned", false, node.config.pipeline, node.config.catchUp,
                  [this](Block const& parent, Block const& child) {
                      // The benchmark only admits consecutive client groups.
                      // Check the edge before voting and during catch-up.
@@ -158,6 +213,11 @@ class Shabdiz final : public Protocol
 
     void start() override
     {
+        auto const& c = node.config;
+        using Mode = Engine::MemoryExperiment;
+        if (node.self == c.measuredReplica && (c.memory == "drop_votes" || c.memory == "pause_pruning"))
+            engine.setMemoryExperiment(c.memory == "drop_votes" ? Mode::DropVotes : Mode::PausePruning,
+                                       c.windowStart, c.windowPeriod, c.windowLength);
         engine.start();
         flush();
         retry = Clock::now() + std::chrono::seconds(1);
@@ -184,6 +244,8 @@ class Shabdiz final : public Protocol
     void tick() override
     {
         auto now = Clock::now();
+        if (node.config.collectRounds || node.config.memory != "none")
+            sample(now);
         bool expired = now >= deadline;
         if (!expired && now < retry)
             return;

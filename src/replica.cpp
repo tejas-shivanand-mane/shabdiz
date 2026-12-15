@@ -14,6 +14,8 @@ Replica::Replica(Config const& cfg, unsigned id, Network& transport, std::string
 {
     if (config.protocol == "shabdiz")
         protocol = makeShabdiz(*this);
+    else if (config.protocol == "iths")
+        protocol = makeITHS(*this);
     else if (config.pbft())
         protocol = makePBFT(*this, keyDir);
     else if (config.protocol == "forget_it")
@@ -102,7 +104,7 @@ Replica::reportIfFinished()
     result.u64(ingress.received);
     result.u64(executed);
     result.u64(applied);
-    result.string(history);
+    result.string(executed ? history : digest(""));
     result.u64(proposals);
     result.u64(early);
     auto delay = network.delayStats();
@@ -119,7 +121,14 @@ Replica::receive(unsigned from, Tag tag, Reader& frame)
     if (from != 0 && tag == Tag::Consensus)
         protocol->receive(from, frame);
     else if (from == 0 && tag == Tag::Finish && !sent)
-        sent = frame.u64();
+    {
+        sent = frame.u64(); // committed writes only
+        frame.finish();
+        // A faster load generator can leave more than two partial groups
+        // queued behind a slower one. All complete groups already have ACKs.
+        if (config.clients() > 1)
+            ingress.window.closeTail(*sent / config.batchSize);
+    }
     else if (from == 0 && tag == Tag::Stop && (resultSent || !sent))
         network.finish();
     else

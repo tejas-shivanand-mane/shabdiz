@@ -352,6 +352,8 @@ Network::Impl::checkTimer()
     auto interval = self && config.pbft() ? std::min(100u, config.pbftTimeoutMs) : 50u;
     if (self && !config.pbft() && config.protocol != "shabdiz")
         interval = std::min(interval, config.deltaMs);
+    if (self && config.protocol == "iths")
+        interval = std::min(interval, 2u);
     timer.expires_after(std::chrono::milliseconds(interval));
     timer.async_wait([this](asio::error_code ec) {
         if (ec || closing)

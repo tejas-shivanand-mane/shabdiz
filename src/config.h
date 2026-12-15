@@ -24,6 +24,16 @@ struct Config
     unsigned clientThreads = 2;
     unsigned warmup = 2;
     unsigned seconds = 10;
+    unsigned cooldown = 0, readPercent = 0, clientLead = 0;
+    uint64_t startMs = 0;
+    bool rotateITHS = false;
+    // Only the secondary load generators need a rendezvous endpoint.
+    std::vector<Endpoint> extraClients;
+    unsigned clients() const { return 1 + extraClients.size(); }
+    unsigned collectAfter = 0, collectRounds = 0;
+    std::string memory = "none";
+    unsigned measuredReplica = 2;
+    uint64_t windowStart = 30000, windowPeriod = 10000, windowLength = 3000;
     std::vector<Endpoint> replicas;
     std::string fingerprint;
 

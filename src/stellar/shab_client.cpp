@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <charconv>
 #include <atomic>
+#include <optional>
 #include <memory>
 #include <sys/socket.h>
 #include <arpa/inet.h>
@@ -43,6 +44,7 @@ static std::mutex g_workloadMutex;
 static uint64_t g_nextWrite = 0;
 static uint64_t g_clientIndex = 0;
 static uint64_t g_clientCount = 1;
+static unsigned g_readPercent = 0;
 
 // ---- Serialization ----
 static std::string
@@ -56,13 +58,14 @@ serializeRequest(uint64_t requestId, int workerId, uint64_t& writeId)
 
     {
         std::lock_guard<std::mutex> lock(g_workloadMutex);
-        txn.payload = stellar::experiment::generateYCSBOp();
+        txn.payload = stellar::experiment::generateYCSBOp(g_readPercent);
         txn.txnId = txn.payload.compare(0, 5, "READ ") == 0
                         ? requestId
                         : g_nextWrite++ * g_clientCount + g_clientIndex;
     }
 
-    writeId = txn.txnId;
+    // Reserved only in the subscription metadata, never as a write ID.
+    writeId = txn.payload.starts_with("READ ") ? UINT64_MAX : txn.txnId;
     txn.timestamp = ts;
     txn.sender = "client-" + std::to_string(workerId);
 
@@ -113,18 +116,25 @@ struct Stats
 
     std::mutex mu;
     std::vector<Sample> samples;
+    uint64_t measured = 0, latencyUs = 0;
+    std::chrono::steady_clock::time_point measureFrom, measureUntil;
 
     void record(int64_t latencyUs)
     {
         std::lock_guard<std::mutex> lock(mu);
-        samples.push_back({std::chrono::steady_clock::now(), latencyUs});
+        auto now = std::chrono::steady_clock::now();
+        if (now >= measureFrom && now < measureUntil)
+        {
+            ++measured;
+            this->latencyUs += latencyUs;
+        }
+        samples.push_back({now, latencyUs});
     }
 
     void reportSecondWindow(
         std::chrono::steady_clock::time_point runStart,
         int secIndex)
     {
-        auto windowStart = runStart + std::chrono::seconds(secIndex - 1);
         auto windowEnd   = runStart + std::chrono::seconds(secIndex);
 
         std::vector<int64_t> windowLatUs;
@@ -132,21 +142,21 @@ struct Stats
         {
             std::lock_guard<std::mutex> lock(mu);
 
-            for (auto const& s : samples)
-            {
-                if (s.ackTime >= windowStart && s.ackTime < windowEnd)
-                {
-                    windowLatUs.push_back(s.latUs);
-                }
-            }
+            // ACKs are timestamped under this lock in chronological order.
+            // Retain only the current bucket, even in long cloud experiments.
+            auto stop = std::lower_bound(samples.begin(), samples.end(), windowEnd,
+                [](Sample const& s, auto t) { return s.ackTime < t; });
+            for (auto it = samples.begin(); it != stop; ++it)
+                windowLatUs.push_back(it->latUs);
+            samples.erase(samples.begin(), stop);
         }
 
         if (windowLatUs.empty())
         {
             fprintf(stderr, "[CLIENT_SEC] sec=%d requests=0 throughput=0 "
                    "avg_latency_ms=nan p50_latency_ms=nan "
-                   "p99_latency_ms=nan p999_latency_ms=nan\n",
-                   secIndex);
+                   "p99_latency_ms=nan p999_latency_ms=nan latency_sum_us=0 index=%llu\n",
+                   secIndex, (unsigned long long)g_clientIndex);
             fflush(stderr);
             return;
         }
@@ -172,14 +182,15 @@ struct Stats
 
         fprintf(stderr, "[CLIENT_SEC] sec=%d requests=%d throughput=%.0f "
                "avg_latency_ms=%.3f p50_latency_ms=%.3f "
-               "p99_latency_ms=%.3f p999_latency_ms=%.3f\n",
+               "p99_latency_ms=%.3f p999_latency_ms=%.3f latency_sum_us=%lld index=%llu\n",
                secIndex,
                n,
                throughput,
                meanMs,
                p50Ms,
                p99Ms,
-               p999Ms);
+               p999Ms, std::accumulate(windowLatUs.begin(), windowLatUs.end(), 0LL),
+               (unsigned long long)g_clientIndex);
 
         fflush(stderr);
     }
@@ -190,6 +201,7 @@ struct SharedState
     std::vector<Endpoint> replicas;
     std::set<unsigned> ready;
     unsigned quorum = 0;
+    bool timedViews = false;
     std::atomic<bool> failed{false};
 
     std::chrono::steady_clock::time_point startTime;
@@ -197,7 +209,7 @@ struct SharedState
     Stats stats;
 
     std::atomic<uint64_t> nextRequestId{0};
-    std::atomic<uint64_t> totalSent{0};
+    std::atomic<uint64_t> totalSent{0}, reads{0};
     std::atomic<uint64_t> totalAcked{0};
 
     std::atomic<bool> stopRequested{false};
@@ -351,6 +363,8 @@ struct ClientWorker
             return false;
         }
         ++shared->totalSent;
+        if (writeId == UINT64_MAX)
+            ++shared->reads;
         return true;
     }
 
@@ -445,7 +459,7 @@ struct ClientWorker
                         // A view change can also delay all ACKs. Never remove
                         // a required voter based on a read timeout alone.
                         std::lock_guard writer(sending);
-                        if (live.size() <= shared->quorum)
+                        if (shared->timedViews || live.size() <= shared->quorum)
                             continue;
                     }
                     if (n <= 0)
@@ -519,16 +533,21 @@ struct ClientWorker
 // Feed the fork's workers the same arguments as the local Stellar experiment.
 // Surviving workers continue the same write sequence through replica loss.
 Trial
-runWorkload(Config const& config, std::set<unsigned> const& ready)
+runWorkload(Config const& config, std::set<unsigned> const& ready, unsigned index,
+            uint64_t startMs, DrainTarget const& target)
 {
     using namespace std::chrono_literals;
     SharedState shared;
     shared.replicas = config.replicas;
     shared.ready = ready;
     shared.quorum = config.quorum();
+    shared.timedViews = config.protocol == "iths";
     MAX_IN_FLIGHT = config.inFlight / config.clientThreads;
-    DURATION_SEC = config.warmup + config.seconds;
-    std::vector<ClientWorker> workers(config.clientThreads);
+    DURATION_SEC = config.warmup + config.seconds + config.cooldown;
+    g_readPercent = config.readPercent;
+    g_clientIndex = index;
+    g_clientCount = config.clients();
+    std::vector<ClientWorker> workers(config.clientThreads / config.clients());
     std::vector<std::thread> threads;
     for (unsigned i = 0; i < workers.size(); ++i)
     {
@@ -536,45 +555,69 @@ runWorkload(Config const& config, std::set<unsigned> const& ready)
         workers[i].shared = &shared;
         shared.waiters.emplace_back(&workers[i].mu, &workers[i].cv);
     }
+    if (startMs)
+        std::this_thread::sleep_until(std::chrono::system_clock::time_point{std::chrono::milliseconds(startMs)});
+    auto actualStart = unixMs();
+    if (startMs && actualStart > startMs + 1000)
+        throw std::runtime_error("Missed scheduled start by over one second");
+    fprintf(stderr, "[CLIENT_START] index=%u unix_ms=%llu\n", index, (unsigned long long)actualStart);
     shared.startTime = std::chrono::steady_clock::now();
     auto start = shared.startTime + std::chrono::seconds(config.warmup);
-    auto end = start + std::chrono::seconds(config.seconds);
+    shared.stats.measureFrom = start;
+    shared.stats.measureUntil = start + std::chrono::seconds(config.seconds);
+    auto end = shared.startTime + std::chrono::seconds(DURATION_SEC);
     for (auto& worker : workers)
         threads.emplace_back(&ClientWorker::run, &worker);
 
     // A timed run can end mid-group. Wait for every complete group, without
     // padding the last one or waiting for ACKs it cannot receive.
     int second = 1;
-    while (!shared.failed && std::chrono::steady_clock::now() < end + 15s)
+    std::optional<uint64_t> expected;
+    std::exception_ptr failure;
+    // A silent IT-HS leader can cost a full 10-Delta view per group.
+    // Draining does not extend the measurement interval.
+    auto drain = 15s;
+    if (shared.timedViews)
+    {
+        uint64_t groups = 1 + config.inFlight / config.batchSize;
+        auto views = 1 + (config.count() - 1) / 3;
+        auto budget = groups * (10 * views + 2) * config.deltaMs / 1000 + 2;
+        drain = std::min(180s, std::max(15s, std::chrono::seconds(budget)));
+    }
+    while (!shared.failed && std::chrono::steady_clock::now() < end + drain)
     {
         if (second <= DURATION_SEC &&
             std::chrono::steady_clock::now() >= shared.startTime + std::chrono::seconds(second))
             shared.stats.reportSecondWindow(shared.startTime, second++);
-        if (shared.sendersDone == workers.size() &&
-            shared.totalAcked == shared.totalSent / config.batchSize * config.batchSize)
-            break;
+        if (shared.sendersDone == workers.size())
+        {
+            if (!expected)
+            {
+                try
+                {
+                    expected = shared.reads + target(shared.totalSent - shared.reads);
+                }
+                catch (...)
+                {
+                    failure = std::current_exception();
+                    break;
+                }
+            }
+            if (shared.totalAcked == *expected)
+                break;
+        }
         std::this_thread::sleep_for(5ms);
     }
     shared.stop();
     for (auto& t : threads)
         t.join();
 
-    Trial trial{shared.totalSent.load(), shared.totalAcked.load()};
-    if (shared.failed || trial.acked != trial.sent / config.batchSize * config.batchSize)
+    if (failure)
+        std::rethrow_exception(failure);
+    if (shared.failed || !expected || shared.totalAcked != *expected)
         throw std::runtime_error("Client failed or complete groups did not drain");
-
     while (second <= DURATION_SEC)
         shared.stats.reportSecondWindow(shared.startTime, second++);
-    // Same ACK-time window and weighting as RunGCP. Avoid rounding each second.
-    double latencyUs = 0;
-    for (auto const& sample : shared.stats.samples)
-        if (sample.ackTime >= start && sample.ackTime < end)
-        {
-            ++trial.measured;
-            latencyUs += sample.latUs;
-        }
-    if (!trial.measured)
-        throw std::runtime_error("No ACKs in measurement window");
-    trial.meanMs = latencyUs / (1000.0 * trial.measured);
-    return trial;
+    return {shared.totalSent, shared.totalAcked, shared.stats.measured, shared.reads,
+            shared.stats.latencyUs, actualStart};
 }

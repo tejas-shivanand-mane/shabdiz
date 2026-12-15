@@ -4,7 +4,8 @@
 
 using namespace std::chrono_literals;
 
-Client::Client(Config const& cfg, Network& transport) : config(cfg), network(transport) {}
+Client::Client(Config const& cfg, Network& transport, std::string dir)
+    : config(cfg), network(transport), keys(std::move(dir)) {}
 
 void
 Client::ready()
@@ -21,10 +22,10 @@ Client::startIfReady()
         quorumSince = Clock::now();
     if (readyNodes.size() != config.count() && Clock::now() - quorumSince < 2s)
         return;
-    trial = runWorkload(config, readyNodes);
+    trial = runClients(config, readyNodes, keys);
     progress = Clock::now();
     Writer finish(Tag::Finish);
-    finish.u64(trial.sent);
+    finish.u64(trial.writesApplied());
     for (unsigned id : readyNodes)
         network.send(id, finish.bytes);
 }
@@ -80,7 +81,7 @@ Client::receive(unsigned from, Tag tag, Reader& frame)
         auto digest = frame.string();
         if (history.empty())
             history = digest;
-        if (received != trial.sent || applied != trial.acked ||
+        if (received != trial.sent || applied != trial.writesApplied() ||
             executed * config.batchSize != applied || digest.size() != SHA256_DIGEST_LENGTH ||
             digest != history)
             throw std::runtime_error("Request, execution or history mismatch at replica " +
@@ -111,7 +112,8 @@ Client::report() const
     auto pipeline = config.protocol != "shabdiz" ? "null" : config.pipeline ? "true" : "false";
     auto catchUp = config.protocol != "shabdiz" ? "null" : config.catchUp ? "true" : "false";
     auto pbftTimeout = config.pbft() ? std::to_string(config.pbftTimeoutMs) : "null";
-    auto recovery = config.protocol == "tetrabft" ? "suffix_view_change"
+    auto recovery = config.protocol == "iths" ? "synchronized_blog_views"
+                  : config.protocol == "tetrabft" ? "suffix_view_change"
                   : config.protocol.starts_with("simple_it") ? "reliable_notification"
                   : config.pbft() ? "signed_view_change"
                   : config.protocol == "forget_it" ? "guarded_view_change" : "wish";
@@ -122,7 +124,14 @@ Client::report() const
               << "{\"protocol\":\"" << config.protocol << "\""
               << ",\"pipeline\":" << pipeline
               << ",\"catch_up\":" << catchUp
-              << ",\"benchmark_version\":8"
+              << ",\"benchmark_version\":9"
+              << ",\"iths_rotate\":" << (config.protocol != "iths" ? "null" : config.rotateITHS ? "true" : "false")
+              << ",\"active_clients\":" << config.clients()
+              << ",\"client_start_ms\":" << trial.startMs
+              << ",\"start_skew_ms\":" << trial.skewMs
+              << ",\"cooldown_seconds\":" << config.cooldown
+              << ",\"read_percent\":" << config.readPercent
+              << ",\"reads_acked_total\":" << trial.reads
               << ",\"recovery\":\"" << recovery << "\""
               << ",\"skip_failed_leaders\":" << (config.skipFailedLeaders ? "true" : "false")
               << ",\"delta_ms\":" << ((config.pbft() || config.protocol == "shabdiz")
@@ -138,14 +147,14 @@ Client::report() const
               << ",\"in_flight_per_thread\":" << config.inFlight / config.clientThreads
               << ",\"warmup_seconds\":" << config.warmup
               << ",\"seconds\":" << config.seconds
-              << ",\"workload\":\"WORKLOAD_W\""
+              << ",\"workload\":\"" << (config.readPercent ? "WORKLOAD_R" + std::to_string(config.readPercent) : "WORKLOAD_W") << "\""
               << ",\"client_frames_per_replica\":" << trial.sent
-              << ",\"executed_ops\":" << trial.acked
+              << ",\"executed_ops\":" << trial.writesApplied()
               << ",\"partial_ops\":" << trial.sent - trial.acked
               << ",\"acked_ops\":" << trial.measured
               << ",\"throughput_ops_sec\":" << double(trial.measured) / config.seconds
-              << ",\"mean_latency_ms\":" << trial.meanMs
-              << ",\"executed_batches\":" << trial.acked / config.batchSize
+              << ",\"mean_latency_ms\":" << trial.meanMs()
+              << ",\"executed_batches\":" << trial.writesApplied() / config.batchSize
               << ",\"proposals\":" << proposals
               << ",\"early_proposal_pct\":" << (proposals ? 100.0 * early / proposals : 0.0)
               << ",\"verified_ids\":\"" << verified << "\""

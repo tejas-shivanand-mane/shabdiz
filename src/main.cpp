@@ -12,10 +12,20 @@ main(int argc, char** argv)
     try
     {
         if (argc < 3 || argc > 4)
-            throw std::runtime_error("Usage: bench CONFIG client|REPLICA_ID [KEYS_ROOT]");
+            throw std::runtime_error("Usage: bench CONFIG client|load-INDEX|REPLICA_ID [KEYS_ROOT]");
         auto config = Config::load(argv[1]);
         std::string_view role = argv[2];
         unsigned id = 0;
+        std::string root = argc == 4 ? argv[3] : "keys";
+        if (role.starts_with("load-"))
+        {
+            auto last = role.data() + role.size();
+            auto [end, error] = std::from_chars(role.data() + 5, last, id);
+            if (error != std::errc{} || end != last || !id || id >= config.clients())
+                throw std::runtime_error("Unconfigured load generator");
+            serveLoad(config, id, root + "/" + std::to_string(config.count() + id));
+            return 0;
+        }
         if (role != "client")
         {
             auto last = role.data() + role.size();
@@ -23,12 +33,11 @@ main(int argc, char** argv)
             if (error != std::errc{} || end != last || id == 0 || id > config.count())
                 throw std::runtime_error("Replica ID must appear in the config");
         }
-        std::string root = argc == 4 ? argv[3] : "keys";
         auto keyDir = root + "/" + std::to_string(id);
         Network network(config, id, keyDir);
         if (id == 0)
         {
-            Client client(config, network);
+            Client client(config, network, keyDir);
             network.run(client);
         }
         else

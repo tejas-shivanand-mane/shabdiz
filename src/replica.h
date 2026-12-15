@@ -58,4 +58,5 @@ struct Replica : Network::Handler
 
 std::unique_ptr<Protocol> makeShabdiz(Replica& node);
 std::unique_ptr<Protocol> makeForgetIT(Replica& node);
+std::unique_ptr<Protocol> makeITHS(Replica& node);
 std::unique_ptr<Protocol> makePBFT(Replica& node, std::string const& keyDir);

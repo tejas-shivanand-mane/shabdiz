@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from keys import generate, replica_ids
+from keys import generate, replica_ids, extra_clients
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "build" / "bench"
@@ -19,10 +19,21 @@ def run(config, ids, keys, crashes, warmup, duration):
     schedule = dict(crashes)
     samples = {}
     processes = {}
+    aux_logs = []
     stopped = set()
     try:
         for role in reversed(ids):
             processes[role] = subprocess.Popen([BINARY, config, str(role), keys])
+        for i in range(1, extra_clients(config) + 1):
+            role = f"load-{i}"
+            if schedule:
+                # The coordinator clock triggers kills. Collect auxiliary ACK
+                # buckets after exit without ever blocking a second pipe.
+                aux_logs.append(keys.parent / (role + ".log"))
+                with aux_logs[-1].open("w") as log:
+                    processes[role] = subprocess.Popen([BINARY, config, role, keys], stderr=log)
+            else:
+                processes[role] = subprocess.Popen([BINARY, config, role, keys])
         client = processes["client"] = subprocess.Popen(
             [BINARY, config, "client", keys], stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if crashes else None, text=True)
@@ -40,6 +51,8 @@ def run(config, ids, keys, crashes, warmup, duration):
                             if processes[role].poll() is not None:
                                 raise SystemExit(f"Replica {role} exited before its scheduled crash")
                             processes[role].kill()
+                            print(f"[CRASH] second={second} replica={role} unix_ms={time.time_ns()//1000000}",
+                                  file=sys.stderr, flush=True)
                             stopped.add(role)
                             del crashes[role]
             if crashes:
@@ -69,6 +82,12 @@ def run(config, ids, keys, crashes, warmup, duration):
             raise SystemExit(f"Expected survivors {sorted(expected)}, verified {sorted(verified)}")
         result["crashes"] = ",".join(f"{i}@{s}" for i, s in schedule.items()) or "none"
         if schedule:
+            for path in aux_logs:
+                for line in path.read_text().splitlines():
+                    print(line, file=sys.stderr)
+                    if line.startswith("[CLIENT_SEC] "):
+                        second = int(line.split()[1].split("=")[1])
+                        samples[second] += int(line.split()[2].split("=")[1])
             # Ignore the one-second bucket overlapping the supervisor's kill.
             # Keep every subsequent measurement bucket, including zero ACKs.
             start = max(warmup, max(schedule.values()) + 1)
@@ -91,10 +110,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", nargs="?", type=Path, default=ROOT / "configs/local.conf")
     parser.add_argument("--protocol", choices=[
-        "shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha",
+        "shabdiz", "iths", "forget_it", "tetrabft", "simple_it", "simple_it_bracha",
         "pbft", "pbft_fixed", "pbft_rotating"])
     parser.add_argument("--skip-failed-leaders", choices=["on", "off"])
-    parser.add_argument("--delta-ms", type=int, help="Network delay bound for Forget-IT, Simple-IT and TetraBFT")
+    parser.add_argument("--delta-ms", type=int, help="Network delay bound for IT-HS, Forget-IT, Simple-IT and TetraBFT")
     parser.add_argument("--pbft-timeout-ms", type=int, help="PBFT initial view timeout (default 2000)")
     parser.add_argument("--pipeline", choices=["on", "off"])
     parser.add_argument("--catch-up", choices=["on", "off"])
@@ -123,7 +142,7 @@ def main():
     protocol = settings.get("protocol")
     pbft = protocol in ("pbft", "pbft_fixed", "pbft_rotating")
     budget = (len(ids) - 1) // 3
-    duration = int(settings.get("warmup_seconds", 2)) + int(settings.get("seconds", 10))
+    duration = int(settings.get("warmup_seconds", 2)) + int(settings.get("seconds", 10)) + int(settings.get("cooldown_seconds", 0))
     crashes = {}
     for spec in args.crash:
         try:
@@ -139,7 +158,7 @@ def main():
         config = Path(tmp) / "run.conf"
         config.write_text("\n".join(lines) + "\n")
         keys = Path(tmp) / "keys"
-        generate(ids, keys, pbft=pbft)
+        generate(ids, keys, pbft=pbft, extra=extra_clients(config))
         run(config, ids, keys, crashes, int(settings.get("warmup_seconds", 2)), duration)
 
 

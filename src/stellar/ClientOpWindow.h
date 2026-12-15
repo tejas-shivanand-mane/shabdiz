@@ -54,7 +54,8 @@ class ClientOpWindow
         std::chrono::steady_clock::time_point filledAt{};
     };
     bool mStopped = false;
-    size_t const mSize;
+    uint64_t mLimit = UINT64_MAX;
+    size_t const mSize, mBufferGroups;
     uint64_t mFirst = 0;
     std::map<uint64_t, Group> mGroups;
     std::set<uint64_t> mFinished;
@@ -62,12 +63,24 @@ class ClientOpWindow
     std::condition_variable mSpace;
 
   public:
-    explicit ClientOpWindow(size_t size) : mSize(size) {}
+    // Extra mixed-client input can be buffered behind the two active
+    // groups so final READs are never blocked by a partial write group.
+    explicit ClientOpWindow(size_t size, size_t buffered = 2)
+        : mSize(size), mBufferGroups(buffered) {}
     // Unblock readers before the standalone server joins them on shutdown.
     void stop()
     {
         std::lock_guard lock(mMutex);
         mStopped = true;
+        mSpace.notify_all();
+    }
+
+    // Once every generator has finished, discard only groups which cannot
+    // be completed. Still process delayed frames for every complete group.
+    void closeTail(uint64_t groups)
+    {
+        std::lock_guard lock(mMutex);
+        mLimit = groups;
         mSpace.notify_all();
     }
 
@@ -78,8 +91,8 @@ class ClientOpWindow
     {
         auto group = txn.txnId / mSize;
         std::unique_lock lock(mMutex);
-        mSpace.wait(lock, [&] { return mStopped || group < mFirst || group - mFirst < 2; });
-        if (mStopped)
+        mSpace.wait(lock, [&] { return mStopped || group >= mLimit || group < mFirst || group - mFirst < mBufferGroups; });
+        if (mStopped || group >= mLimit)
             return Admission::Buffered;
         if (group < mFirst || mFinished.count(group))
             return Admission::Committed;

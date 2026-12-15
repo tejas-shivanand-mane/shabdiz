@@ -44,7 +44,7 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
         if 1 in crashes:
             assert "switched ACKs" in completed.stderr
     result = json.loads(completed.stdout)
-    assert result["benchmark_version"] == 8
+    assert result["benchmark_version"] == 9
     assert result["protocol"] == ("pbft_fixed" if protocol == "pbft" else protocol)
     if pbft:
         assert result["pbft_timeout_ms"] == (180 if crashes and not skip else 2000)
@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory() as directory:
         run(path, 4, protocol, "off", 400, delay_us=5000)
     for protocol in ("forget_it", "tetrabft", "simple_it", "simple_it_bracha"):
         run(path, 4, protocol, "off", 400, crashes=(1,), delay_us=2000)
-    for protocol in ("forget_it", "tetrabft", "pbft_rotating"):
+    for protocol in ("iths", "forget_it", "tetrabft", "pbft_rotating"):
         run(path, 4, protocol, "off", 400, crashes=(1,), skip=False)
     # The other protocols use the same delay on remote consensus deliveries.
     for protocol in ("shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha"):

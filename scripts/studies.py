@@ -1,0 +1,167 @@
+"""Experiment definitions shared by RunLocal and RunGCP. No cloud calls on import."""
+
+from itertools import product
+import ipaddress
+import re
+
+BASELINES = ["shabdiz", "iths", "pbft_fixed", "pbft_rotating", "tetrabft",
+             "simple_it", "simple_it_bracha", "forget_it"]
+COMPARISON = ["shabdiz_off", "shabdiz", "forget_it", "iths", "tetrabft",
+              "simple_it", "pbft_fixed", "pbft_rotating"]
+# Each triple is (number of client processes, threads per process, window per thread).
+ONE = (1, 2, 100)
+CENTRAL = "us-central1-c"
+WEST = "us-west1-b"
+SCENARIOS = ["never_pruned", "normal_pruning", "drop_votes", "pause_pruning"]
+
+# Active settings in stellar-core 431cf4f, RunGCP cells 10,12,14,16,19,21,23,28.
+GCP = {
+    "load": dict(protocols=["shabdiz"], loads=[(1, 1, 100), (1, 2, 75), ONE,
+                                              (2, 2, 75), (2, 2, 100), (2, 2, 125)]),
+    "size": dict(protocols=["forget_it", "shabdiz"], sizes=[49, 31, 16, 7, 4],
+                 protocol_loads={"iths": (1, 1, 100), "tetrabft": (2, 2, 150)}),
+    "failure": dict(start=0, crashes=[(100, 5), (120, 6), (140, 7)]),
+    "reads": dict(protocols=BASELINES, ratios=[10, 40], start=110, end=150,
+                  loads=[(1, 2, 150)], zone="us-central1-a"),
+    "collection_rounds": dict(rounds=[50], after=90, duration=180),
+    "collection_latency": dict(rounds=[5], after=100, zone=WEST, remotes=[
+        "europe-west3-c", "northamerica-northeast2-b", "asia-northeast1-b",
+        "asia-south1-c", WEST]),
+    "collection_size": dict(rounds=[50], after=90, sizes=[24, 16, 8, 4], duration=180),
+    "memory": dict(scenarios=SCENARIOS, sizes=[4], zone="us-central1-a", measured=2,
+                   loads=[(1, 2, 150)], duration=360, window=(30000, 10000, 3000)),
+}
+
+LOCAL = {
+    "load": dict(protocols=COMPARISON, loads=[ONE, (1, 2, 200)], start=1, duration=4, repeats=3),
+    "delay": dict(protocols=COMPARISON, delays=[0, .5, 1, 5, 10, 25],
+                  loads=[(1, 2, 200)], start=1, duration=4, repeats=3),
+    "size": dict(protocols=["forget_it", "shabdiz", "iths"], sizes=[4, 7, 16], start=1),
+    "failure": dict(sizes=[10], crashes=[(100, 5), (120, 6), (140, 7)], duration=300),
+    "reads": dict(protocols=BASELINES, ratios=[10, 40], start=1, loads=[(1, 2, 150)]),
+    "collection_rounds": dict(after=30, rounds=[5, 50, 100, 300], duration=40, loads=[(1, 2, 150)]),
+    "collection_latency": dict(after=4, rounds=[5], delays=[0, 1, 5], duration=12),
+    "collection_size": dict(after=4, rounds=[5], sizes=[4, 8, 16, 24], duration=12),
+    "memory": dict(scenarios=SCENARIOS, window=(100, 1000, 100), measured=2, duration=12),
+}
+
+
+def settings(study, platform):
+    from copy import deepcopy
+    cloud = platform == "gcp"
+    if platform not in ("local", "gcp"):
+        raise ValueError("Choose local or gcp")
+    slow = study.startswith("collection_") or study == "memory"
+    defaults = dict(sizes=[10 if cloud else 4], protocols=["shabdiz"], loads=[ONE],
+                    duration=210 if cloud else 6, repeats=1, batch=100, delta_ms=1000,
+                    iths_delta_ms=1000, iths_rotate=False, pbft_timeout_ms=2000,
+                    catch_up=True, hints=True, start=150 if cloud and not slow else 0,
+                    lead=45 if cloud and not slow else 0, zone=CENTRAL if cloud else "local")
+    defaults.update(deepcopy((GCP if cloud else LOCAL)[study]))
+    return defaults
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def plan(study, platform, **overrides):
+    """Expand settings into ordered trials, preserving actual VM and thread counts."""
+    cfg = settings(study, platform)
+    allowed = set(cfg) | {"end", "client_zones", "replica_zones", "protocol_loads", "crashes"}
+    require(not (overrides.keys() - allowed), f"Unknown settings {overrides.keys() - allowed}")
+    cfg.update(overrides)
+    start, duration = cfg["start"], cfg["duration"]
+    end = cfg.get("end", duration)
+    require(all(type(v) is int and v > 0 for v in (cfg["repeats"], cfg["batch"], duration)),
+            "Invalid repetitions, batch or duration")
+    require(type(start) is int and type(end) is int and 0 <= start < end <= duration <= 86400,
+            "Use a nonempty measurement window within the workload")
+    require(all(type(cfg[k]) is bool for k in ("hints", "catch_up", "iths_rotate")), "Expected boolean")
+    require(all(type(cfg[k]) is int and 1 <= cfg[k] <= 600000
+                for k in ("delta_ms", "iths_delta_ms", "pbft_timeout_ms")), "Invalid timeout")
+    require(type(cfg["lead"]) is int and 0 <= cfg["lead"] <= 600, "Invalid start lead")
+    for key in ["sizes", "protocols", "loads", "ratios", "delays", "rounds", "scenarios", "remotes"]:
+        if key in cfg:
+            require(cfg[key] and len(set(map(str, cfg[key]))) == len(cfg[key]), f"Check {key}")
+    modes = cfg["protocols"]
+    require(set(modes) <= set(BASELINES + ["shabdiz_off"]), "Unknown protocol")
+    if study.startswith("collection_") or study == "memory":
+        require(modes == ["shabdiz"], "This intervention is specific to Shabdiz")
+    require(set(cfg.get("scenarios", [])) <= set(SCENARIOS), "Invalid memory scenario")
+    require(all(type(n) is int and 4 <= n <= 256 for n in cfg["sizes"]), "Use 4..256 replicas")
+    require(all(type(p) is int and 0 <= p <= 100 for p in cfg.get("ratios", [])), "Invalid read ratio")
+    require(all(type(n) is int and 0 <= n < 2**32 for n in cfg.get("rounds", [])), "Invalid rounds")
+    require(type(cfg.get("after", 0)) is int and 0 <= cfg.get("after", 0) < duration, "Collection trigger is outside the run")
+    a, b, length = cfg.get("window", (30000, 10000, 3000))
+    require(0 < a <= 10**12 and 0 < length < b <= 10**12, "Invalid memory window")
+    events = cfg.get("crashes", [])
+    require(not events or not (study.startswith("collection") or study=="memory"), "Use a separate failure study")
+    require(len({id for sec, id in events}) == len(events) and
+            all(type(s) is int and 0 < s < duration for s, _ in events), "Invalid crash schedule")
+    require(not events or platform == "local" or cfg["lead"] > 0, "GCP crashes require a scheduled start")
+    require(not events or max(sec for sec, node in events)+1 < end, "Include a full post-crash second")
+    require(len(cfg["loads"])==1 or not cfg.get("protocol_loads"),
+            "Use protocol_loads={} for a sweep with several loads")
+    require(len({a*b*c for a,b,c in cfg["loads"]})==len(cfg["loads"]), "Use distinct total loads")
+    trials = []
+    for remote, n in product(cfg.get("remotes", [""]), cfg["sizes"]):
+        require(len(events) <= (n - 1)//3 and all(type(i) is int and 1 <= i <= n for _, i in events),
+                "Crash schedule exceeds membership or fault budget")
+        require(1 <= cfg.get("measured", 2) <= n, "Invalid measurement replica")
+        require("forget_it" not in modes or n % 3 == 1, "Forget-IT requires n=3f+1")
+        zones = cfg.get("replica_zones", [cfg["zone"]] * n)[:n]
+        if remote:
+            require(n % 2 == 0 and "replica_zones" not in cfg, "Use an even, half-and-half placement")
+            zones = [cfg["zone"]] * (n//2) + [remote] * (n//2)
+        require(len(zones) == n, "Provide a zone for each replica")
+        for rep in range(1, cfg["repeats"] + 1):
+            order = (rep - 1) % len(modes)
+            delays = cfg.get("delays", [0])
+            for load, ratio, rounds, scenario, delay, mode in product(
+                    cfg["loads"], cfg.get("ratios", [0]), cfg.get("rounds", [0]),
+                    cfg.get("scenarios", ["none"]), delays if rep % 2 else delays[::-1],
+                    modes[order:] + modes[:order]):
+                clients, threads, window = cfg.get("protocol_loads", {}).get(mode, load)
+                limit = clients * threads * window
+                require(all(type(x) is int and x > 0 for x in (clients, threads, window)) and
+                        cfg["batch"] <= limit <= 1000000 and clients*threads <= 256 and
+                        cfg["batch"] % clients == 0, "Check load and batch size")
+                require(0 <= delay <= 1000, "Invalid delay")
+                client_zones = cfg.get("client_zones", [cfg["zone"]] * clients)[:clients]
+                require(len(client_zones) == clients and all(re.fullmatch(r"[a-z][a-z0-9-]*", z)
+                        for z in [*zones, *client_zones]), "Invalid VM placement")
+                trials.append(dict(study=study, platform=platform, trial=len(trials)+1, repeat=rep,
+                    mode=mode, protocol="shabdiz" if mode == "shabdiz_off" else mode,
+                    pipeline=mode != "shabdiz_off", catch_up=cfg["catch_up"], hints=cfg["hints"],
+                    iths_rotate=cfg["iths_rotate"], replicas=n, batch_size=cfg["batch"],
+                    active_clients=clients, threads_per_client=threads, in_flight=limit,
+                    client_threads=clients*threads, read_percent=ratio, replica_delay_us=round(delay*1000),
+                    duration=duration, start=start, end=end, lead=max(cfg["lead"], int(clients>1)),
+                    delta_ms=cfg["iths_delta_ms"] if mode == "iths" else cfg["delta_ms"],
+                    pbft_timeout_ms=cfg["pbft_timeout_ms"], events=events, replica_zones=zones,
+                    client_zones=client_zones, remote=remote, collection_rounds=rounds,
+                    collect_after_seconds=cfg.get("after", 0), memory_scenario=scenario,
+                    measured_replica=cfg.get("measured", 2), window_start=a,
+                    window_period=b, window_length=length))
+    return trials
+
+
+def config(t, replica_ips, extra_ips, peer_port=9100, client_port=12000, load_port=12100):
+    require(len(replica_ips) == t["replicas"] and len(extra_ips) + 1 == t["active_clients"],
+            "Incomplete host map")
+    for addr in [*replica_ips, *extra_ips]:
+        ipaddress.IPv4Address(addr)
+    keys = ("protocol", "batch_size", "in_flight", "client_threads", "read_percent", "delta_ms",
+            "pbft_timeout_ms", "replica_delay_us", "collect_after_seconds", "collection_rounds",
+            "memory_scenario", "measured_replica", "window_start", "window_period", "window_length")
+    lines = [f"{k} {t[k]}" for k in keys]
+    for key in ("pipeline", "catch_up", "iths_rotate", "hints"):
+        name = "skip_failed_leaders" if key == "hints" else key
+        lines.append(f"{name} {'on' if t[key] else 'off'}")
+    lines.extend([f"client_lead_seconds {t['lead']}", f"warmup_seconds {t['start']}",
+                  f"seconds {t['end'] - t['start']}", f"cooldown_seconds {t['duration'] - t['end']}"])
+    lines.extend(f"replica {i} {addr} {peer_port} {client_port}" for i, addr in enumerate(replica_ips, 1))
+    lines.extend(f"extra_client {addr} {load_port}" for addr in extra_ips)
+    return "\n".join(lines) + "\n"

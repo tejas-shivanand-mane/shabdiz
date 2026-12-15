@@ -1,0 +1,126 @@
+"""Validate a completed trial against the plan and save directly plottable records."""
+import csv
+import json
+import re
+from pathlib import Path
+
+from .studies import require
+
+
+def save(path, data):
+    path = Path(path)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+    tmp.replace(path)
+
+
+def table(path, rows):
+    if rows:
+        with path.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+            writer.writeheader()
+            writer.writerows(rows)
+
+
+def entries(text, tag):
+    for line in re.findall(r"\[" + tag + r"\] ([^\n]+)", text):
+        yield {k: int(v) if v.isdigit() else v for k, v in re.findall(r"(\w+)=([^\s]+)", line)}
+
+
+def check(folder, t):
+    r = json.loads((folder / "client.json").read_text())
+    expected = {i for i in range(1, t["replicas"] + 1)} - {i for _, i in t["events"]}
+    ids = ",".join(map(str, sorted(expected)))
+    shared = ("protocol", "replicas", "in_flight", "active_clients", "client_threads",
+              "replica_delay_us", "batch_size", "read_percent")
+    fields = {k: t[k] for k in shared}
+    shab, pbft = t["protocol"] == "shabdiz", t["protocol"].startswith("pbft")
+    fields.update(benchmark_version=9, verified_ids=ids, verified_replicas=len(expected),
+                  pipeline=t["pipeline"] if shab else None, catch_up=t["catch_up"] if shab else None,
+                  skip_failed_leaders=t["hints"], iths_rotate=t["iths_rotate"] if t["mode"]=="iths" else None,
+                  warmup_seconds=t["start"], seconds=t["end"]-t["start"],
+                  cooldown_seconds=t["duration"]-t["end"],
+                  delta_ms=None if shab or pbft else t["delta_ms"],
+                  pbft_timeout_ms=t["pbft_timeout_ms"] if pbft else None)
+    fields["recovery"] = {"shabdiz":"wish", "iths":"synchronized_blog_views",
+        "tetrabft":"suffix_view_change", "forget_it":"guarded_view_change"}.get(
+            t["protocol"], "signed_view_change" if pbft else "reliable_notification")
+    for k, v in fields.items():
+        require(r[k] == v, f"{folder.name} expected {k}={v}, got {r[k]}")
+    require(r["executed_ops"] + r["reads_acked_total"] + r["partial_ops"] == r["client_frames_per_replica"]
+            and r["executed_batches"]*r["batch_size"] == r["executed_ops"], "Frame count mismatch")
+    text = "\n".join(p.read_text(errors="replace") for p in sorted(folder.glob("*.log")))
+    starts = list(entries(text, "CLIENT_START"))
+    require(sorted(s["index"] for s in starts) == list(range(t["active_clients"])), "Missing client start")
+    times = [s["unix_ms"] for s in starts]
+    require(max(times)-min(times) == r["start_skew_ms"] <= 1000, "Client start skew")
+    origin = r["client_start_ms"]
+    require(origin == next(s["unix_ms"] for s in starts if s["index"]==0), "Inconsistent origin")
+    logs = list(entries(text, "CLIENT_SEC"))
+    samples = {(s["index"],s["sec"]): s for s in logs}
+    require(len(samples) == len(logs) == t["duration"]*t["active_clients"], "Missing or duplicate ACK buckets")
+    seconds = []
+    for i in range(1, t["duration"] + 1):
+        parts = [samples[j,i] for j in range(t["active_clients"])]
+        count = sum(x["requests"] for x in parts)
+        us = sum(x["latency_sum_us"] for x in parts)
+        seconds.append(dict(second=i, acked_ops=count, latency_sum_us=us,
+                            mean_latency_ms=us/(1000*count) if count else None,
+                            measured=t["start"] < i <= t["end"]))
+    window = seconds[t["start"]:t["end"]]
+    ops = sum(s["acked_ops"] for s in window)
+    avg = sum(s["latency_sum_us"] for s in window) / (1000*ops) if ops else 0
+    require(ops > 0 and ops == r["acked_ops"] and abs(avg-r["mean_latency_ms"]) < .00006 and
+            abs(ops/len(window)-r["throughput_ops_sec"]) < .00006, "Client measurement mismatch")
+    table(folder/"seconds.csv", seconds)
+    if t["events"]:
+        after = [s["acked_ops"] for s in window if s["second"] > max(e[0] for e in t["events"])+1]
+        r.update(post_crash_seconds=len(after), post_crash_zero_seconds=after.count(0),
+                 post_crash_ops_sec=sum(after)/len(after) if after else None)
+        require(after and sum(after), "No full post-crash bucket with progress")
+        if t["platform"] == "gcp" or "[CRASH]" in text:
+            events = list(entries(text, "CRASH"))
+            require(sorted((s["second"], s["replica"]) for s in events) ==
+                    sorted(tuple(e) for e in t["events"]), "Missing crash event")
+            for event in events:
+                event["elapsed_s"] = (event["unix_ms"] - origin)/1000
+                require(abs(event["elapsed_s"]-event["second"]) <= 1, "Mistimed crash")
+            table(folder/"crashes.csv", events)
+
+    if t["collection_rounds"]:
+        events = sorted(entries(text, "COLLECTION"), key=lambda x:x["unix_ms"])
+        for event in events:
+            event["elapsed_s"] = (event["unix_ms"]-origin)/1000
+        table(folder/"collection.csv", events)
+        arms = {x["replica"]:x["view"] for x in events if x["event"]=="armed"}
+        done = {x["replica"]:x["view"] for x in events if x["event"]=="complete"}
+        require(set(arms) == set(done) == expected and
+                all(done[i] >= arms[i]+t["collection_rounds"] for i in expected),
+                "Incomplete collection window. Increase duration or reduce rounds")
+        collects = [x for x in events if x["event"]=="collect"]
+        slow = [x for x in events if x["event"]=="proposal"]
+        pairs = lambda xs: sorted((x["view"], x["replica"]) for x in xs)
+        require(collects and pairs(collects)==pairs(slow) and len({x["view"] for x in collects})==len(collects)
+                and all(arms[x["replica"]] <= x["view"] < arms[x["replica"]]+t["collection_rounds"]
+                        for x in collects), "Unmatched or out-of-window collection or proposal")
+        r.update(observed_rounds=len(collects), first_collect_s=collects[0]["elapsed_s"],
+                 last_slow_proposal_s=slow[-1]["elapsed_s"])
+        require(0 <= r["first_collect_s"] <= r["last_slow_proposal_s"] < t["duration"],
+                "Collection outside workload")
+    if t["study"]=="memory":
+        rows = []
+        for s in entries(text, "MEMORY"):
+            elapsed = (s["unix_ms"]-origin)/1000
+            if 0 <= elapsed < t["duration"]:
+                require(s["rss_kib"] > 0 and s["replica"]==t["measured_replica"] and
+                        s["scenario"]==t["memory_scenario"], "Wrong memory sample")
+                rows.append(dict(elapsed_s=elapsed, rss_mib=s["rss_kib"]/1024, **s))
+        table(folder/"memory.csv", rows)
+        require(len(rows)>=2 and rows[-1]["view"]>rows[0]["view"], "Insufficient memory samples")
+        counter = {"drop_votes":"dropped_votes", "pause_pruning":"skipped_prunes"}.get(t["memory_scenario"])
+        if counter:
+            require(rows[-1][counter] > 0, f"No {counter} observed. Check the view window")
+        r.update(last_sampled_view=rows[-1]["view"], dropped_votes=rows[-1]["dropped_votes"],
+                 skipped_prunes=rows[-1]["skipped_prunes"])
+    save(folder/"verified.json", r)
+    return r

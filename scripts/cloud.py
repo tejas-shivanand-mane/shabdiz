@@ -1,0 +1,217 @@
+"""Provision a session-scoped GCE fleet and run exactly the archived revision."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+
+from .keys import generate
+from .records import save
+from .studies import config, require
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def parallel(workers, function, items):
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(function, items))
+
+
+class Fleet:
+    """No machine is adopted by name. Only this run's labeled instances are deleted."""
+
+    def __init__(self, root, trials, revision, *, project, image_project=None,
+                 image_family="tsm-sc-family", user="tejas", network="default",
+                 machine="e2-standard-2", client_machine="e2-standard-2", boot_disk=50,
+                 prefix="tsm-shabdiz", iap=False, workers=8, jobs=2, install_deps=True):
+        require(shutil.which("gcloud"), "Install and authenticate gcloud on the controller")
+        require(all(re.fullmatch("[a-zA-Z][a-zA-Z0-9_.-]*", x)
+                    for x in [project, user, network, machine, client_machine, image_family, image_project or project])
+                and re.fullmatch("[a-z][a-z0-9-]{0,32}", prefix), "Invalid GCP settings")
+        require(all(type(x) is int and x > 0 for x in [jobs, boot_disk, workers]), "Invalid fleet size")
+        self.root, self.trials, self.revision = root, trials, revision
+        self.project, self.user, self.network = project, user, network
+        self.image_project, self.family = image_project or project, image_family
+        self.machine, self.client_machine, self.disk = machine, client_machine, boot_disk
+        self.prefix, self.workers, self.jobs, self.install = prefix, workers, jobs, install_deps
+        self.tunnel = ["--tunnel-through-iap"] if iap else []
+        self.uid = secrets.token_hex(7)
+        self.base = "/tmp/shabdiz-" + self.uid
+        self.archive = root/"source.tar.gz"
+        self.fleet = {}
+        self.history = []
+
+    def compute(self, *args, project=None, timeout=300, **kwargs):
+        return subprocess.run(["gcloud", "compute", *args, "--project", project or self.project,
+                               "--quiet"], timeout=timeout, text=True, check=True, **kwargs)
+
+    def __enter__(self):
+        subprocess.run(["git", "archive", "--format=tar.gz", "-o", self.archive, self.revision,
+                        "src", "Makefile", "scripts/remote.py"], cwd=ROOT, check=True)
+        image = self.compute("images", "describe-from-family", self.family, "--format=json",
+                             project=self.image_project, stdout=subprocess.PIPE)
+        self.image = json.loads(image.stdout)["name"]
+        self.record()
+        print(f"GCP project {self.project} · image {self.image} · shabdiz-run={self.uid}", flush=True)
+        return self
+
+    def record(self):
+        save(self.root/"fleet.json", dict(project=self.project, label=self.uid, network=self.network,
+             image=self.image, image_project=self.image_project, disk_gb=self.disk,
+             iap=bool(self.tunnel), user=self.user, history=self.history))
+
+    def ssh(self, vm, command, **kwargs):
+        return self.compute("ssh", self.user+"@"+vm["name"], "--zone", vm["zone"],
+                            *self.tunnel, "--command", command, **kwargs)
+
+    def upload(self, vm, path):
+        dst = self.user+"@"+vm["name"]+":"+self.base+"/"
+        self.compute("scp", str(path), dst, "--zone", vm["zone"], *self.tunnel)
+
+    def describe(self, vm):
+        response = self.compute("instances", "describe", vm["name"], "--zone", vm["zone"],
+                                "--format=json", stdout=subprocess.PIPE)
+        data = json.loads(response.stdout)
+        require(data.get("labels", {}).get("shabdiz-run") == self.uid, "Instance ownership mismatch")
+        return data
+
+    def provision(self, vm):
+        name, zone = vm["name"], vm["zone"]
+        vm["state"] = "creating"
+        self.compute("instances", "create", name, "--zone", zone, "--machine-type", vm["machine"],
+                     "--network", self.network, "--image", self.image, "--image-project", self.image_project,
+                     "--boot-disk-size", f"{self.disk}GB", "--boot-disk-type", "pd-balanced",
+                     "--no-service-account", "--labels", "shabdiz-run="+self.uid, "--format=json",
+                     stdout=subprocess.PIPE, timeout=600)
+        info = self.describe(vm)
+        vm["ip"] = info["networkInterfaces"][0]["networkIP"]
+        require(info["machineType"].split("/")[-1] == vm["machine"], "Machine type mismatch")
+        deadline = time.monotonic()+240
+        with (self.root/(name+".build.log")).open("w") as log:
+            while True:
+                try:
+                    self.ssh(vm, f"umask 077 && mkdir -p {self.base} && "
+                             'test "$(timedatectl show -p NTPSynchronized --value)" = yes',
+                             timeout=45, stdout=log, stderr=log)
+                    break
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"{name} SSH or clock sync failed. See {log.name}")
+                    time.sleep(5)
+            self.upload(vm, self.archive)
+            packages = ("sudo -n apt-get update && sudo -n env DEBIAN_FRONTEND=noninteractive "
+                        "apt-get install -y g++ make libasio-dev libssl-dev python3 && ") if self.install else ""
+            self.ssh(vm, f"cd {self.base} && tar xzf source.tar.gz && {packages}make -j{self.jobs}",
+                     timeout=1200, stdout=log, stderr=log)
+        vm["state"] = "built"
+
+    def remove(self, vm):
+        if vm["state"] in ("planned", "deleted"):
+            return
+        self.describe(vm)  # A missing or changed ownership label prevents deletion.
+        self.compute("instances", "delete", vm["name"], "--zone", vm["zone"])
+        vm["state"] = "deleted"
+
+    def retire(self, roles):
+        def retire_one(role):
+            try:
+                self.remove(self.fleet[role])
+                return None
+            except Exception as exc:
+                return f"{role} {exc}"
+        failures = [err for err in parallel(self.workers, retire_one, roles) if err]
+        self.record()
+        if failures:
+            raise RuntimeError(f"Check remaining VMs in {self.root/'fleet.json'}: {failures}")
+        for role in roles:
+            del self.fleet[role]
+
+    def __exit__(self, *exc):
+        self.retire(list(self.fleet))
+
+    def placement(self, t):
+        zones = {str(i): z for i,z in enumerate(t["replica_zones"], 1)}
+        zones.update({f"load-{i}" if i else "client": z for i,z in enumerate(t["client_zones"])})
+        self.retire([role for role,vm in self.fleet.items() if zones.get(role) != vm["zone"]])
+        new = []
+        for role, zone in zones.items():
+            if role in self.fleet:
+                continue
+            name = f"{self.prefix}-{self.uid}-{len(self.history)+1}"
+            vm = dict(name=name, role=role, zone=zone, state="planned",
+                      machine=self.machine if role.isdigit() else self.client_machine)
+            self.history.append(vm)
+            self.fleet[role] = vm
+            new.append(vm)
+        self.record()
+        try:
+            if new:
+                print(f"Creating and building {len(new)} VMs. Logs in {self.root}", flush=True)
+            parallel(self.workers, self.provision, new)
+        finally:
+            self.record()
+        return list(zones)
+
+    def __call__(self, t, folder):
+        roles = self.placement(t)
+        save(folder/"hosts.json", self.fleet)
+        n, k = t["replicas"], t["active_clients"]
+        conf = config(t, [self.fleet[str(i)]["ip"] for i in range(1,n+1)],
+                      [self.fleet[f"load-{i}"]["ip"] for i in range(1,k)])
+        path = folder/"run.conf"
+        path.write_text(conf)
+        with tempfile.TemporaryDirectory() as temp:
+            keys = Path(temp)/"keys"
+            generate(list(range(1,n+1)), keys, pbft=t["protocol"].startswith("pbft"), extra=k-1)
+            def stage(role):
+                identity = role if role.isdigit() else "0" if role=="client" else str(n+int(role[5:]))
+                bundle = Path(temp)/(role+".tgz")
+                with tarfile.open(bundle, "w:gz") as tar:
+                    tar.add(path, "run.conf")
+                    tar.add(keys/identity, "keys/"+identity)
+                self.upload(self.fleet[role], bundle)
+            parallel(self.workers, stage, roles)
+
+        start = time.time_ns()//1_000_000 + t["lead"]*1000 if t["events"] else 0
+        if start:
+            path.write_text(conf+f"start_unix_ms {start}\n")
+        kills = {str(i): sec for sec,i in t["events"]}
+        limit = t["lead"] + t["duration"] + 390
+
+        def launch(role):
+            cmd = (f"set -eu; cd {self.base}; mkdir -m700 {folder.name}; cd {folder.name}; "
+                   f"tar xzf ../{role}.tgz; rm ../{role}.tgz; "
+                   f"exec python3 ../scripts/remote.py {role} {start} {kills.get(role,0)} {limit}")
+            with (folder/(role+".log")).open("w") as log:
+                if role == "client":
+                    with (folder/"client.json").open("w") as out:
+                        self.ssh(self.fleet[role], cmd, timeout=limit+60, stdout=out, stderr=log)
+                else:
+                    self.ssh(self.fleet[role], cmd, timeout=limit+60, stdout=log, stderr=log)
+
+        # Start the coordinator last, after all listeners have launched. This
+        # avoids treating slow SSH connections as replica failures.
+        print(f"Starting {n} replicas and {k} clients", flush=True)
+        with ThreadPoolExecutor(max_workers=len(roles)) as pool:
+            pending = {role:pool.submit(launch, role) for role in roles if role != "client"}
+            jobs = list(pending.values())
+            deadline = time.monotonic()+150
+            while pending:
+                for role, future in list(pending.items()):
+                    if future.done():
+                        future.result()
+                        raise RuntimeError(f"{role} exited during startup")
+                    log = folder/(role+".log")
+                    if log.exists() and "[BOOT]" in log.read_text(errors="replace"):
+                        del pending[role]
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Role launch timed out")
+                time.sleep(.1)
+            launch("client")
+            for job in jobs:
+                job.result()

@@ -8,8 +8,9 @@ using namespace stellar::experiment;
 
 Ingress::Ingress(Config const& config, unsigned id, Network& transport,
                  std::function<void()> callback)
-    : network(transport), initialReply(id == 1), maxPending(config.inFlight / config.clientThreads),
-      onReady(std::move(callback)), window(config.batchSize)
+    : network(transport), initialReply(id == 1), allowReads(config.readPercent != 0), maxPending(config.inFlight / config.clientThreads),
+      onReady(std::move(callback)), window(config.batchSize, config.clients() > 1 && config.readPercent
+          ? 2 + config.inFlight / config.batchSize : 2)
 {
 }
 
@@ -100,7 +101,8 @@ Ingress::readWorker()
                 uint64_t ids[2];
                 if (recv(fd, ids, sizeof(ids), MSG_WAITALL) != sizeof(ids))
                     throw std::runtime_error("Incomplete ACK subscription");
-                if (window.subscribe(be64toh(ids[1]), {be64toh(ids[0]), connection}))
+                if ((allowReads && be64toh(ids[1]) == UINT64_MAX) ||
+                    window.subscribe(be64toh(ids[1]), {be64toh(ids[0]), connection}))
                     ready.push_back(ids[0]);
             }
             if (!ready.empty() && !connection->sendNetworkIds(ready.data(), ready.size()))
@@ -118,8 +120,17 @@ Ingress::readWorker()
         std::istringstream payload(txn.payload);
         std::string op;
         payload >> op;
+        if (op == "READ" && allowReads)
+        {
+            // Same fast read ACK as the fork. No replicated read or value lookup.
+            ++count;
+            uint64_t id = htobe64(requestId);
+            if (reply && !connection->sendNetworkIds(&id, 1))
+                throw std::runtime_error("Client read ACK failed");
+            continue;
+        }
         if (op != "UPDATE")
-            throw std::runtime_error("The write-only benchmark expects UPDATE");
+            throw std::runtime_error("Unexpected client operation");
 
         auto status = window.insert(std::move(txn), {requestId, connection}, reply);
         ++count;

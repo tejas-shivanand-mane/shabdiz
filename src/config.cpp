@@ -24,7 +24,7 @@ Config::load(std::string const& path)
     std::ostringstream contents;
     contents << file.rdbuf();
     Config config;
-    config.fingerprint = digest("bench-v8\n" + contents.str());
+    config.fingerprint = digest("bench-v9\n" + contents.str());
     std::istringstream lines(contents.str());
     std::set<std::string> settings;
     std::set<std::pair<std::string, unsigned>> endpoints;
@@ -41,7 +41,7 @@ Config::load(std::string const& path)
             throw std::runtime_error(path + " line " + std::to_string(number) +
                                      " invalid or duplicate setting " + key);
         };
-        if (key != "replica" && !settings.insert(key).second)
+        if (key != "replica" && key != "extra_client" && !settings.insert(key).second)
             invalid();
         if (key == "replica")
         {
@@ -67,15 +67,28 @@ Config::load(std::string const& path)
             config.replicas.push_back({ip, static_cast<uint16_t>(port),
                                        static_cast<uint16_t>(clientPort)});
         }
+        else if (key == "extra_client")
+        {
+            std::string ip;
+            unsigned port;
+            in_addr address{};
+            if (!(row >> ip >> port) || !port || port > 65535 ||
+                inet_pton(AF_INET, ip.c_str(), &address) != 1 ||
+                !endpoints.emplace(ip, port).second)
+                invalid();
+            config.extraClients.push_back({ip, static_cast<uint16_t>(port), 0});
+        }
         else if (key == "protocol")
             row >> config.protocol;
-        else if (key == "pipeline" || key == "catch_up" || key == "skip_failed_leaders")
+        else if (key == "iths_rotate" || key == "pipeline" || key == "catch_up" || key == "skip_failed_leaders")
         {
             std::string mode;
             row >> mode;
             if (mode != "on" && mode != "off")
                 invalid();
-            if (key == "skip_failed_leaders")
+            if (key == "iths_rotate")
+                config.rotateITHS = mode == "on";
+            else if (key == "skip_failed_leaders")
                 config.skipFailedLeaders = mode == "on";
             else
                 (key == "pipeline" ? config.pipeline : config.catchUp) = mode == "on";
@@ -98,6 +111,32 @@ Config::load(std::string const& path)
             if (config.replicaDelayUs > 1000000)
                 invalid();
         }
+        else if (key == "read_percent")
+            row >> config.readPercent;
+        else if (key == "cooldown_seconds")
+            row >> config.cooldown;
+        else if (key == "start_unix_ms")
+        {
+            row >> config.startMs;
+            if (!config.startMs || config.startMs > 10000000000000ull)
+                invalid();
+        }
+        else if (key == "client_lead_seconds")
+            row >> config.clientLead;
+        else if (key == "collect_after_seconds")
+            row >> config.collectAfter;
+        else if (key == "collection_rounds")
+            row >> config.collectRounds;
+        else if (key == "memory_scenario")
+            row >> config.memory;
+        else if (key == "measured_replica")
+            row >> config.measuredReplica;
+        else if (key == "window_start")
+            row >> config.windowStart;
+        else if (key == "window_period")
+            row >> config.windowPeriod;
+        else if (key == "window_length")
+            row >> config.windowLength;
         else if (key == "batch_size")
             row >> config.batchSize;
         else if (key == "in_flight")
@@ -115,10 +154,10 @@ Config::load(std::string const& path)
     }
     if (config.protocol == "pbft")
         config.protocol = "pbft_fixed";
-    if (!config.pbft() && config.protocol != "shabdiz" && config.protocol != "forget_it" &&
+    if (!config.pbft() && config.protocol != "iths" && config.protocol != "shabdiz" && config.protocol != "forget_it" &&
         config.protocol != "tetrabft" && config.protocol != "simple_it" &&
         config.protocol != "simple_it_bracha")
-        throw std::runtime_error("Choose shabdiz, forget_it, tetrabft, simple_it, "
+        throw std::runtime_error("Choose shabdiz, iths, forget_it, tetrabft, simple_it, "
                                  "simple_it_bracha, pbft_fixed or pbft_rotating");
     if (config.count() < 4 || config.count() > 256 ||
         (config.protocol == "forget_it" && config.count() % 3 != 1))
@@ -130,5 +169,18 @@ Config::load(std::string const& path)
                                  "at least one batch, at most 1000000, divisible by client_threads");
     if (!config.seconds || config.seconds > 86400 || config.warmup > 86400)
         throw std::runtime_error("Use seconds 1..86400 and warmup_seconds 0..86400");
+    if (config.readPercent > 100 || config.cooldown > 86400 || config.clientLead > 600 ||
+        config.clientThreads % config.clients() || config.batchSize % config.clients() ||
+        (config.clients() > 1 && !config.clientLead))
+        throw std::runtime_error("Check read_percent, durations and equal client shares of threads and batch_size");
+    static std::set<std::string> const scenarios{
+        "none", "normal_pruning", "never_pruned", "drop_votes", "pause_pruning"};
+    if (!scenarios.count(config.memory) || !config.measuredReplica || config.measuredReplica > config.count() ||
+        !config.windowStart || !config.windowLength || config.windowLength >= config.windowPeriod ||
+        config.windowPeriod > 1000000000000ull || config.windowStart > 1000000000000ull ||
+        ((config.collectRounds || config.memory != "none") && config.protocol != "shabdiz") ||
+        (config.collectRounds && (config.memory != "none" ||
+          config.collectAfter >= config.warmup + config.seconds + config.cooldown)))
+        throw std::runtime_error("Invalid Shabdiz collection or memory settings");
     return config;
 }
