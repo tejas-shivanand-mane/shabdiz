@@ -39,11 +39,27 @@ for legacy data.
 | Linux loopback | [RunLocal.ipynb](RunLocal.ipynb) | [PostProcessLocal.ipynb](PostProcessLocal.ipynb) |
 | Google Compute Engine | [RunGCP.ipynb](RunGCP.ipynb) | [PostProcessGCP.ipynb](PostProcessGCP.ipynb) |
 
-Each study is one independent code cell. Use a Python 3.10+ Jupyter kernel
-with pandas and Matplotlib, Git and OpenSSL. The local runner also needs
-the build packages below. Inside a checkout the notebooks use the current
-source. A standalone notebook clones a pinned source revision under the
-working directory. Restart the kernel after switching revisions.
+Each study is one self-contained code cell. Open any of the four notebooks
+in a fresh Python 3.10+ Jupyter kernel with pandas and Matplotlib. Edit
+**Settings to edit** at the top of the cell and run just that cell.
+There is no setup cell or dependency on `scripts/`. Changes in one cell
+apply only to that study.
+
+* In a run notebook, **Experiment loop** follows the imports. The same
+  cell builds the trial list, starts the processes, verifies the logs and
+  saves the results. The GCP cell includes the supervisor sent to each VM.
+* In a postprocessing notebook, set `SESSION` to a saved timestamp folder.
+  Edit **Plot labels and figures** just below the imports. You can regenerate
+  plots offline with only the notebook and that folder. The raw files stay
+  unchanged.
+
+Previews run offline. Actual trials use the C++ benchmark and OpenSSL.
+Open the run notebook in the repository or set `REPO` to its path.
+With `REPO=None` and no local source, Git checks out a pinned copy of
+`src/`, the Makefile and license files under the working directory.
+Set `AUTO_FETCH=False` to disable this. Local runs need the build packages
+below. Run `python3 tests/notebooks.py` from the repository to compare all
+default notebook plans and configurations with the command-line code.
 
 The local launch cells build, execute and plot. Set `EXECUTE=False` to
 inspect a plan. For a quick smoke test, edit the first cell's `OPTIONS`
@@ -105,6 +121,8 @@ Set `SESSION` in the matching analysis notebook to the timestamp folder.
 The default selects the newest session. Incomplete sessions raise an error.
 Use `WINDOW=(start,end)` to recompute client metrics with a different
 half-open measurement window and `TIMELINE=True` for per-second plots.
+Change `FIGSIZE`, `DPI` and `FORMATS` at the top of the cell to control figure
+exports. Use `FORMATS=()` to display figures without saving image files.
 
 The `analysis/` folder includes trials.csv, summary.csv, seconds.csv, PNG
 and PDF plots. Paired comparisons use equal loads and the same repetition.
@@ -489,8 +507,10 @@ The controller needs gcloud authentication, a synchronized clock, Git
 and OpenSSL. Internal connections need TCP 9100 for replica/control,
 12000 for requests, and 12100 between load generators. Restrict these
 ports to the VPC participants. Use `iap=True` for IAP SSH transport.
-The runner checks VM clock synchronization and builds a git archive of
-the current commit. For a preinstalled toolchain, set `install_deps=False`.
+The runner checks VM clock synchronization and archives `src/` and the
+Makefile from the current commit. It saves the cell's VM supervisor as
+`remote.py` in the session and sends it with each trial. For a preinstalled
+toolchain, set `install_deps=False`.
 The default installation assumes apt and passwordless sudo on fresh VMs.
 
 Each session creates a dedicated fleet. The runner reuses matching roles,
@@ -499,8 +519,8 @@ It never adopts existing VMs by prefix. It checks the session label before
 deleting its instances at exit. A hard kernel shutdown or API failure can
 leave chargeable VMs running. Inspect fleet.json and list the recorded
 label with `gcloud compute instances list --project PROJECT --filter="labels.shabdiz-run=RUN_ID"`.
-The runner does not modify VPC firewall rules. Use a clean checkout of
-src, scripts and Makefile. Notebook edits are allowed.
+The runner leaves VPC firewall rules unchanged. GCP requires a clean Git
+checkout of `src/` and `Makefile`. You can edit the notebook before launch.
 
 ### Manual deployment
 
@@ -650,7 +670,7 @@ across all protocols.
 | [replica](src/replica) | Accept client connections, stage batches and apply ordered decisions. |
 | [workload](src/workload) | Generate transactions, group and validate requests, apply batches and return ACKs. |
 | [transport](src/transport) | Maintain TLS connections, encode frames and schedule delayed deliveries. |
-| [scripts](scripts) | Plan, launch and validate experiments and produce figures. |
+| [scripts](scripts) | Optional command-line and Python tools for experiments and figures. |
 | [tests](tests) | Exercise protocol rules, crash recovery, workloads and experiment orchestration. |
 
 See [NOTICE](NOTICE) for source credits and [LICENSE-APACHE.txt](LICENSE-APACHE.txt) for license terms.
