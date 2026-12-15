@@ -79,6 +79,12 @@ python3 scripts/local.py
 The runner starts four replicas and a client using [local.conf](configs/local.conf).
 It creates temporary credentials, prints one JSON result, and stops the processes.
 Run `make -j4 test` for the protocol, workload, and multi-process tests.
+Then run `build/test_multishot --stress` for 8,400 seeded TetraBFT crash
+schedules. The simulator stops one of four, two of seven or three of ten
+replicas. It shuffles and duplicates frames, drops messages in flight
+from crashed senders and tests both disconnect hints and timers alone.
+Each survivor must execute all available batches in order and agree on
+the finalized chain hash, including any empty blocks.
 
 To isolate pipelining, run the same workload twice and change just one flag.
 
@@ -145,7 +151,7 @@ to 15 seconds to drain after the workload ends.
 | PBFT | Request a signed handoff to a view with an available primary | Configured initial timeout and exponential backoff |
 | Forget-IT | Trigger the current view's vote-2 and guarded echo path | Vote-2 at 3Δ and change at 4Δ |
 | Simple-IT | Raise a timeout flag if still eligible, then use reliable notification | 8Δ for optimistic RBC or 5Δ for Bracha |
-| TetraBFT | Request a view change for the first unresolved slot | 9Δ for that slot |
+| TetraBFT | Request a view change for the unfinalized suffix and skip suspected retry leaders | 9Δ from slot opening to finalization |
 
 The hints save timeout waits. They do not eliminate recovery messages.
 Report these runs as **disconnect-assisted** and keep the timer-only
@@ -221,8 +227,8 @@ extend to the accelerated variant.
 ## TetraBFT and Simple-IT
 
 These extend the Stellar Core fork's healthy multi-shot paths with
-crash recovery. Both rotate leaders in replica ID order, with their
-native overlap enabled.
+crash recovery. Both rotate normal-path leaders in replica ID order,
+with their native overlap enabled.
 
 - **TetraBFT** uses one digest vote per hash-linked block. Voting allows
   the next leader to propose. Voting for the child requires a notarized
@@ -230,15 +236,39 @@ native overlap enabled.
   a real batch still needs descendants and another batch is unavailable,
   leaders can propose up to three empty descendants. They count toward
   `proposals` only. They never execute writes or generate client ACKs.
-  The recovery path adapts [Section 6.2](https://arxiv.org/abs/2405.02615)
-  to crash-stop tests. Replicas relay a change at `f+1` requests and
-  enter a view at `n-f`. They exchange combined suggest and proof reports
-  and check the proposed value against previous votes. The implementation
-  retains a notarized prefix and repairs the first unresolved slot, then
-  checks child links again. The paper's general procedure aborts and
-  reconsiders the affected suffix. The notebook labels
-  this variant **TetraBFT (adapted)** in failure plots. Its performance
-  cannot establish the cost or correctness of full Byzantine recovery.
+
+  Recovery follows the suffix procedure in [Section 6.2, Algorithms 2
+  and 3](https://arxiv.org/pdf/2405.02615#page=19). The first timer starts
+  at initialization. A parent proposal opens the next slot. Its 9Δ timer
+  runs until finalization, including time spent notarized. An expired
+  timer or an enabled disconnect hint triggers a request starting at
+  the oldest unfinalized slot. Idle replicas do not initiate changes
+  solely to finalize empty drain blocks.
+
+  Replicas relay a request after `f+1` distinct senders and install a
+  change after `n-f` for the **same starting slot and view**. This can
+  undo three notarizations and invalidate the current proposal and a
+  speculative child. Replicas retain prior vote history, clear superseded
+  timers and votes, and send combined suggest/proof evidence per affected
+  slot. The retry leader checks Rule 1 and voters check Rule 3. Each
+  replacement must extend its rebuilt parent and preserve client batch
+  order. Untouched new slots start in view zero. Finalized writes never
+  roll back or execute again.
+
+  The benchmark uses one coordinator per positive retry view, replica
+  `1 + (view % n)`, across that suffix. This lets four replicas retry
+  four blocks even with a leader down. Each request carries the local
+  end slot so peers can cover proposals seen during the change. A
+  replica can also help a lagging peer with up to four recently finalized
+  slots, only for their exact decided values. These replies are separate
+  from the five open positions in the local pipeline.
+
+  New trials record `recovery=suffix_view_change`. Both notebook cells
+  reject mixed recovery implementations. Replaying older failure runs
+  with `first_unresolved_slot` keeps their **TetraBFT (adapted)** label.
+  Rerun failure experiments before reporting suffix recovery. Crash-stop
+  tests check progress and agreement under the tested schedules. They
+  do not establish Byzantine safety or liveness.
 - **Simple-IT** uses non-speculative reliable broadcast. `simple_it` selects
   optimistic broadcast and `simple_it_bracha` selects Bracha broadcast.
   The proposal identifies its parent by round. Votes carry a digest and
