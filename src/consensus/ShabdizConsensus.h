@@ -16,7 +16,7 @@
 
 namespace consensus
 {
-// Shabdiz, Algorithm 1 and section 10.2 (November 2026 paper).
+// Shabdiz, Algorithm 1 and section 10.2.
 // No transport or application globals: other benchmark protocols do not use
 // this state. Block storage is external, separate from retained consensus
 // state.
@@ -84,6 +84,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     using Digest = std::function<Hash(View, Hash const&, std::string const&)>;
     using TakeData = std::function<std::optional<std::string>(Hash const&)>;
     using ValidateData = std::function<bool(std::string const&)>;
+    using ValidateChild = std::function<bool(Block const&, Block const&)>;
 
   private:
     using Dependency = std::optional<Node>;
@@ -102,13 +103,13 @@ template <typename Node, typename Hash> class ShabdizConsensus
         bool collectSent = false, sendSent = false;
         bool forceSlow = false;
         std::vector<Message> proposals;
-        // Count only the first vote from a sender in each phase.
-        std::set<Node> prepareSenders, commitSenders;
-        struct VoteCount
+        // Algorithm 1, lines 35 and 39. Deduplicate within each
+        // (view, phase, block), including when a sender equivocates.
+        struct Votes
         {
-            size_t prepares = 0, commits = 0;
+            std::set<Node> prepares, commits;
         };
-        std::map<Hash, VoteCount> votes;
+        std::map<Hash, Votes> votes;
         std::map<Node, OriginState> origins;
         std::map<Node, Pair> collection;
         std::optional<std::pair<Pair, std::vector<Node>>> slowPlan;
@@ -148,6 +149,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     Digest mDigest;
     TakeData mTakeData;
     ValidateData mValidate;
+    ValidateChild mValidateChild;
     bool mRunning = false, mStarted = false, mReportsDirty = false;
     bool mKeepPrepareHistory = false;
     bool mFastPathOnly = false;
@@ -315,7 +317,8 @@ template <typename Node, typename Hash> class ShabdizConsensus
         if (!p.view)
             return p.hash == mGenesis;
         auto parent = block(b->parent);
-        return parent && parent->view < b->view;
+        return parent && parent->view < b->view &&
+               (!mValidateChild || mValidateChild(*parent, *b));
     }
     bool
     dependencyMet(ViewState const& s, Pair const& p, Dependency const& d) const
@@ -632,12 +635,9 @@ template <typename Node, typename Hash> class ShabdizConsensus
             if (m.value.view != m.view)
                 return;
             if (m.kind == Kind::Prepare)
-            {
-                if (s.prepareSenders.insert(sender).second)
-                    ++s.votes[m.value.hash].prepares;
-            }
-            else if (s.commitSenders.insert(sender).second)
-                ++s.votes[m.value.hash].commits;
+                s.votes[m.value.hash].prepares.insert(sender);
+            else
+                s.votes[m.value.hash].commits.insert(sender);
             break;
         case Kind::Collect:
             if (!(sender == leader(m.view)) || m.view != mView || s.sendSent)
@@ -854,7 +854,8 @@ template <typename Node, typename Hash> class ShabdizConsensus
                 return false; // not an extension
             chain.push_back(*b);
             auto parent = block(b->parent);
-            if (!parent || parent->view >= b->view)
+            if (!parent || parent->view >= b->view ||
+                (mValidateChild && !mValidateChild(*parent, *b)))
                 return false;
             b = std::move(parent);
         }
@@ -886,7 +887,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         {
             Pair p{v, hash};
             if (mOpen <= v && mPrepared.view < v &&
-                (count.prepares >= mQuorum || count.commits >= mF + 1) &&
+                (count.prepares.size() >= mQuorum || count.commits.size() >= mF + 1) &&
                 targetBlock(p))
             {
                 mPrepared = p;
@@ -899,7 +900,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
                         it = mPS.erase(it);
                 emit(message(Kind::Commit, v, p));
             }
-            if (count.commits >= mQuorum)
+            if (count.commits.size() >= mQuorum)
                 changed |= commitChain(p);
         }
         return changed;
@@ -925,7 +926,8 @@ template <typename Node, typename Hash> class ShabdizConsensus
             {
                 ancestors[Pair{b->view, b->hash}] += senders;
                 auto parent = block(b->parent);
-                if (!parent || parent->view >= b->view)
+                if (!parent || parent->view >= b->view ||
+                    (mValidateChild && !mValidateChild(*parent, *b)))
                     break;
                 b = std::move(parent);
             }
@@ -996,7 +998,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
                      TakeData takeData, ValidateData validate,
                      bool keepPrepareHistory = false,
                      bool fastPathOnly = false, bool preparedPipeline = true,
-                     bool catchUpExtension = true)
+                     bool catchUpExtension = true, ValidateChild validateChild = {})
         : mSelf(self)
         , mMembers(std::move(members))
         , mGenesis(genesis)
@@ -1007,6 +1009,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         , mDigest(std::move(digest))
         , mTakeData(std::move(takeData))
         , mValidate(std::move(validate))
+        , mValidateChild(std::move(validateChild))
         , mKeepPrepareHistory(keepPrepareHistory)
         , mFastPathOnly(fastPathOnly)
         , mPreparedPipeline(preparedPipeline)

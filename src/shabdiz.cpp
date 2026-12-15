@@ -145,7 +145,16 @@ class Shabdiz final : public Protocol
                  [this](Block const& block) { blocks.emplace(block.hash, block); },
                  blockHash, [this](auto const& parent) { return nextBatch(parent); },
                  [this](auto const& data) { return node.valid(data); },
-                 false, false, node.config.pipeline, node.config.catchUp) {}
+                 false, false, node.config.pipeline, node.config.catchUp,
+                 [this](Block const& parent, Block const& child) {
+                     // The benchmark only admits consecutive client groups.
+                     // Check the edge before voting and during catch-up.
+                     if (Engine::isLeaderPoolBlock(child.data) ||
+                         Engine::isLeaderPoolBlock(parent.data))
+                         return false;
+                     auto prior = parent.view ? node.sequence(parent.data) : 0;
+                     return node.sequence(child.data) == prior + 1;
+                 }) {}
 
     void start() override
     {

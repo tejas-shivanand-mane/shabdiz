@@ -10,14 +10,15 @@ namespace consensus
 template <class Node, class Timer = Clock> class SimpleIT final : public Protocol
 {
     using RBC = SimpleITNormal<unsigned, std::string>;
-    static constexpr unsigned Proposal = 0, Timeout = 7, Accept = 8, Relay = 9;
+    static constexpr unsigned Proposal = 0, Timeout = 7, Accept = 8, Relay = 9, Fetch = 10;
     static constexpr uint64_t Window = 64;
     struct Slot
     {
         RBC rbc;
         std::string hash, data;
         uint64_t parent = 0, batches = 0;
-        bool direct = false, relayed = false, safe = false;
+        bool direct = false, fetched = false, safe = false;
+        std::set<unsigned> replied;
         bool timedOut = false, disabled = false;
         std::set<unsigned> timeouts, accepts;
     };
@@ -37,21 +38,36 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
         return digest("simple:" + std::to_string(r) + ":" + std::to_string(parent) + ":" + data);
     }
 
-    void send(unsigned kind, uint64_t r, Slot const& s)
+    void send(unsigned kind, uint64_t r, Slot const& s, unsigned to = 0,
+              std::string const& voteHash = {})
     {
         Writer out(Tag::Consensus);
         out.u8(kind);
         out.u64(r);
         if (kind != RBC::Commit && kind != Timeout && kind != Accept)
         {
-            out.string(s.hash);
+            out.string(voteHash.empty() ? s.hash : voteHash);
             if (kind == Proposal || kind == Relay)
             {
                 out.u64(s.parent);
                 out.string(s.data);
             }
         }
-        node.network.broadcast(out.bytes);
+        if (to)
+            node.network.send(to, out.bytes);
+        else
+            node.network.broadcast(out.bytes);
+    }
+
+    void progressRBC(uint64_t r, Slot& s, std::string const& h, bool canCommit)
+    {
+        for (auto phase : s.rbc.advanceDigest(node.self, leader(r), n, optimistic, h, canCommit))
+            send(phase, r, s, 0, h);
+        if (s.rbc.delivered() && s.rbc.digest() != s.hash && !s.fetched)
+        {
+            s.fetched = true;
+            send(Fetch, r, s, 0, s.rbc.digest());
+        }
     }
 
     void notify(uint64_t r, Slot& s)
@@ -62,14 +78,6 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
             s.accepts.insert(node.self).second)
             send(Accept, r, s);
         s.disabled = s.accepts.size() >= 2 * f + 1;
-
-        // A leader may crash partway through its broadcast. Restore missing
-        // bytes on timeout. A relay alone cannot cause an ECHO or delivery.
-        if (!s.timeouts.empty() && s.direct && !s.relayed)
-        {
-            s.relayed = true;
-            send(Relay, r, s);
-        }
     }
 
     bool safeParent(uint64_t r, uint64_t parent) const
@@ -100,9 +108,10 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
 
     void advance(uint64_t r, Slot& s)
     {
-        if (s.hash.empty() || (!s.direct && !s.rbc.supported(s.hash, f + 1)))
+        if (s.hash.empty() || (s.rbc.delivered() && s.hash != s.rbc.digest()))
             return;
-        s.rbc.propose(s.hash);
+        if (s.direct)
+            s.rbc.propose(s.hash);
         bool eligible = safeParent(r, s.parent);
         if (eligible)
         {
@@ -111,9 +120,7 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
                 return;
             s.batches = previous + !s.data.empty();
         }
-        for (auto phase : s.rbc.advance(node.self, leader(r), n, optimistic,
-                                        eligible && current == r && !s.timedOut, s.direct))
-            send(phase, r, s);
+        progressRBC(r, s, s.hash, eligible && current == r && !s.timedOut);
         if (eligible && s.rbc.delivered())
             s.safe = true;
         if (s.rbc.decide(q, leader(r), s.safe))
@@ -183,6 +190,8 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
     {
         slots[0].safe = true;
     }
+    // Connection setup is outside the first round's time budget.
+    void start() override { entered = Timer::now(); }
     void tick() override { drive(current, true); }
     void inputAvailable() override { drive(current); }
     void unavailable(std::set<unsigned> const& suspects) override
@@ -218,15 +227,26 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
             auto h = in.string();
             if (h.size() != SHA256_DIGEST_LENGTH)
                 throw FrameError("Invalid Simple-IT digest");
+            if (kind == Fetch)
+            {
+                in.finish();
+                if (h == s.hash && s.replied.insert(from).second)
+                    send(Relay, r, s, from);
+                return;
+            }
             if (kind == Proposal || kind == Relay)
             {
                 auto parent = in.u64();
                 auto data = in.string();
                 in.finish();
-                if ((kind == Proposal && leader(r) != from) || parent >= r ||
-                    parent < finalized || s.direct || h != hash(r, parent, data) ||
-                    (!data.empty() && !node.valid(data)) ||
-                    (!s.hash.empty() && s.hash != h && s.rbc.supported(s.hash, f + 1)))
+                // A reply can supply missing bytes only for the locally
+                // certified digest. Never re-ECHO a replacement.
+                if (kind == Proposal ? (leader(r) != from || s.direct)
+                                     : (!s.fetched || h == s.hash))
+                    return;
+                if (parent >= r || parent < finalized || h != hash(r, parent, data) ||
+                    (s.rbc.delivered() && h != s.rbc.digest()) ||
+                    (!data.empty() && !node.valid(data)))
                     return;
                 s.hash = std::move(h);
                 s.data = std::move(data);
@@ -241,16 +261,12 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
                     (!optimistic && kind != RBC::Echo && kind != RBC::Ready))
                     return;
                 s.rbc.vote(kind, from, h);
+                if (h != s.hash || r > current || r <= finalized)
+                    progressRBC(r, s, h, false);
             }
         }
         // Buffer future rounds until all intervening parents are known.
-        if (r <= finalized)
-        {
-            if (s.rbc.delivered())
-                for (auto phase : s.rbc.advance(node.self, leader(r), n, optimistic, false, s.direct))
-                    send(phase, r, s);
-        }
-        else if (r <= current)
+        if (r > finalized && r <= current)
             drive(r);
     }
 };

@@ -23,11 +23,12 @@ build/test_%: tests/%.cpp | build
 build:
 	mkdir -p $@
 
-test: build/test_workload build/bench build/test_shabdiz build/test_forgetit build/test_multishot build/test_pbft
+test: build/test_workload build/bench build/test_shabdiz build/test_forgetit build/test_multishot build/test_tetra_rules build/test_pbft
 	build/test_workload
 	build/test_shabdiz
 	build/test_forgetit
 	build/test_multishot
+	build/test_tetra_rules
 	build/test_pbft
 	python3 tests/loopback.py
 

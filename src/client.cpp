@@ -122,6 +122,7 @@ Client::report() const
               << "{\"protocol\":\"" << config.protocol << "\""
               << ",\"pipeline\":" << pipeline
               << ",\"catch_up\":" << catchUp
+              << ",\"benchmark_version\":8"
               << ",\"recovery\":\"" << recovery << "\""
               << ",\"skip_failed_leaders\":" << (config.skipFailedLeaders ? "true" : "false")
               << ",\"delta_ms\":" << ((config.pbft() || config.protocol == "shabdiz")

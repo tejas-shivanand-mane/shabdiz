@@ -24,7 +24,9 @@ struct Node
     struct Outbox
     {
         std::vector<std::string> frames;
+        std::vector<std::pair<unsigned, std::string>> replies;
         void broadcast(std::string const& frame) { frames.push_back(frame); }
+        void send(unsigned to, std::string const& frame) { replies.emplace_back(to, frame); }
     } network;
     std::unique_ptr<Protocol> protocol;
 
@@ -103,7 +105,7 @@ void simulate(std::string const& name, unsigned n, unsigned seed, bool delayPare
                 assert(msg.string().size() == SHA256_DIGEST_LENGTH);
                 msg.finish(); // votes must not carry the batch
                 if (name == "simple_it_bracha")
-                    assert(kind == Simple::Echo || kind == Simple::Ready);
+                    assert(kind == Simple::Echo || kind == Simple::Ready || kind == 10); // fetch
             }
             auto& queue = delayParent && kind == Simple::Commit && round == 1
                               ? delayed : events;
@@ -112,6 +114,9 @@ void simulate(std::string const& name, unsigned n, unsigned seed, bool delayPare
                     queue.push_back({node.self, to, bytes});
         }
         node.network.frames.clear();
+        for (auto& [to, frame] : node.network.replies)
+            events.push_back({node.self, to, frame});
+        node.network.replies.clear();
     };
     auto drain = [&] {
         while (!events.empty())
@@ -213,8 +218,104 @@ void tetraChain()
     }
 }
 
+// In round 1 the leader sends an empty value to replica 4 and batch 1 to
+// replicas 2 and 3. With the leader's help, those two can deliver and
+// commit the batch. Replica 4 must deliver it too, without echoing twice.
+void equivocation(std::string const& name)
+{
+    auto cfg = config(name, 4);
+    Node two(2, cfg), three(3, cfg), four(4, cfg);
+    std::vector<Node*> correct{&two, &three, &four};
+    auto frame = [](unsigned kind, std::string const& data) {
+        Writer w(Tag::Consensus);
+        w.u8(kind);
+        w.u64(1);
+        if (kind != Simple::Commit)
+            w.string(digest("simple:1:0:" + data));
+        if (kind == 0 || kind == 9)
+        {
+            w.u64(0);
+            w.string(data);
+        }
+        return w.bytes;
+    };
+    for (auto node : correct)
+    {
+        node->available = 1;
+        node->receive(1, frame(0, node == &four ? "" : "1"));
+        if (node != &four)
+        {
+            node->receive(1, frame(Simple::Echo, "1"));
+            node->receive(1, frame(Simple::Ready, "1"));
+            node->receive(1, frame(Simple::Commit, ""));
+        }
+    }
+    unsigned echoes = 0;
+    auto drain = [&] {
+        for (unsigned step = 0; step < 50; ++step)
+        {
+            bool progress = false;
+            for (auto from : correct)
+            {
+                auto replies = std::move(from->network.replies);
+                from->network.replies.clear();
+                for (auto& [to, bytes] : replies)
+                {
+                    progress = true;
+                    correct.at(to - 2)->receive(from->self, bytes);
+                }
+                auto out = std::move(from->network.frames);
+                from->network.frames.clear();
+                for (auto const& bytes : out)
+                {
+                    Reader msg(bytes);
+                    msg.u8();
+                    auto kind = msg.u8();
+                    if (msg.u64() != 1)
+                        continue;
+                    progress = true;
+                    if (from == &four && kind == Simple::Echo)
+                        ++echoes;
+                    for (auto to : correct)
+                        if (from != to)
+                            to->receive(from->self, bytes);
+                }
+            }
+            if (!progress)
+                return;
+        }
+        assert(false);
+    };
+    drain();
+    assert(two.executed == 1 && three.executed == 1);
+    // The Byzantine sender can withhold COMMIT from replica 4. Its
+    // decision must be possible using only the three correct replicas.
+    assert(echoes == 1);
+    if (!four.executed)
+        std::cerr << name << " executed " << two.executed << " " << three.executed
+                  << " " << four.executed << "\n";
+    assert(four.executed == 1);
+}
+
 void simpleThresholds()
 {
+    // At n=8, f=2 the RBC delivery threshold is 5, while a commit
+    // still needs 6. Test the two thresholds separately.
+    for (bool optimistic : {false, true})
+    {
+        Simple s;
+        s.propose("A");
+        for (unsigned id = 1; id <= 4; ++id)
+            s.vote(Simple::Ready, id, "A");
+        s.advance(0, 0, 8, optimistic, true);
+        assert(s.delivered() && s.commitSent()); // own READY makes five
+        for (unsigned id = 1; id <= 4; ++id)
+            s.commit(id);
+        assert(!s.decide(6, 0, true));
+        s.commit(5);
+        assert(s.decide(6, 0, true));
+    }
+
     for (unsigned n : {4, 7, 8, 16, 48})
     {
         unsigned f = (n - 1) / 3, quorum = n - f;
@@ -296,6 +397,9 @@ void crash(std::string const& name, unsigned n, unsigned seed, bool hints,
             }
         }
         node.network.frames.clear();
+        for (auto& [to, frame] : node.network.replies)
+            queue.push_back({node.self, to, frame});
+        node.network.replies.clear();
     };
     unsigned steps = 0;
     auto drain = [&](unsigned limit = 400000) {
@@ -640,6 +744,27 @@ void replaceNotarized()
     assert(x.node.executed == 2);
 }
 
+void startupTimers()
+{
+    using namespace std::chrono_literals;
+    for (std::string name : {"tetrabft", "simple_it", "simple_it_bracha"})
+    {
+        auto cfg = config(name, 4);
+        cfg.deltaMs = 10;
+        Node n(4, cfg);
+        n.available = 1;
+        FakeClock::t += 2s; // peer and client setup
+        n.protocol->start();
+        auto bound = name == "tetrabft" ? 90ms : name == "simple_it" ? 80ms : 50ms;
+        FakeClock::t += bound - 1ms;
+        n.protocol->tick();
+        assert(n.network.frames.empty());
+        FakeClock::t += 1ms;
+        n.protocol->tick();
+        assert(n.network.frames.size() == 1);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--stress")
@@ -657,11 +782,14 @@ int main(int argc, char** argv)
     }
     if (argc != 1)
         return 2;
+    startupTimers();
     suffixRecovery();
     replaceNotarized();
     evidence();
     tetraChain();
     simpleThresholds();
+    equivocation("simple_it");
+    equivocation("simple_it_bracha");
     for (std::string name : {"tetrabft", "simple_it", "simple_it_bracha"})
     {
         for (unsigned n : {4, 7, 8, 16})

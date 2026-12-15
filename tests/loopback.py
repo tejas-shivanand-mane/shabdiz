@@ -44,6 +44,7 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
         if 1 in crashes:
             assert "switched ACKs" in completed.stderr
     result = json.loads(completed.stdout)
+    assert result["benchmark_version"] == 8
     assert result["protocol"] == ("pbft_fixed" if protocol == "pbft" else protocol)
     if pbft:
         assert result["pbft_timeout_ms"] == (180 if crashes and not skip else 2000)

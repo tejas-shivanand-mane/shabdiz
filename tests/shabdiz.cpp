@@ -58,7 +58,8 @@ struct Fixture
     Engine e;
     Fixture(int self = 3, bool fastPathOnly = false,
             Engine::MemoryExperiment mode = Engine::MemoryExperiment::None,
-            bool preparedPipeline = true, bool catchUp = true)
+            bool preparedPipeline = true, bool catchUp = true,
+            Engine::ValidateChild validateChild = {})
         : e(
               self, {0, 1, 2, 3}, "g",
               [&](auto const& h) -> std::optional<Block> {
@@ -70,7 +71,7 @@ struct Fixture
               [&](Block const& b) { blocks[b.hash] = b; }, digest,
               [this](auto const&) { return work; },
               [](auto const& s) { return !s.empty(); }, false, fastPathOnly,
-              preparedPipeline, catchUp)
+              preparedPipeline, catchUp, validateChild)
     {
         if (mode != Engine::MemoryExperiment::None)
             e.setMemoryExperiment(mode, 3, 5, 2);
@@ -166,21 +167,39 @@ fixedQuorumAfterDisconnect()
 }
 
 void
-firstVoteCounts()
+distinctVotesPerBlock()
 {
     Fixture f;
     auto a = f.add(1), b = f.add(1, "g", "other");
     f.e.receive(0, proposal(a)); // replica 3 prepares a
     f.vote(Kind::Prepare, b, {0});
-    f.vote(Kind::Prepare, a, {0, 1, 1}); // 0 already prepared b
+    f.vote(Kind::Prepare, a, {1, 1});
     assert(f.e.prepared().view == 0);
-    f.vote(Kind::Prepare, a, {2});
+    f.vote(Kind::Prepare, a, {0}); // 0 also prepared b
     assert(f.e.prepared().hash == a.hash);
     f.vote(Kind::Commit, b, {0});
-    f.vote(Kind::Commit, a, {0, 1, 1});
+    f.vote(Kind::Commit, a, {1, 1});
     assert(f.e.committed().view == 0);
-    f.vote(Kind::Commit, a, {2});
+    f.vote(Kind::Commit, a, {0});
     assert(f.e.committed().hash == a.hash);
+}
+
+void
+checkParentSequence()
+{
+    Fixture f(3, false, Engine::MemoryExperiment::None, true, true,
+              [](Block const& parent, Block const& child) {
+                  return child.data == std::to_string(parent.view + 1);
+              });
+    auto wrong = f.add(1, "g", "2");
+    f.e.receive(0, proposal(wrong));
+    assert(!f.e.votedForCurrentProposal());
+    f.vote(Kind::Prepare, wrong, {0, 1, 2});
+    f.vote(Kind::Commit, wrong, {0, 1, 2});
+    for (int sender : {0, 1})
+        f.e.receive(sender, msg(Kind::Committed, 0, {1, wrong.hash}));
+    assert(f.e.prepared().view == 0 && f.e.committed().view == 0);
+    assert(f.e.takeExecuted().empty());
 }
 
 void
@@ -912,7 +931,8 @@ main()
     permanentExclusion();
     optionalCatchUp();
     fixedQuorumAfterDisconnect();
-    firstVoteCounts();
+    distinctVotesPerBlock();
+    checkParentSequence();
     fastPathOnlyBoundaries();
     fastPipeline();
     fastProposalGate();

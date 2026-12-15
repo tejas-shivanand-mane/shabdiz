@@ -4,6 +4,34 @@ A standalone C++20 benchmark for Shabdiz, Forget-IT, TetraBFT, Simple-IT and PBF
 They share a transport, client, write workload and measurements. One binary
 runs either a replica or the client. There is no Stellar Core build step.
 
+## Benchmark scope
+
+Use these labels when comparing implementations. The benchmark measures
+client acknowledgments for individual writes in a common replicated log.
+The protocol paths and their limitations are described below.
+
+| Series | Protocol reference | Scope of this implementation |
+| --- | --- | --- |
+| Shabdiz on / off | Algorithms 1 and 2, §10.2 | On allows proposing over the prepared parent. Off gates the fast proposal on local parent commit, while retaining early view advancement. Catch-up reports are independently configurable. |
+| Forget-IT | [Algorithm 1](https://eprint.iacr.org/2026/355) | Repeated agreement instances with rotating initial leaders, ordered connections and in-memory retention. |
+| TetraBFT | [§§3.2 and 6.2](https://arxiv.org/pdf/2405.02615) | Multi-shot path with bounded suffix recovery, one coordinator per retry view and combined evidence. |
+| Simple-IT (Opt-RBC / Bracha) | [Figures 2 and 4](https://arxiv.org/abs/2606.14404) and [Opt-RBC Figure 1](https://arxiv.org/pdf/2505.02761#page=4) | Non-speculative, input-driven, with digest broadcasts and proposal retrieval. |
+| PBFT fixed / rotating | [Castro and Liskov, §§4–5](https://pdos.csail.mit.edu/archive/6.824-2007/papers/castro-practicalbft.pdf) | Signed, one active slot. Fixed retains the primary. Rotating adds a scheduled certified handoff after every batch. |
+
+Use `n = 3f + 1` across protocols. The target failure model is crash-stop
+with a live client, connected survivors and gaps within retained history.
+All protocols use authenticated TLS channels. Hashes, compact value
+references, a single ACK source per worker, and the two-group input window
+are implementation choices. These trials cannot establish information-
+theoretic security, Byzantine client guarantees or restart safety.
+
+Version 8 applies the same strict, single-pass batch validator to staged
+client groups and remote values in all modes. Protocols can still perform
+different numbers of validations and cache lookups. The trial JSON and
+`trials.csv` include `benchmark_version`. Re-run all modes together after
+updating. Keep earlier measurements separate. Notebook replay checks for
+mixed versions and marks unversioned results as legacy.
+
 ## Run the local notebook
 
 Open [RunLocal.ipynb](RunLocal.ipynb) in Jupyter. Edit the settings at the
@@ -41,7 +69,7 @@ in the mean of A relative to B and how often A had higher throughput.
 Run the second code cell in [RunLocal.ipynb](RunLocal.ipynb) independently.
 It tests the same seven modes by default, with four replicas,
 two client workers, up to 400 outstanding individual writes, and batches
-of 100. Algorithm 2 is off. The default sweep adds 0, 0.5, 1, 5, 10 and
+of 100. Algorithm 2 is on in both cells. The default sweep adds 0, 0.5, 1, 5, 10 and
 25 ms one way, with one second of warmup and three seconds of measurement
 per trial. Three repetitions give 126 trials. The starting protocol rotates
 and the sweep reverses direction on alternating repetitions.
@@ -174,6 +202,20 @@ each setting. Replica 1 is also the initial ACK source. A scheduled ID
 may be a leader in one protocol and a follower in another. Separate
 targeted leader failures from fixed-ID experiments in the analysis.
 
+To check all eight settings with two crashes, run the optional matrix
+after building. It uses seven replicas, 2 ms injected delay, 400 outstanding
+writes, and failures of replicas 1 and 2 after client seconds 1 and 2.
+Each setting runs once with hints and once without. The script requires
+matching histories from replicas 3 through 7 and some ACKs in seconds 4–9.
+Inspect zero-ACK seconds even for passing runs. Files are retained under
+`results/crash-matrix-*/`. Use the longer experiments for performance claims.
+
+```bash
+make -j4 test
+build/test_multishot --stress
+python3 tests/crash_matrix.py
+```
+
 ## PBFT
 
 Both modes process one sequence number at a time. They use the fork's
@@ -191,7 +233,13 @@ after collecting `q` signed commits for that batch.
   primaries when requesting the next view. Primary IDs remain fixed for
   each view number. Only a certified new view completes the handoff.
 
-Both modes support up to `floor((n-1)/3)` crashes with a connected quorum.
+The original PBFT log can have multiple sequence numbers in flight.
+These variants omit that concurrency, checkpoint and watermark management,
+state transfer, and the original client reply quorum. NEW-VIEW uses the
+authenticated primary connection, signed summaries and the selected
+prepared certificate. Rotating primary handoffs are an experimental policy.
+
+Both modes require a connected quorum and retained history.
 After a timeout, replicas change views and carry forward the highest
 prepared value in the new view's evidence, if any. The initial timeout
 is 2,000 ms and backs off on repeated failures. Set `PBFT_TIMEOUT_MS` in
@@ -203,7 +251,9 @@ python3 scripts/local.py --protocol pbft_fixed --pbft-timeout-ms 200 --crash 1@4
 
 Keep the timeout above normal consensus and handoff times. Each replica
 retains the last 1,000 decisions and commit certificates in memory. A
-lagging replica can request and verify missing decisions in order. This
+lagging replica can request and verify missing decisions in order.
+A successful fetch unlocks the next one immediately. The 250 ms retry
+limit applies to duplicate requests for the same sequence. This
 does not support a restart from disk. Replica logs report `new_views` and
 `recovered_decisions` at shutdown. The client records `pbft_timeout_ms` in
 the trial result for both PBFT modes.
@@ -216,7 +266,11 @@ batch lets a follower start the instance and its timers. Recovery preserves
 prior votes and guards. Each subsequent failed leader still requires
 the native echo certificates. The adapter retains 64 recent instances so
 a lagging replica can ask peers that have already decided to participate
-in the remaining view changes.
+in the remaining view changes. A vote-1 quorum counts distinct senders
+for the same value. Only one vote-2 per sender is accepted in a view.
+The first view can refer to previously sent or received data on each
+ordered connection. The adapter does not provide the paper's durable
+state and repeated active broadcasts across process restarts.
 
 The paper uses a minimum wait of 4Δ in its liveness argument. An early
 disconnect can accelerate both vote-2 and the change trigger here. Treat
@@ -237,9 +291,9 @@ with their native overlap enabled.
   leaders can propose up to three empty descendants. They count toward
   `proposals` only. They never execute writes or generate client ACKs.
 
-  Recovery follows the suffix procedure in [Section 6.2, Algorithms 2
+  Recovery adapts the suffix procedure in [Section 6.2, Algorithms 2
   and 3](https://arxiv.org/pdf/2405.02615#page=19). The first timer starts
-  at initialization. A parent proposal opens the next slot. Its 9Δ timer
+  when the replica starts after network setup. A parent proposal opens the next slot. Its 9Δ timer
   runs until finalization, including time spent notarized. An expired
   timer or an enabled disconnect hint triggers a request starting at
   the oldest unfinalized slot. Idle replicas do not initiate changes
@@ -250,7 +304,9 @@ with their native overlap enabled.
   undo three notarizations and invalidate the current proposal and a
   speculative child. Replicas retain prior vote history, clear superseded
   timers and votes, and send combined suggest/proof evidence per affected
-  slot. The retry leader checks Rule 1 and voters check Rule 3. Each
+  slot. The retry leader checks Rule 1 and voters check Rule 3. A leader
+  also votes. The driver prioritizes the oldest pending recovery and
+  broadcasts a combined report with the last vote-1 block to all peers. Each
   replacement must extend its rebuilt parent and preserve client batch
   order. Untouched new slots start in view zero. Finalized writes never
   roll back or execute again.
@@ -279,10 +335,15 @@ with their native overlap enabled.
   both time out and vote to commit in a round. Reliable notification
   requires `n-f` timeout votes or `f+1` accepts to send an accept and
   `2f+1` accepts to disable the round. An intervening round can be
-  skipped only after it is disabled. A timeout can trigger retransmission
-  of a missing proposal body. An empty child may finish a pending parent
+  skipped only after it is disabled. A first direct proposal determines
+  the one ECHO. Delivery follows the digest with sufficient evidence,
+  even if it differs from the first proposal. Replicas fetch missing
+  bytes for that digest and verify them before committing. Both RBC
+  variants use `2f+1` READY messages for fallback delivery, distinct
+  from the `n-f` COMMIT threshold. An empty child may finish a pending parent
   without adding client writes. To avoid idle traffic, this benchmark
-  normally waits for a complete batch before proposing.
+  normally waits for a complete batch before proposing and suppresses
+  idle timeouts. The paper proposes an empty value on entry when idle.
 
 Both retain recent rounds for late messages and limit lookahead to 64
 rounds. They use the same individual client requests and two-group input
@@ -328,7 +389,7 @@ missing-block requests and retries. Retrieval is limited to the last 100
 committed blocks held in memory. There is no persistent archive or safe
 restart from an empty process in the same trial.
 
-For `n = 3f + 1`, Shabdiz tolerates up to `f` replica crashes with the
+For `n = 3f + 1`, Shabdiz targets up to `f` replica crashes with the
 client running and the surviving quorum connected. The voter set stays fixed.
 For other supported sizes the threshold is `n - floor((n-1)/3)`. A replica
 can suspect a disconnected leader and send an early `Wish`, an optimization
@@ -342,12 +403,12 @@ amplifies at `f+1`, and confirms at `2f+1` for `n = 3f+1`. Early advancement
 can put the current view one ahead of the timer view. Only a full batch can
 produce a data proposal. An idle timeout never inserts a dummy write.
 
-For each view, each recipient counts the first Prepare and first Commit
-from each sender, independently. Repeated votes are ignored. If the same
-sender votes for A and later B in one phase, only A counts at that recipient.
-This is stricter than counting distinct senders separately per block in
-Algorithm 1, lines 35 and 39. Equivocation can delay a quorum. Honest senders
-cast at most one vote per phase, so their votes are unaffected.
+Each recipient counts distinct senders per view, phase and block in
+Algorithm 1, lines 35 and 39. A duplicate for the same block adds no
+weight. An equivocating sender can appear once in each conflicting
+block's separate count. Correct replicas still vote at most once per
+phase. The standalone application checks that a block's client group
+immediately follows its parent, including when recovering a chain.
 
 ## Run on GCP
 
