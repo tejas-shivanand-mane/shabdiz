@@ -14,7 +14,7 @@ CENTRAL = "us-central1-c"
 WEST = "us-west1-b"
 SCENARIOS = ["never_pruned", "normal_pruning", "drop_votes", "pause_pruning"]
 
-# Active settings in stellar-core 431cf4f, RunGCP cells 10,12,14,16,19,21,23,28.
+# The eight GCP studies in RunGCP.ipynb use these defaults.
 GCP = {
     "load": dict(protocols=["shabdiz"], loads=[(1, 1, 100), (1, 2, 75), ONE,
                                               (2, 2, 75), (2, 2, 100), (2, 2, 125)]),

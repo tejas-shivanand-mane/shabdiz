@@ -1,5 +1,5 @@
 #include "config.h"
-#include "wire.h"
+#include "transport/wire.h"
 
 #include <arpa/inet.h>
 #include <fstream>

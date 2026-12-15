@@ -2,7 +2,7 @@
 
 A standalone C++20 benchmark for Shabdiz, IT-HS, Forget-IT, TetraBFT, Simple-IT and PBFT.
 They share a transport, client, workload and measurements. One binary
-runs a replica, a coordinating client or an auxiliary load generator. There is no Stellar Core build step.
+runs a replica, a coordinating client or an auxiliary load generator.
 
 ## Benchmark scope
 
@@ -65,9 +65,8 @@ IT-HS delay bound, use long windows covering many batches for actual comparisons
 
 ### GCP study coverage
 
-[RunGCP from the research fork](https://github.com/tejas-shivanand-mane/stellar-core/blob/431cf4fc717754b52d97c3adb29d8e18f2f45bab/RunGCP.ipynb)
-defines eight active studies. The table gives one repetition of its active
-settings, with a total of 47 trials. Intervals use elapsed client seconds.
+[RunGCP.ipynb](RunGCP.ipynb) defines eight studies. The defaults run 47
+trials with one repetition per configuration. Intervals use elapsed client seconds.
 Collection and memory summaries use the full workload.
 
 | Study | Default plan | Duration and measurement | Trials |
@@ -87,13 +86,11 @@ Report the placements or measure RTTs separately. Collection timers are
 relative to each replica's startup. Their windows can intersect different
 views. The event logs and graphs distinguish requested and observed counts.
 Memory perturbations start at view 30,000, repeat every 10,000 views and
-last 3,000 views. Shorten this schedule for a small smoke test. The
-native SCP cell is commented out in the source notebook and uses a different
-client interface. Its workload and the fleet-wide cleanup utilities are excluded.
+last 3,000 views. Shorten this schedule for a small smoke test.
 
-The protocol selections above reproduce the fork. Add `"iths"` to a cell's
-`protocols` for additional comparisons. The size sweep preserves the fork's
-optional IT-HS load of 100 and TetraBFT load of 600. Set `protocol_loads={}`
+Add `"iths"` to a comparison cell’s `protocols` to include IT-HS.
+The size sweep uses optional per-protocol loads of 100 for IT-HS and
+600 for TetraBFT. Set `protocol_loads={}`
 for matched concurrency. Repeat measurements and keep the same configuration
 for each pair. The local delay sweep adds 0, 0.5, 1, 5, 10 and 25 ms to
 remote consensus deliveries. Compare Shabdiz on and off to isolate pipelining.
@@ -265,7 +262,7 @@ VM dependencies, quotas or physical inter-region delay.
 
 ## IT-HS
 
-This port uses the fork's [IT-HS Part One engine](https://github.com/tejas-shivanand-mane/stellar-core/blob/431cf4fc717754b52d97c3adb29d8e18f2f45bab/src/overlay/ITHSBlogConsensus.h).
+The [IT-HS engine](src/protocols/iths/ITHSBlogConsensus.h) implements Part One.
 One complete write batch starts one agreement instance. The initial
 leader sends a synchronized epoch. The proposer waits 2Δ even on a healthy
 path. Views advance every 10Δ. With Δ = 1,000 ms, a sequential 100-write
@@ -285,7 +282,7 @@ distinct experimental parameters.
 
 ## PBFT
 
-Both modes process one sequence number at a time. They use the fork's
+Both modes process one sequence number at a time. They use
 Ed25519 signatures in addition to the shared TLS transport. For a quorum
 of `q = n - floor((n-1)/3)`, the primary's signed proposal and `q-1` distinct
 backup prepares form a prepared certificate. A prepared replica executes
@@ -347,9 +344,8 @@ extend to the accelerated variant.
 
 ## TetraBFT and Simple-IT
 
-These extend the Stellar Core fork's healthy multi-shot paths with
-crash recovery. Both rotate normal-path leaders in replica ID order,
-with their native overlap enabled.
+Both multi-shot protocols support crash recovery. They rotate normal-path
+leaders in replica ID order and allow overlapping rounds.
 
 - **TetraBFT** uses one digest vote per hash-linked block. Voting allows
   the next leader to propose. Voting for the child requires a notarized
@@ -463,9 +459,8 @@ restart from an empty process in the same trial.
 For `n = 3f + 1`, Shabdiz targets up to `f` replica crashes with the
 client running and the surviving quorum connected. The voter set stays fixed.
 For other supported sizes the threshold is `n - floor((n-1)/3)`. A replica
-can suspect a disconnected leader and send an early `Wish`, an optimization
-inherited from the Stellar Core fork. Skipping that leader still needs a
-quorum of wishes. The local failure signal never changes a vote threshold.
+can suspect a disconnected leader and send an early `Wish`. Skipping
+that leader still needs a quorum of wishes. The local failure signal never changes a vote threshold.
 
 The view timer runs even when a replica lacks a complete batch. It starts
 at two seconds and grows with the confirmed view. As in section 10.2, on
@@ -513,7 +508,7 @@ Use one VM per replica and one for the client. Build the same revision on
 each VM using the commands above, stopping after `make -j4`. The process
 listens on the configured **internal** IP. Allow the consensus port (9100
 in the example) between the VMs, including the client for control messages.
-The separate client port (12000) accepts the fork's plain TCP request
+The separate client port (12000) accepts the plain TCP request
 format. Restrict it to the client VM on the private network.
 
 1. On your workstation, copy [gcp.conf](configs/gcp.conf) to
@@ -569,17 +564,16 @@ two-second grace period at each readiness stage.
 
 ## Read the results
 
-The workload comes from the [Stellar Core research fork](https://github.com/tejas-shivanand-mane/stellar-core/tree/431cf4fc717754b52d97c3adb29d8e18f2f45bab).
-Each client process runs the fork's `shab_client` workers, defaulting to `WORKLOAD_W`,
+Each client process runs [workers](src/client/worker.cpp) with `WORKLOAD_W` by default,
 zero inter-request delay and a per-worker window. With two workers and
 `in_flight 400`, each worker can have 200 requests outstanding.
 
 1. Each worker sends one length-prefixed `requestId|transaction` frame per
    request to every replica over a separate TCP connection. A request ID
    identifies its ACK. A write ID determines its group and position.
-2. Each replica uses the fork's two-group window to order writes by ID
+2. Each replica uses a two-group window to order writes by ID
    across connections. Leaders propose complete serialized groups. Replicas
-   apply the parsed writes to the same kind of string key/value map as the fork.
+   apply the parsed writes to a string key/value map.
 3. Replica 1 returns individual 64-bit request IDs to the issuing sockets
    after execution. Multiple ACK IDs may share a socket write. An operation
    arriving after its group committed is acknowledged on arrival.
@@ -595,7 +589,7 @@ With k load generators, generator i sends writes i, i+k, i+2k and so on.
 The coordinator synchronizes their start and computes the largest complete
 prefix at shutdown. A mixed-read multi-generator run allows extra input
 buffering behind the active groups so reads can drain behind an incomplete
-tail. In the fork's synthetic read path, a read receives an immediate ACK
+tail. Synthetic reads receive an immediate ACK
 without consensus or a value lookup. These results do not measure the cost
 of linearizable reads.
 
@@ -627,25 +621,36 @@ The failure tests cover replica crashes in the in-memory write benchmark.
 The workload client must stay up. Individual ACKs are measurement events
 and provide no Byzantine client finality guarantee. The tests do not certify
 arbitrary Byzantine behavior, unbounded partitions or process restarts.
-The consensus adapter, TLS transport, event loop and logging differ from
-Stellar Core. Earlier versions of this repository sent whole binary batches
+Earlier versions of this repository sent whole binary batches
 from the client. Keep those results separate from individual-request runs.
 
 ## Code map
 
-| File | Responsibility |
+[main.cpp](src/main.cpp) starts the configured role. A replica passes its
+configuration to [factory.cpp](src/protocols/factory.cpp), which selects an
+implementation of [Protocol](src/protocols/protocol.h). Each protocol owns
+its consensus rules, message handling and recovery logic.
+
+| Protocol directory | Contents |
 | --- | --- |
-| [studies.py](scripts/studies.py), [experiments.py](scripts/experiments.py) and [cloud.py](scripts/cloud.py) | Expand trial plans and run local or GCP roles. |
-| [records.py](scripts/records.py) and [analysis.py](scripts/analysis.py) | Validate raw data and render figures. |
-| [iths.cpp](src/iths.cpp) and [ITHSBlogConsensus.h](src/consensus/ITHSBlogConsensus.h) | Sequential IT-HS adapter and protocol core. |
-| [distributed.cpp](src/distributed.cpp) | Coordinate multiple load generators over TLS. |
-| [main.cpp](src/main.cpp) and [config.cpp](src/config.cpp) | Select a process role and validate shared settings. |
-| [network.cpp](src/network.cpp) and [wire.h](src/wire.h) | Asio event loop, TLS connections, and length-prefixed binary frames. |
-| [client.cpp](src/client.cpp) and [shab_client.cpp](src/stellar/shab_client.cpp) | Supervise a trial, send requests and measure ACKs. |
-| [ingress.cpp](src/ingress.cpp) and [stellar/](src/stellar) | Receive requests, assemble groups, parse and execute writes, and return ACK IDs. |
-| [replica.cpp](src/replica.cpp) | Stage inputs, apply ordered decisions, and report progress. |
-| [shabdiz.cpp](src/shabdiz.cpp) and [forget_it.cpp](src/forget_it.cpp) | Translate network messages and local inputs into protocol events. |
-| [TetraBFT.h](src/consensus/TetraBFT.h) and [TetraEvidence.h](src/consensus/TetraEvidence.h) | TetraBFT block voting and recovery evidence. |
-| [SimpleIT.h](src/consensus/SimpleIT.h) | Simple-IT round progression, reliable notification and ordered delivery. |
-| [pbft.cpp](src/pbft.cpp) and [PBFT.h](src/consensus/PBFT.h) | PBFT adapter, signed voting, primary changes and decision recovery. |
-| [consensus/](src/consensus) | Protocol rules and timers ported from the research fork. See [NOTICE](NOTICE) for the source revision. |
+| [shabdiz](src/protocols/shabdiz) | Chained agreement, view timers, catch-up and collection experiments. |
+| [forget_it](src/protocols/forget_it) | Agreement instances, guarded view changes and value references. |
+| [iths](src/protocols/iths) | IT-HS Part One engine and instance scheduling. |
+| [pbft](src/protocols/pbft) | Fixed and rotating primaries, signed certificates, keys and wire format. |
+| [simple_it](src/protocols/simple_it) | Optimistic and Bracha broadcast, round progression and reliable notification. |
+| [tetrabft](src/protocols/tetrabft) | Block voting, suffix recovery and evidence rules. |
+
+Simple-IT and TetraBFT share [DigestVotes.h](src/protocols/DigestVotes.h)
+to count distinct votes per digest. The remaining infrastructure is shared
+across all protocols.
+
+| Directory | Responsibility |
+| --- | --- |
+| [client](src/client) | Coordinate load generators, send individual requests, track ACKs and verify trials. |
+| [replica](src/replica) | Accept client connections, stage batches and apply ordered decisions. |
+| [workload](src/workload) | Generate transactions, group and validate requests, apply batches and return ACKs. |
+| [transport](src/transport) | Maintain TLS connections, encode frames and schedule delayed deliveries. |
+| [scripts](scripts) | Plan, launch and validate experiments and produce figures. |
+| [tests](tests) | Exercise protocol rules, crash recovery, workloads and experiment orchestration. |
+
+See [NOTICE](NOTICE) for source credits and [LICENSE-APACHE.txt](LICENSE-APACHE.txt) for license terms.

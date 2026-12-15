@@ -1,6 +1,6 @@
-// Adapted from stellar-core 431cf4f. See NOTICE for changes and license.
-#include "consensus/ShabdizConsensus.h"
-#include "consensus/ShabdizTimeout.h"
+// Adapted for this benchmark. See NOTICE for attribution and changes.
+#include "protocols/shabdiz/ShabdizConsensus.h"
+#include "protocols/shabdiz/ShabdizTimeout.h"
 #include <cassert>
 #include <iostream>
 #include <memory>

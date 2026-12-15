@@ -1,7 +1,8 @@
-// Port of the normal-path checks in stellar-core 431cf4f tests/tetrabft.
+// Adapted for this benchmark. See NOTICE for attribution and changes.
 // Run the actual multi-shot state machine and codec with shuffled delivery.
-#include "consensus/TetraBFT.h"
-#include "consensus/SimpleIT.h"
+#include "config.h"
+#include "protocols/tetrabft/TetraBFT.h"
+#include "protocols/simple_it/SimpleIT.h"
 
 #include <cassert>
 #include <iostream>

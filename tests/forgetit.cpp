@@ -1,5 +1,5 @@
-// Adapted from stellar-core 431cf4f. See NOTICE for changes and license.
-#include "consensus/ForgetITConsensus.h"
+// Adapted for this benchmark. See NOTICE for attribution and changes.
+#include "protocols/forget_it/ForgetITConsensus.h"
 #include <cassert>
 #include <iostream>
 #include <memory>

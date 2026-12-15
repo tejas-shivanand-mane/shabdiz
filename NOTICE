@@ -1,5 +1,5 @@
 The consensus engines, Shabdiz timeout function and corresponding protocol
-tests in src/consensus/, tests/shabdiz.cpp and tests/forgetit.cpp are adapted
+tests in src/protocols/, tests/shabdiz.cpp and tests/forgetit.cpp are adapted
 from https://github.com/tejas-shivanand-mane/stellar-core at
 431cf4fc717754b52d97c3adb29d8e18f2f45bab (src/overlay and tests).
 Copyright 2014-2020 Stellar Development Foundation and contributors.
@@ -9,18 +9,20 @@ and replaces the timeout configuration dependency with its original defaults.
 It also separates report-based catch-up from view changes, retries outstanding
 fetches and wishes, and uses disconnect hints with fixed membership.
 
-The write workload and parts of the server adapter in src/stellar/,
-src/ingress.cpp, src/replica.cpp and src/forget_it.cpp are also derived from
-that revision (shab_client.cpp and src/overlay, including experiments/).
+The workload in src/workload/, the client in src/client/worker.cpp and parts
+of src/replica/ and src/protocols/forget_it/forget_it.cpp are also derived
+from that revision (shab_client.cpp and src/overlay, including experiments/).
+This includes src/workload/ClientAckStream.h.
 Copyright 2026 Stellar Development Foundation and contributors.
 Changes include local include paths, the write-only configuration subset,
 portable network-order ACKs for Linux, standalone event loop and shutdown
 integration, deadline wakeups, ACK failover after replica loss, and per-trial
 reporting and verification.
 
-The adapters in src/consensus/TetraBFT.h and SimpleIT.h, the vote and reliable
-broadcast rules in src/consensus/NormalPathConsensus.h and tests/multishot.cpp
-are adapted from the same revision of the Stellar Core research fork.
+The adapters in src/protocols/tetrabft/ and src/protocols/simple_it/,
+the vote counter in src/protocols/DigestVotes.h and tests/multishot.cpp are
+adapted from the same revision. The Simple-IT broadcast rules now live in
+src/protocols/simple_it/SimpleITNormal.h.
 Sources include src/overlay/NormalPathConsensus.h, experiments/NormalPathProtocol.cpp,
 experiments/TetraBFT.cpp, experiments/SimpleIT.cpp and tests/tetrabft/.
 Copyright 2014 Stellar Development Foundation and contributors. Apache-2.0.
@@ -32,9 +34,9 @@ including TetraBFT suffix recovery with per-slot vote evidence and Simple-IT
 timeout notifications. It also adds disconnect-assisted recovery to Forget-IT
 and PBFT without changing quorum sizes.
 
-The PBFT adapter in src/pbft.cpp, engine and codec in src/consensus/PBFT*.h,
+The PBFT adapter, engine (PBFT.h), keys and codec in src/protocols/pbft/
 and tests/pbft.cpp adapt src/overlay/experiments/PBFT.cpp and
-tests/pbft/recovery.py at the same Stellar Core fork revision.
+tests/pbft/recovery.py at the same revision.
 Copyright 2014 Stellar Development Foundation and contributors. Apache-2.0.
 The port uses one-based replica IDs, the standalone message codec and event
 loop, and OpenSSL Ed25519 keys bound to the trial configuration and roster.
@@ -45,11 +47,15 @@ check Shabdiz parent and child batch order, track votes per value and fetch
 missing Simple-IT proposal bytes by the delivered digest. Multi-shot timer
 budgets begin at replica startup after network setup.
 
-The IT-HS Part One engine and tests in src/consensus/ITHSBlogConsensus.h
+The IT-HS Part One engine and tests in src/protocols/iths/ITHSBlogConsensus.h
 and tests/iths.cpp are ported from src/overlay/ITHSBlogConsensus.h and
 tests/iths/blog.cpp of the same research fork, with namespace and include
-changes. src/iths.cpp adapts experiments/ITHS.cpp to the standalone codec,
+changes. src/protocols/iths/iths.cpp adapts experiments/ITHS.cpp to the standalone codec,
 epoch fallback and optional disconnect hints. The experiment plans and
 measurement conventions follow RunGCP.ipynb and PostProcess.ipynb from
 that revision. The workload now supports distributed workers and fast
 read ACKs in addition to the original standalone write-only runs.
+
+The standalone project groups the implementations by protocol, separates
+shared workload and transport code, and renames the workload namespace.
+Only the common strict validation path is used for client batches.

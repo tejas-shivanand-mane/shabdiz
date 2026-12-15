@@ -1,6 +1,6 @@
-// Adapted from stellar-core 431cf4f tests/pbft/recovery.py. See NOTICE.
+// Adapted for this benchmark. See NOTICE for attribution and changes.
 // Use the production engine, codec and Ed25519 signatures with a fake clock.
-#include "consensus/PBFT.h"
+#include "protocols/pbft/PBFT.h"
 #include "config.h"
 #include <cassert>
 #include <iostream>

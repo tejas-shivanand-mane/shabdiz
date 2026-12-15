@@ -1,5 +1,5 @@
-// Adapted from tejas-shivanand-mane/stellar-core 431cf4f. See NOTICE.
-#include "consensus/ITHSBlogConsensus.h"
+// Adapted for this benchmark. See NOTICE for attribution and changes.
+#include "protocols/iths/ITHSBlogConsensus.h"
 #include <cassert>
 #include <iostream>
 #include <memory>

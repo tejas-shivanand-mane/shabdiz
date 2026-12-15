@@ -1,4 +1,4 @@
-"""Check the fork's active settings and exercise validation with short local processes."""
+"""Check the default experiment plans and exercise validation with short local processes."""
 import json
 from pathlib import Path
 import sys

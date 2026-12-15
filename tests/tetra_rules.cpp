@@ -1,7 +1,7 @@
 // Independent small-system oracle for TetraBFT Rules 1-4 (section 3.2).
 // Enumerate qualifying subsets and every prior view, without relying on
 // the production search's lock-view candidates or its claims() helper.
-#include "consensus/TetraEvidence.h"
+#include "protocols/tetrabft/TetraEvidence.h"
 #include <bit>
 #include <cassert>
 #include <iostream>
