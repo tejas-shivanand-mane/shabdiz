@@ -191,6 +191,9 @@ targeted()
     for (int from : {0, 1, 2})
         c.receive(from, {Core::Vote2, 1, data, safe}, 0);
     assert(!c.state().decision);
+    c.receive(0, {Core::Vote1, 1, other, {}}, 0);
+    c.receive(0, {Core::Vote1, 1, other, {}}, 0);
+    assert(!c.state().decision); // unrelated values cannot satisfy the guard
     c.receive(0, {Core::Vote1, 1, data, {}}, 0);
     assert(c.state().decision == "A"); // own vote-1 + sender 0
     // Duplicate senders do not form a certificate. SAFE can support a data

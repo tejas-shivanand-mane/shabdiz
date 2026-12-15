@@ -11,27 +11,26 @@
 
 namespace consensus
 {
-// Keep the first vote from each member, including votes preceding a proposal.
+// One sender counts once for a given digest. Messages for another
+// digest are never combined with the first digest's quorum.
 template <typename Node, typename Digest> class DigestVotes
 {
-    std::map<Node, Digest> mFirst;
-    std::map<Digest, size_t> mCounts;
+    std::map<Digest, std::set<Node>> mVotes;
 
   public:
     void record(Node const& sender, Digest const& digest)
     {
-        if (mFirst.emplace(sender, digest).second)
-            ++mCounts[digest];
+        mVotes[digest].insert(sender);
     }
     size_t count(Digest const& digest) const
     {
-        auto it = mCounts.find(digest);
-        return it == mCounts.end() ? 0 : it->second;
+        auto it = mVotes.find(digest);
+        return it == mVotes.end() ? 0 : it->second.size();
     }
     size_t countWithout(Digest const& digest, Node const& excluded) const
     {
-        auto it = mFirst.find(excluded);
-        return count(digest) - (it != mFirst.end() && it->second == digest);
+        auto it = mVotes.find(digest);
+        return it == mVotes.end() ? 0 : it->second.size() - it->second.count(excluded);
     }
 };
 
@@ -45,15 +44,8 @@ template <typename Node, typename Digest> class SimpleITNormal
     std::array<DigestVotes<Node, Digest>, 4> mVotes;
     std::set<Node> mCommits;
     std::array<bool, 5> mSent{};
-    bool mDelivered = false;
+    std::optional<Digest> mDelivered;
     bool mDecided = false;
-
-    size_t count(unsigned phase, Node const& leader, bool excludeLeader) const
-    {
-        auto const& votes = mVotes[phase - 1];
-        return excludeLeader ? votes.countWithout(*mProposal, leader)
-                             : votes.count(*mProposal);
-    }
 
   public:
     enum Phase : unsigned { Echo = 1, Vote = 2, Ack = 3, Ready = 4, Commit = 5 };
@@ -82,52 +74,60 @@ template <typename Node, typename Digest> class SimpleITNormal
         mCommits.insert(sender);
     }
     std::vector<unsigned> advance(Node const& self, Node const& leader,
-                                  size_t n, bool optimistic, bool canCommit, bool direct = true)
+                                  size_t n, bool optimistic, bool canCommit)
+    {
+        if (!mProposal)
+            return {};
+        return advanceDigest(self, leader, n, optimistic, *mProposal, canCommit);
+    }
+
+    // The first direct proposal controls ECHO only. A faulty leader can
+    // send us B while a quorum establishes A. Count evidence for each
+    // digest independently, including before the bytes are available.
+    std::vector<unsigned> advanceDigest(Node const& self, Node const& leader,
+        size_t n, bool optimistic, Digest const& value, bool canCommit)
     {
         std::vector<unsigned> result;
-        if (!mProposal)
-            return result;
+        auto count = [&](unsigned phase, bool excludeLeader) {
+            auto const& votes = mVotes[phase - 1];
+            return excludeLeader ? votes.countWithout(value, leader) : votes.count(value);
+        };
         size_t f = (n - 1) / 3;
-        size_t q = n - f;
         auto send = [&](unsigned phase) {
             if (!mSent[phase - 1])
             {
                 mSent[phase - 1] = true;
-                vote(phase, self, *mProposal);
+                vote(phase, self, value);
                 result.push_back(phase);
             }
         };
-        if (direct)
+        if (mProposal == value)
             send(Echo);
         if (optimistic)
         {
             // ceil(n/2), ceil((n+f-1)/2), ceil((n+2f-2)/2).
-            size_t echo = count(Echo, leader, true);
+            size_t echo = count(Echo, true);
             if (echo >= (n + 1) / 2)
                 send(Vote);
-            if (echo >= (n + f) / 2 || count(Vote, leader, true) >= (n + f) / 2)
+            if (echo >= (n + f) / 2 || count(Vote, true) >= (n + f) / 2)
                 send(Ack);
-            if (count(Ack, leader, true) >= (n + f) / 2 ||
-                count(Ready, leader, false) >= f + 1)
+            if (count(Ack, true) >= (n + f) / 2 ||
+                count(Ready, false) >= f + 1)
                 send(Ready);
-            if (echo >= (n + 2 * f - 1) / 2)
-                mDelivered = true;
+            if (!mDelivered && echo >= (n + 2 * f - 1) / 2)
+                mDelivered = value;
         }
-        else if (count(Echo, leader, false) >= q ||
-                 count(Ready, leader, false) >= f + 1)
+        else if (count(Echo, false) > (n + f) / 2 ||
+                 count(Ready, false) >= f + 1)
             send(Ready);
-        if (count(Ready, leader, false) >= q)
-            mDelivered = true;
-        if (mDelivered && canCommit)
+        if (!mDelivered && count(Ready, false) >= 2 * f + 1)
+            mDelivered = value;
+        if (mDelivered == value && canCommit)
             send(Commit);
         return result;
     }
-    bool delivered() const { return mDelivered; }
-    bool supported(Digest const& value, size_t threshold) const
-    {
-        return mVotes[Echo - 1].count(value) >= threshold ||
-               mVotes[Ready - 1].count(value) >= threshold;
-    }
+    bool delivered() const { return mDelivered.has_value(); }
+    Digest const& digest() const { return mDelivered.value(); }
     bool decide(size_t quorum, Node const& /*leader*/, bool safeParent)
     {
         if (mDecided || !mDelivered || !safeParent ||
@@ -141,6 +141,5 @@ template <typename Node, typename Digest> class SimpleITNormal
     {
         return mSent[Commit - 1];
     }
-    Digest const& digest() const { return mProposal.value(); }
 };
 }

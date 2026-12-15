@@ -6,9 +6,7 @@ using namespace stellar::experiment;
 
 Replica::Replica(Config const& cfg, unsigned id, Network& transport, std::string const& keyDir)
     : config(cfg), self(id), network(transport),
-      cache(cfg.protocol == "shabdiz" ? stellar::BatchRules::Shabdiz
-                                      : cfg.pbft() ? stellar::BatchRules::PBFT
-                                                   : stellar::BatchRules::NormalPath, cfg.batchSize),
+      cache(stellar::BatchRules::Shabdiz, cfg.batchSize),
       ingress(cfg, id, transport, [this] {
           stage();
           protocol->inputAvailable();
@@ -43,10 +41,9 @@ Replica::sequence(std::string const& batch) const
 bool
 Replica::valid(std::string const& batch)
 {
-    if (batch.size() > 90000 || !cache.get(batch))
-        return false;
-    // The Shabdiz parser checks every write ID during its first pass.
-    return config.protocol == "shabdiz" || clientOpGroup(batch, config.batchSize).has_value();
+    // All modes use the same single-pass parser, including the
+    // consecutive write ID and batch alignment checks.
+    return batch.size() <= 90000 && cache.get(batch);
 }
 
 void
@@ -59,8 +56,8 @@ Replica::stage()
         auto data = input.serialize();
         if (data.size() > 90000)
             throw std::runtime_error("Batch exceeds 90000 bytes. Reduce batch_size.");
-        if (config.protocol == "shabdiz" && !valid(data))
-            throw std::runtime_error("Invalid local Shabdiz group");
+        if (!valid(data))
+            throw std::runtime_error("Invalid local client group");
         pending.emplace(seq, std::move(data));
     }
 }

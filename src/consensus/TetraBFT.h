@@ -410,6 +410,8 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
     uint64_t notarizedSlot() const { return notarized; }
     std::string const& finalizedHash() const { return slots.at(finalized).notarizedBlock.hash; }
 
+    // Connection setup is outside the first round's time budget.
+    void start() override { slots.at(1).entered = Timer::now(); }
     void tick() override { drive(true); }
     void inputAvailable() override { drive(); }
     void unavailable(std::set<unsigned> const& suspects) override

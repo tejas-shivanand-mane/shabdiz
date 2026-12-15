@@ -139,8 +139,9 @@ template <class Node> class ForgetITConsensus
     struct Received
     {
         std::optional<Value> proposal;
-        std::set<Node> vote1Senders, accepted2;
-        std::map<Value, size_t> vote1Counts, locks, guards;
+        std::map<Value, std::set<Node>> vote1;
+        std::set<Node> accepted2;
+        std::map<Value, size_t> locks, guards;
         std::map<Node, std::vector<Message>> pending2;
         std::array<std::map<Node, std::set<Value>>, 3> echoes;
     };
@@ -171,8 +172,9 @@ template <class Node> class ForgetITConsensus
         }
         else if (msg.kind == Vote1)
         {
-            if (r.vote1Senders.insert(sender).second)
-                ++r.vote1Counts[msg.value];
+            // Distinct senders per value. Only vote-2 has the
+            // one-accepted-message-per-process rule (line 25).
+            r.vote1[msg.value].insert(sender);
         }
         else if (msg.kind == Vote2)
         {
@@ -309,8 +311,9 @@ template <class Node> class ForgetITConsensus
                     auto const& pending = it->second;
                     auto accepted = std::find_if(
                         pending.begin(), pending.end(), [&](Message const& msg) {
+                            auto votes = r.vote1.find(msg.value);
                             return msg.value.tag == Value::Bottom ||
-                                   count(r.vote1Counts, msg.value) >= mF + 1;
+                                   (votes != r.vote1.end() && votes->second.size() >= mF + 1);
                         });
                     if (accepted == pending.end())
                     {
@@ -333,8 +336,8 @@ template <class Node> class ForgetITConsensus
                 send(*current.vote1);
             }
             if (!current.changing && !current.vote2)
-                for (auto const& p : received.vote1Counts)
-                    if (p.second >= mQ)
+                for (auto const& p : received.vote1)
+                    if (p.second.size() >= mQ)
                     {
                         current.lock = p.first;
                         voteTwo(view, current.lock, current.guard);

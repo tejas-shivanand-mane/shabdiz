@@ -38,3 +38,9 @@ tests/pbft/recovery.py at the same Stellar Core fork revision.
 Copyright 2014 Stellar Development Foundation and contributors. Apache-2.0.
 The port uses one-based replica IDs, the standalone message codec and event
 loop, and OpenSSL Ed25519 keys bound to the trial configuration and roster.
+Decision replay throttles repeat requests separately for each sequence.
+
+Further changes share the single-pass batch validator across protocols,
+check Shabdiz parent and child batch order, track votes per value and fetch
+missing Simple-IT proposal bytes by the delivered digest. Multi-shot timer
+budgets begin at replica startup after network setup.

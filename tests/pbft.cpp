@@ -237,6 +237,33 @@ void replay(bool rotating)
     c.finish(5);
 }
 
+// With two consecutive primary failures, a lagging third replica can be
+// essential for the next quorum. A valid decision must immediately open
+// retrieval of its successor, even with the retry clock frozen.
+void replayGap()
+{
+    Cluster c(7, false, 51);
+    c.stopped = {3};
+    c.supply(12);
+    c.drain();
+    assert(c.state(4).seq == 13);
+    c.stopped = {1, 2};
+    for (unsigned i = 3; i <= 7; ++i)
+        c.state(i).suspect(c.stopped);
+    auto& behind = c.state(3);
+    auto status = c.state(4).packet(Status);
+    behind.receive(4, 13, status);
+    auto sent = c.events.size();
+    behind.receive(4, 13, status);
+    assert(c.events.size() == sent); // throttle retries of the same request
+    c.drain();
+    assert(behind.recoveredDecisions == 12 && behind.seq == 13);
+    c.supply(14);
+    c.finish(14);
+    for (unsigned i = 3; i <= 7; ++i)
+        assert(c.state(i).history.at(14).proof.size() == 5);
+}
+
 void skipFailed(bool rotating)
 {
     Cluster c(7, rotating, 76);
@@ -263,6 +290,7 @@ void skipFailed(bool rotating)
 
 int main()
 {
+    replayGap();
     for (bool rotating : {false, true})
     {
         for (unsigned n : {4, 7, 8, 49})

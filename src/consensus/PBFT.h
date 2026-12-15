@@ -34,7 +34,7 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
     uint64_t seq = 1, base = 1, view = 1;
     bool changing = false;
     TimePoint deadline{}, lastFetch{}, lastRepeat{}, lastStatus{};
-    uint64_t highestSeen = 1;
+    uint64_t highestSeen = 1, lastFetchedSeq = 0;
     std::string candidate;
     std::optional<Packet> proposal, prepared, required, ownChange;
     Votes prepares, commits;
@@ -471,6 +471,10 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
             for (auto const& p : packets)
                 if (seq == replaySeq)
                     receive(id, replaySeq, p);
+        // A lagging replica may be needed for the next quorum. Continue
+        // a known gap as soon as the preceding decision has been verified.
+        if (highestSeen > seq)
+            fetch();
         input();
     }
 
@@ -478,8 +482,10 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
     fetch()
     {
         auto now = Clock::now();
-        if (now - lastFetch >= std::chrono::milliseconds(250))
+        // Throttle retries for one sequence, not the entire history.
+        if (lastFetchedSeq != seq || now - lastFetch >= std::chrono::milliseconds(250))
         {
+            lastFetchedSeq = seq;
             lastFetch = now;
             send(packet(Fetch));
         }
