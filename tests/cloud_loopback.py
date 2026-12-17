@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.cloud import Fleet
 from scripts.records import check
+from scripts.results import prepare_run, result_groups, start_trial
 from scripts.studies import plan
 
 
@@ -60,7 +61,8 @@ class Loopback(Fleet):
         return subprocess.run(["bash", "-c", cmd], check=True, **kw)
 
 
-def exercise(root, trials, revision):
+def exercise(study_root, trials, revision):
+    root = prepare_run(study_root, trials)
     # Create a local main history so the real VM update works offline, even in shallow clones.
     image = root/"image"
     def git(repo, *args):
@@ -86,13 +88,14 @@ def exercise(root, trials, revision):
     git(source, "commit", "-qm", "Current main")
     current = git(source, "rev-parse", "HEAD")
     git(source, "bundle", "create", root/"main.bundle", "refs/heads/main")
-    (root/"manifest.json").write_text(json.dumps(dict(revision=current)))
+    (root/"manifest.json").write_text(json.dumps(dict(
+        revision=current, benchmark_version=9, study=trials[0]["study"], platform="gcp",
+        source_sha256="test", created_utc="test", modified=False, trials=trials)))
     with patch("scripts.cloud.shutil.which", return_value="dummy"):
         runner = Loopback(root, project="mock", install_deps=False)
     with runner as launch:
         for t in trials:
-            folder = root/f"trial-{t['trial']:04d}"
-            folder.mkdir()
+            folder = start_trial(study_root, t, launch)
             launch(t, folder)
             report = check(folder, t)
             assert report["verified_replicas"] == t["replicas"]-len(t["events"])
@@ -107,6 +110,8 @@ def exercise(root, trials, revision):
                 assert not (checkout/"build/gcp/keys").exists()
             print("Verified", t["study"], t["mode"], t["active_clients"], t["events"])
     assert all(vm["state"] == "deleted" for vm in runner.history)
+    groups = result_groups(study_root, "gcp", trials[0]["study"])
+    assert len(groups) == 1 and len(groups[0]["folders"]) == len(trials)
     if "client_pool_zones" in trials[0]:
         assert len(runner.history) == trials[0]["replicas"] + len(trials[0]["client_pool_zones"])
 
@@ -126,6 +131,6 @@ if __name__ == "__main__":
             try:
                 exercise(Path(tmp), plan(study,"gcp",**{**options,**overrides}), revision)
             except Exception:
-                for path in Path(tmp).rglob("trial-*/*.log"):
+                for path in Path(tmp).rglob("repeat-*/*.log"):
                     print(path.name, path.read_text()[-400:])
                 raise

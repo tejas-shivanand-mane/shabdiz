@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("MPLBACKEND", "Agg")
 from scripts.studies import BASELINES, GCP, LOCAL, config, plan
 from scripts.cloud import Fleet
+from scripts.results import case_path, result_groups
 
 
 def cells(filename):
@@ -130,6 +131,7 @@ def check_gcp_commands(fleet_class):
         for iap in (False, True):
             run.reset_mock()
             fleet = fleet_class(Path(tmp), project="mock", image_project="images", iap=iap)
+            assert (fleet.workers, fleet.disk) == (48, 20)
             vm = dict(name="test-vm", zone="us-central1-c", machine="e2-standard-2", state="planned")
             fleet.fleet["1"] = vm
             info = reply(dict(labels={"shabdiz-run": fleet.uid}, machineType=vm["machine"],
@@ -150,6 +152,7 @@ def check_gcp_commands(fleet_class):
             assert image[2:5] == ["images", "describe-from-family", fleet.family]
             assert image[-3:-1] == ["--project", "images"]
             assert create[2:5] == ["instances", "create", vm["name"]]
+            assert create[create.index("--boot-disk-size") + 1] == "20GB"
             assert "--no-service-account" in create and "--no-scopes" in create
             for key, value in [("--image", "test-image"), ("--image-project", "images"),
                                ("--network", fleet.network), ("--machine-type", vm["machine"]),
@@ -305,25 +308,58 @@ def check_results(state, analysis):
         (source / "src").mkdir(parents=True)
         (source / "Makefile").touch()
         (source / "src/main.cpp").touch()
+        def begin(trials):
+            if platform == "local":
+                root, _ = state["new_session"](source, trials)
+            else:
+                root = state["new_session"](trials)
+                assert (root / "_run/source.tar.gz").read_bytes() == b"fresh source"
+                assert (root / "_run/main.bundle").read_bytes() == b"fresh bundle"
+            assert root == expected
+            assert len(json.loads((root / "_run/manifest.json").read_text())["trials"]) == len(trials)
+            return root
+
         with patch.dict(state, RESULTS=base, archive_main=archive):
-            for count in (2, 1):
-                trials = state["trials"][:count]
-                if platform == "local":
-                    root, _ = state["new_session"](source, trials)
-                else:
-                    root = state["new_session"](trials)
-                    assert (root / "source.tar.gz").read_bytes() == b"fresh source"
-                    assert (root / "main.bundle").read_bytes() == b"fresh bundle"
-                assert root == expected
-                manifest = json.loads((root / "manifest.json").read_text())
-                assert len(manifest["trials"]) == len(trials)
-                if count == 2:
-                    (root / ".old").touch()
-                    for name in ("analysis", "trial-0002", "20260101-000000-000000"):
-                        (root / name).mkdir()
-                        (root / name / "old.csv").touch()
-        files = {"manifest.json", "source.tar.gz", "main.bundle"} if platform == "gcp" else {"manifest.json"}
-        assert {p.name for p in expected.iterdir()} == files
+            trials = state["plan"](dict(state["OPTIONS"], repeats=2))
+            assert set(state["preview"](trials).action) == {"new"}
+            root = begin(trials)
+            for t in trials:
+                assert state["case_path"](t) == analysis["case_path"](t) == case_path(t)
+                folder = state["start_trial"](root, t)
+                assert folder == root / case_path(t) / f"repeat-{t['repeat']:02d}"
+                (folder / "verified.json").write_text("{}")
+            assert set(state["preview"](trials).action) == {"replace"}
+            saved = analysis["result_groups"](root, platform, study)
+            assert saved == result_groups(root, platform, study)
+            assert len(saved) == 1 and len(saved[0]["trials"]) == len(trials)
+            # A resumed plan can start at a previously later protocol/load.
+            last = dict(trials[-1], trial=1, repeat=1)
+            case = root / case_path(last)
+            marker = case / "old.txt"
+            marker.touch()
+            untouched = [f for f in saved[0]["folders"] if f.parent != case]
+            begin([last])
+            assert marker.exists()  # Nothing selected is cleared until it actually starts.
+            new = state["start_trial"](root, last)
+            assert not marker.exists() and not (case / "repeat-02").exists()
+            assert not (new / "verified.json").exists()
+            (new / "failed.json").touch()
+            assert list(state["preview"]([last]).action) == ["retry"]
+            groups = analysis["result_groups"](root, platform, study)
+            assert [f for g in groups for f in g["folders"]] == untouched
+            begin([last])
+            new = state["start_trial"](root, last)
+            assert not (new / "failed.json").exists()
+            (new / "verified.json").write_text("{}")
+            groups = analysis["result_groups"](root, platform, study)
+            assert set(groups[0]["folders"]) == {*untouched, new}
+            assert all((f / "verified.json").read_text() == "{}" for f in untouched)
+            if untouched:
+                # Changing the checkout on a later invocation must never relabel older data.
+                path = case / "manifest.json"
+                meta = json.loads(path.read_text())
+                path.write_text(json.dumps(dict(meta, revision="another-build")))
+                assert len(analysis["result_groups"](root, platform, study)) == 2
         assert all(p.exists() for p in keep)
 
 
@@ -370,6 +406,7 @@ def check(platform, studies):
             clients = [f"127.1.0.{i+1}" for i in range(trial["active_clients"]-1)]
             assert state["config"](trial, hosts, clients) == config(trial, hosts, clients)
         if platform == "gcp":
+            assert state["CLOUD"]["workers"] == 48 and state["CLOUD"]["boot_disk"] == 20
             compile(state["REMOTE_RUNNER"], "remote.py", "exec")
             check_gcp_source(state)
             check_gcp_commands(state["Fleet"])

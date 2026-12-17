@@ -189,21 +189,50 @@ and does not measure RTT.
 
 ### Data and figures
 
-Each study has one folder under `results/<platform>/<study>/`. For example,
-the two failure studies use `results/local/failure/` and `results/gcp/failure/`.
-**Rerunning a study clears its entire folder before the first trial**,
-including old timestamped runs, logs, plots and any other files in it.
-Copy the folder elsewhere first to keep a run. Previews and postprocessing
-do not clear results. Run only one copy of a study at a time.
+Both local and GCP runs store data under
+`results/<platform>/<study>/<protocol>/<configuration>/repeat-01/`.
+A configuration includes the replica count, total load, client layout
+and the study's varying settings. Examples include read percentage,
+crash schedule, collection rounds, memory scenario, zones and delay.
+Pipeline modes use separate `shabdiz` and `shabdiz_off` folders.
 
-The folder contains `manifest.json` with the UTC creation time, revision,
-source hash and trial plan. Each `trial-0001/`, `trial-0002/`, etc. holds
-one trial's configuration, raw logs and verified JSON. GCP also records
-the resolved image, host placements, build logs and source archive.
+To retry just one point in the GCP client load cell, keep the original
+timing and zone settings and narrow the selection.
 
-Both postprocessing notebooks read the study folder directly. To analyze
-an archived run, including an older timestamped run, set `SESSION` to the
-folder containing its `manifest.json`. Incomplete runs raise an error.
+```python
+OPTIONS.update(protocols=["pbft_fixed"], sizes=[16], loads=[(2, 2, 75)])
+```
+
+With `zone="us-central1-c"`, the selected folder is
+`results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/`.
+Here `2x2x75` means two client VMs, two threads per VM and 75 outstanding
+requests per thread. Preview with `EXECUTE=False` to see `new`, `replace`
+or `retry`. Every selected combination runs. Remove completed protocols
+from `protocols` and completed settings from the relevant lists. Run
+separate selections if different protocols need different remaining loads.
+
+**Each combination is cleared when its first repetition starts**, including
+old repetitions if you lower `repeats`. Changing timing, source or batch
+size alone replaces that combination. Copy the study first to keep both
+versions. Unselected combinations and those the loop never reaches stay
+intact. Run one copy of a study at a time.
+
+Each configuration has its own `manifest.json` with the trial plan, creation
+time, revision, source hash and deployment settings. Its repetition folders
+contain the exact plan, configuration, logs and verification status.
+`_run/` holds the latest launch plan and, for GCP, the fleet record, build
+logs and source archive. Starting a trial invalidates the study's generated
+`analysis/` folder. Rerun postprocessing to regenerate it.
+
+With `SESSION=None`, postprocessing discovers saved combinations, lists
+failed or unfinished trials, and rechecks the raw logs for verified trials.
+It separates incompatible builds, deployment settings and workload controls
+into `analysis/group-01/`, `group-02/`, etc. Each row in `trials.csv` records
+its original trial number and result folder. Only matched repetitions
+contribute to paired gains. To read a complete archived version 9 study
+with numbered trial folders, set `SESSION` to its original study folder.
+The new layout does not import numbered trials.
+
 Use `WINDOW=(start,end)` to recompute client metrics with a different
 half-open measurement window and `TIMELINE=True` for per-second plots.
 Change `FIGSIZE`, `DPI` and `FORMATS` at the top of the cell to control figure
@@ -584,8 +613,9 @@ immediately follows its parent, including when recovering a chain.
 [RunGCP.ipynb](../RunGCP.ipynb) previews each study by default. Review
 `CLOUD` in the selected cell and set `EXECUTE=True` to create billable
 resources. The defaults use research-488322, the tsm-sc-family image,
-tejas, default network, e2-standard-2 VMs and 50 GB balanced disks. The
-largest default placement needs 49 replicas plus one client. Check CPU
+tejas, default network, e2-standard-2 VMs and 20 GB balanced disks.
+The controller uses up to 48 workers for provisioning, staging and cleanup.
+The largest default placement needs 49 replicas plus one client. Check CPU
 and disk quota, SSH access and image availability first.
 
 The controller needs gcloud authentication, a synchronized clock, Git
@@ -603,7 +633,7 @@ The controller saves `main.bundle`, `source.tar.gz`, the revision and the
 source hash before provisioning. Each VM checks clock synchronization,
 fast-forwards its checkout from the bundle, and verifies the revision.
 The runner stops on conflicting edits, modified benchmark sources, or a
-divergent branch. Inspect the VM's `.build.log` in the study folder.
+divergent branch. Inspect the VM's `.build.log` in the study's `_run/` folder.
 
 Each VM rebuilds once with `make -B` so that objects baked into the image
 cannot affect results. It runs `build/bench` from the checkout root and
@@ -615,7 +645,7 @@ Each session creates a dedicated fleet. The runner reuses matching roles,
 retires surplus VMs when shrinking, and replaces roles that change zones.
 It never adopts existing VMs by prefix. It checks the session label before
 deleting its instances at exit. A hard kernel shutdown or API failure can
-leave chargeable VMs running. Inspect fleet.json and list the recorded
+leave chargeable VMs running. Inspect `_run/fleet.json` and list the recorded
 label with `gcloud compute instances list --project PROJECT --filter="labels.shabdiz-run=RUN_ID"`.
 The runner leaves VPC firewall rules unchanged. Your local checkout stays
 untouched. You can edit the notebook settings and supervisor before launch.

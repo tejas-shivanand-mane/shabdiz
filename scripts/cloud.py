@@ -52,8 +52,8 @@ class Fleet:
 
     def __init__(self, root, *, project, image_project=None,
                  image_family="tsm-sc-family", user="tejas", network="default",
-                 machine="e2-standard-2", client_machine="e2-standard-2", boot_disk=50,
-                 prefix="tsm-shabdiz", iap=False, workers=8, jobs=2, install_deps=True, repo_dir=None):
+                 machine="e2-standard-2", client_machine="e2-standard-2", boot_disk=20,
+                 prefix="tsm-shabdiz", iap=False, workers=48, jobs=2, install_deps=True, repo_dir=None):
         require(shutil.which("gcloud"), "Install and authenticate gcloud on the controller")
         require(all(re.fullmatch("[a-zA-Z][a-zA-Z0-9_.-]*", x)
                     for x in [project, user, network, machine, client_machine, image_family, image_project or project])

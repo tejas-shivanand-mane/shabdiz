@@ -27,7 +27,8 @@ def entries(text, tag):
         yield {k: int(v) if v.isdigit() else v for k, v in re.findall(r"(\w+)=([^\s]+)", line)}
 
 
-def check(folder, t):
+def verify(folder, t):
+    records = {}
     r = json.loads((folder / "client.json").read_text())
     expected = {i for i in range(1, t["replicas"] + 1)} - {i for _, i in t["events"]}
     ids = ",".join(map(str, sorted(expected)))
@@ -72,7 +73,7 @@ def check(folder, t):
     avg = sum(s["latency_sum_us"] for s in window) / (1000*ops) if ops else 0
     require(ops > 0 and ops == r["acked_ops"] and abs(avg-r["mean_latency_ms"]) < .00006 and
             abs(ops/len(window)-r["throughput_ops_sec"]) < .00006, "Client measurement mismatch")
-    table(folder/"seconds.csv", seconds)
+    records["seconds"] = seconds
     if t["events"]:
         after = [s["acked_ops"] for s in window if s["second"] > max(e[0] for e in t["events"])+1]
         r.update(post_crash_seconds=len(after), post_crash_zero_seconds=after.count(0),
@@ -85,13 +86,13 @@ def check(folder, t):
             for event in events:
                 event["elapsed_s"] = (event["unix_ms"] - origin)/1000
                 require(abs(event["elapsed_s"]-event["second"]) <= 1, "Mistimed crash")
-            table(folder/"crashes.csv", events)
+            records["crashes"] = events
 
     if t["collection_rounds"]:
         events = sorted(entries(text, "COLLECTION"), key=lambda x:x["unix_ms"])
         for event in events:
             event["elapsed_s"] = (event["unix_ms"]-origin)/1000
-        table(folder/"collection.csv", events)
+        records["collection"] = events
         arms = {x["replica"]:x["view"] for x in events if x["event"]=="armed"}
         done = {x["replica"]:x["view"] for x in events if x["event"]=="complete"}
         require(set(arms) == set(done) == expected and
@@ -115,12 +116,19 @@ def check(folder, t):
                 require(s["rss_kib"] > 0 and s["replica"]==t["measured_replica"] and
                         s["scenario"]==t["memory_scenario"], "Wrong memory sample")
                 rows.append(dict(elapsed_s=elapsed, rss_mib=s["rss_kib"]/1024, **s))
-        table(folder/"memory.csv", rows)
+        records["memory"] = rows
         require(len(rows)>=2 and rows[-1]["view"]>rows[0]["view"], "Insufficient memory samples")
         counter = {"drop_votes":"dropped_votes", "pause_pruning":"skipped_prunes"}.get(t["memory_scenario"])
         if counter:
             require(rows[-1][counter] > 0, f"No {counter} observed. Check the view window")
         r.update(last_sampled_view=rows[-1]["view"], dropped_votes=rows[-1]["dropped_votes"],
                  skipped_prunes=rows[-1]["skipped_prunes"])
+    return r, records
+
+
+def check(folder, t):
+    r, records = verify(folder, t)
+    for name, rows in records.items():
+        table(folder / (name + ".csv"), rows)
     save(folder/"verified.json", r)
     return r

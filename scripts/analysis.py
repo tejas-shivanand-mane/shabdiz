@@ -1,4 +1,4 @@
-"""Recompute results from raw ACK records. Never pool different sessions."""
+"""Recompute results from raw ACK records. Separate incompatible configurations."""
 import json
 from pathlib import Path
 
@@ -6,7 +6,8 @@ import pandas as pd
 import matplotlib.pyplot as plt
 
 from .experiments import ROOT
-from .records import check, save
+from .records import verify, save
+from .results import has_results, result_groups
 from .studies import require
 
 NAMES = {"shabdiz": "Shabdiz", "shabdiz_off": "Shabdiz (pipeline off)", "iths": "IT-HS (Part One)",
@@ -23,7 +24,7 @@ FACTORS = ["replicas", "active_clients", "threads_per_client", "in_flight", "del
 
 def latest(study, platform, results=None):
     root = Path(results or ROOT/"results").expanduser().resolve()/platform/study
-    return root if (root/"manifest.json").is_file() else None
+    return root if has_results(root) else None
 
 
 def read(path):
@@ -66,14 +67,15 @@ def collect(root, manifest, window):
     rows, times, memory, events = [], [], [], []
     problems = []
     for index,t in enumerate(manifest["trials"], 1):
-        folder = root/f"trial-{index:04d}"
+        folder = (manifest["folders"][index - 1] if "folders" in manifest
+                  else root / f"trial-{index:04d}")
         try:
-            require(t["trial"]==index and t["platform"]==manifest["platform"] and
+            require(("folders" in manifest or t["trial"] == index) and t["platform"]==manifest["platform"] and
                     t["study"]==manifest["study"] and read(folder/"plan.json")==t, "Plan differs")
             require(not (folder/"failed.json").exists() and (folder/"verified.json").exists(),
                     "Trial was interrupted or failed")
-            r = check(folder,t)
-            d = pd.read_csv(folder/"seconds.csv")
+            r, records = verify(folder, t)
+            d = pd.DataFrame(records["seconds"])
             left,right = (t["start"],t["end"]) if window is None else window
             require(type(left) is type(right) is int and 0 <= left < right <= t["duration"], "Check window")
             d["measured"] = (d.second>left)&(d.second<=right)
@@ -83,6 +85,8 @@ def collect(root, manifest, window):
             row = {**t, **r}
             if t["platform"] == "gcp" and t["study"] in ("size", "size_two_regions"):
                 row.update(size_fields(t))
+            row.update(trial=index, original_trial=t["trial"], result_folder=str(folder.relative_to(root)),
+                       created_utc=manifest["run_dates"][index - 1] if "run_dates" in manifest else manifest.get("created_utc"))
             row.update(analysis_start=left, analysis_end=right, delay_ms=t["replica_delay_us"]/1000,
                        acked_ops=total, throughput_ops_sec=total/(right-left),
                        mean_latency_ms=a.latency_sum_us.sum()/(1000*total),
@@ -99,17 +103,16 @@ def collect(root, manifest, window):
             tags = dict(trial=index, repeat=t["repeat"], trace=row["trace"], mode=t["mode"])
             times.append(d.assign(**tags))
             if t["study"]=="memory":
-                mem = pd.read_csv(folder/"memory.csv")
+                mem = pd.DataFrame(records["memory"])
                 memory.append(mem.assign(**tags))
                 row["peak_rss_mib"] = mem.rss_mib.max()
                 row["peak_retained_ballots"] = mem.retained_ballots.max()
             for kind in ("collection","crashes"):
-                path = folder/(kind+".csv")
-                if path.exists():
-                    events.append(pd.read_csv(path).assign(kind=kind, **tags))
+                if kind in records:
+                    events.append(pd.DataFrame(records[kind]).assign(kind=kind, **tags))
             rows.append(row)
         except Exception as exc:
-            problems.append(f"{folder.name} {exc}")
+            problems.append(f"{folder} {exc}")
     if problems:
         raise ValueError(f"Incomplete session {root}. No trials were silently dropped.\n"+"\n".join(problems))
     trials = pd.DataFrame(rows)
@@ -248,18 +251,32 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
         print(f"No {platform} {study} session yet")
         return
     print("Reading", root)
-    manifest = read(root/"manifest.json")
+    groups = result_groups(root, platform, study)
+    tables = []
+    for i, manifest in enumerate(groups, 1):
+        out = root / "analysis"
+        if len(groups) > 1:
+            out /= f"group-{i:02d}"
+            print("Separate comparison group", i, "·", manifest["revision"][:12], "·", out)
+        summary = analyze_group(root, manifest, out, study, platform, window, normalize, timeline, show)
+        if len(groups) > 1:
+            summary = summary.assign(comparison_group=i)
+        tables.append(summary)
+    return pd.concat(tables, ignore_index=True) if tables else None
+
+
+def analyze_group(root, manifest, out, study, platform, window, normalize, timeline, show):
     require(manifest["benchmark_version"]==9 and manifest["study"]==study and
             manifest["platform"]==platform and manifest["trials"], "Wrong study, platform or version")
     trials,times,memory,events = collect(root,manifest,window)
     summary = summarize(trials)
     pairs = paired(trials)
-    out = root/"analysis"
     if window:
         out = out/f"window-{window[0]}-{window[1]}"
     out.mkdir(parents=True,exist_ok=True)
     save(out/"settings.json", dict(window=window,normalize=normalize,revision=manifest["revision"],
-                                    modified=manifest["modified"],source_sha256=manifest["source_sha256"]))
+                                    modified=manifest["modified"], source_sha256=manifest["source_sha256"],
+                                    environment=manifest.get("environment")))
     for name,data in [("trials",trials), ("seconds",times), ("summary",summary),
                       ("paired",pairs), ("memory",memory), ("events",events)]:
         if data is not None and not data.empty:

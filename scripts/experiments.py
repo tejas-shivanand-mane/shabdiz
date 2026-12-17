@@ -1,9 +1,8 @@
-"""One replaceable results directory per platform and study. Cloud access is opt-in."""
+"""Replace only the protocol and workload being run. Cloud access is opt-in."""
 from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import subprocess
@@ -11,7 +10,8 @@ import sys
 import tempfile
 
 from .records import check, save
-from .studies import config, plan, require
+from .results import planned_action, prepare_run, results_folder, start_trial
+from .studies import config, plan
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,13 +45,15 @@ def size_preview(df):
     df["per_thread"] = df.in_flight // df.client_threads
     print("One fleet. Extra client VMs stay idle and billable between uses. "
           "All remaining VMs are deleted at the end.")
-    return df[["trial", "replicas", "placement", "delete_before", "repeat", "mode", "client_pool",
+    return df[["trial","action", "replicas", "placement", "delete_before", "repeat", "mode", "client_pool",
                "active_clients", "threads_per_client", "per_thread", "in_flight", "duration", "start", "end"]]
 
 
-def preview(trials):
+def preview(trials, results=None):
     import pandas as pd
     df = pd.DataFrame(trials)
+    root = results_folder(results or ROOT / "results", trials[0]["platform"], trials[0]["study"])
+    df["action"] = [planned_action(root, t) for t in trials]
     total = (df.duration + df.lead).sum()
     print(f"{len(trials)} trials · {total/60:.1f} min of workload and scheduled lead, excluding setup")
     if trials[0]["platform"] == "gcp":
@@ -59,7 +61,7 @@ def preview(trials):
               f"{df.active_clients.max()} clients. Plans alone never contact GCP.")
         if "client_pool_zones" in df:
             return size_preview(df)
-    return df[["trial","repeat","mode","replicas","active_clients","threads_per_client","in_flight",
+    return df[["trial","action","repeat","mode","replicas","active_clients","threads_per_client","in_flight",
                "duration","start","end","read_percent","replica_delay_us","remote","events",
                "collection_rounds","memory_scenario"]]
 
@@ -77,56 +79,36 @@ def local_source():
     return revision, bool(dirty), h.hexdigest()
 
 
-def results_folder(results, platform, study):
-    require(platform in ("local", "gcp") and re.fullmatch(r"[a-z][a-z0-9_]*", study),
-            "Invalid results path")
-    root = Path(results).expanduser().resolve() / platform / study
-    if root.parent.is_symlink() or root.is_symlink() or root.is_mount():
-        raise ValueError(f"Cannot clear a linked or mounted results directory: {root}")
-    return root
-
-
-def reset_results(results, platform, study):
-    """Clear only this experiment's output before the first trial."""
-    root = results_folder(results, platform, study)
-    if root.exists():
-        shutil.rmtree(root)
-    root.mkdir(parents=True)
-    print("Results", root, flush=True)
-    return root
-
-
 def run(study, platform="local", *, execute=False, cloud=None, results=None, jobs=4, **options):
     if type(execute) is not bool:
         raise TypeError("Set execute to True or False")
     trials = plan(study, platform, **options)
     if not execute:
-        return preview(trials)
-    results = results or ROOT/"results"
+        return preview(trials, results)
+    root = results_folder(results or ROOT/"results", platform, study)
     if platform == "local":
         from contextlib import nullcontext
         subprocess.run(["make",f"-j{jobs}"], cwd=ROOT, check=True)
         revision, modified, source_hash = local_source()
-        root = reset_results(results, platform, study)
+        work = prepare_run(root, trials)
         runner = nullcontext(local_trial)
     else:
         from .cloud import Fleet, archive_main
-        runner = Fleet(results_folder(results, platform, study), **(cloud or {}))
+        runner = Fleet(root / "_run", **(cloud or {}))
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp)/"source.tar.gz"
             revision, source_hash = archive_main(archive)
-            root = reset_results(results, platform, study)
-            shutil.move(archive, root/"source.tar.gz")
-            shutil.move(archive.with_name("main.bundle"), root/"main.bundle")
+            work = prepare_run(root, trials)
+            shutil.move(archive, work/"source.tar.gz")
+            shutil.move(archive.with_name("main.bundle"), work/"main.bundle")
         modified = False
-    save(root/"manifest.json", dict(study=study, platform=platform, trials=trials,
+    save(work/"manifest.json", dict(study=study, platform=platform, trials=trials,
         created_utc=datetime.now(timezone.utc).isoformat(), revision=revision,
-        modified=modified, source_sha256=source_hash, benchmark_version=9))
+        modified=modified, source_sha256=source_hash, benchmark_version=9,
+        deltas=[options.get("delta_ms", 1000), options.get("iths_delta_ms", 1000)]))
     with runner as launch:
         for t in trials:
-            folder = root/f"trial-{t['trial']:04d}"
-            folder.mkdir()
-            save(folder/"plan.json", t)
+            folder = start_trial(root, t, launch if platform == "gcp" else None)
             print(f"[{t['trial']}/{len(trials)}] {t['mode']} n={t['replicas']} load={t['in_flight']}",
                   flush=True)
             try:

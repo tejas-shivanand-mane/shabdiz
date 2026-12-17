@@ -7,7 +7,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.analysis import analyze
-from scripts.experiments import reset_results, run
+from scripts.experiments import run
+from scripts.results import case_path, prepare_run, results_folder
 from scripts.studies import GCP, LOCAL, plan
 
 
@@ -51,6 +52,32 @@ def plans():
     print(f"Verified {sum(map(len,cloud.values()))} GCP trial definitions and all local plans")
 
 
+def path_checks():
+    def case(**options):
+        return plan("load", "gcp", sizes=[16], **options)[0]
+
+    old = case(protocols=["shabdiz"], loads=[(2, 2, 75)])
+    other = case(protocols=["shabdiz"], loads=[(1, 2, 150)])
+    assert old["in_flight"] == other["in_flight"] and case_path(old) != case_path(other)
+    assert case_path(old) != case_path(dict(old, mode="shabdiz_off"))
+    assert case_path(old) == case_path(dict(old, trial=42, repeat=2, duration=240))
+    assert case_path(old) != case_path(dict(old, client_zones=["us-west1-a"] * 2))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = results_folder(tmp, "gcp", "load")
+        target = root / case_path(old)
+        target.parent.mkdir(parents=True)
+        outside = Path(tmp) / "other"
+        outside.mkdir()
+        (outside / "keep").touch()
+        target.symlink_to(outside, target_is_directory=True)
+        expect_rejection(lambda: prepare_run(root, [old]))
+        target.unlink()
+        target.parent.rmdir()
+        target.parent.symlink_to(outside, target_is_directory=True)
+        expect_rejection(lambda: prepare_run(root, [old]))
+        assert (outside / "keep").is_file()
+
+
 def process_checks():
     with tempfile.TemporaryDirectory() as tmp:
         results = Path(tmp).resolve()
@@ -60,8 +87,8 @@ def process_checks():
         run("failure",results=tmp,execute=False)
         assert previous.is_file()
         (results/"local/link").symlink_to(previous.parent, target_is_directory=True)
-        expect_rejection(lambda:reset_results(tmp,"local","link"))
-        expect_rejection(lambda:reset_results(tmp,"local","../local"))
+        expect_rejection(lambda:results_folder(tmp,"local","link"))
+        expect_rejection(lambda:results_folder(tmp,"local","../local"))
         assert previous.is_file()
         path = run("failure",execute=True,results=tmp,protocols=["iths","shabdiz"],
                    sizes=[4],crashes=[(1,1)],duration=4,iths_delta_ms=20,loads=[(2,2,75)])
@@ -69,21 +96,28 @@ def process_checks():
         summary = analyze("failure",results=tmp,show=False)
         assert (summary.post_crash_ops_sec>0).all()
         assert (path/"analysis/post_crash.csv").exists() and (path/"analysis/paired.csv").exists()
-        folder = path/"trial-0001"
+        folder = path/"iths"/"n4_load300_2x2x75_crash1at1"/"repeat-01"
         result = json.loads((folder/"verified.json").read_text())
         assert result["verified_ids"]=="2,3,4" and result["active_clients"]==2
         assert result["post_crash_ops_sec"]==json.loads((folder/"client.json").read_text())["post_crash_ops_sec"]
+        first = {p: p.stat().st_mtime_ns for p in folder.iterdir()}
+        run("failure",execute=True,results=tmp,protocols=["shabdiz"],sizes=[4],
+            crashes=[(1,1)],duration=4,iths_delta_ms=20,loads=[(2,2,75)])
+        assert len(analyze("failure", results=tmp, show=False)) == 2
+        assert (path/"analysis/paired.csv").exists()
+        assert all(p.stat().st_mtime_ns == m for p, m in first.items())
         log = folder/"local.log"
         log.write_text(log.read_text().replace("[CLIENT_SEC]", "[MISSING]", 1))
         expect_rejection(lambda:analyze("failure",session=path,show=False))
         path = run("reads",execute=True,results=tmp,protocols=["shabdiz"],ratios=[40,100],
                    loads=[(2,2,75)],duration=3, start=0, end=2)
         assert path == results/"local/reads" and log.is_file()
-        result = json.loads((path/"trial-0002/verified.json").read_text())
+        result = json.loads((path/"shabdiz/n4_load300_2x2x75_reads100/repeat-01/verified.json").read_text())
         assert result["executed_ops"]==0 and result["reads_acked_total"]>0
         assert len(analyze("reads",session=path,window=(1,3),show=False))==2
 
 
 if __name__=="__main__":
     plans()
+    path_checks()
     process_checks()

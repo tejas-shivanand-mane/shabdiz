@@ -60,11 +60,12 @@ Preview the plan before setting `EXECUTE=True`, which creates billable VMs.
 
 ## Results
 
-Each study saves its configuration and logs under `results/<platform>/<study>/`.
-The matching postprocessing cell regenerates CSV tables and PDF/PNG figures in
-`analysis/`. For example, the pipelining results are in
-`results/local/pipeline/analysis/pipeline_summary.csv`.
+Results are grouped by study, protocol and workload. For example, a client
+load run can write to `results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/repeat-01/`.
 
-**Rerunning a study clears its folder.** Copy it first to preserve a run.
+**Rerunning a combination replaces its previous repetitions.** To continue
+after an interruption, select the remaining protocols and settings in
+`OPTIONS`. Preview with `EXECUTE=False`. The matching postprocessing cell
+reads verified results across runs and writes tables and plots to `analysis/`.
 
 [Experimental settings and protocol details](docs/benchmark.md) · [License](LICENSE-APACHE.txt) · [Credits](NOTICE)

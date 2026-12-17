@@ -117,7 +117,7 @@ def plan(study, platform, **overrides):
     modes = cfg["protocols"]
     require(set(modes) <= set(BASELINES + ["shabdiz_off"]), "Unknown protocol")
     if study == "pipeline":
-        require(set(modes) == {"shabdiz", "shabdiz_off"} and not cfg.get("protocol_loads"),
+        require(set(modes) <= {"shabdiz", "shabdiz_off"} and not cfg.get("protocol_loads"),
                 "Compare pipeline on and off with the same loads")
     if study.startswith("collection_") or study == "memory":
         require(modes == ["shabdiz"], "This intervention is specific to Shabdiz")
