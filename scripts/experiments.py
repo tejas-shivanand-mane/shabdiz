@@ -117,6 +117,7 @@ def run(study, platform="local", *, execute=False, cloud=None, results=None, job
             revision, source_hash = archive_main(archive)
             root = reset_results(results, platform, study)
             shutil.move(archive, root/"source.tar.gz")
+            shutil.move(archive.with_name("main.bundle"), root/"main.bundle")
         modified = False
     save(root/"manifest.json", dict(study=study, platform=platform, trials=trials,
         created_utc=datetime.now(timezone.utc).isoformat(), revision=revision,

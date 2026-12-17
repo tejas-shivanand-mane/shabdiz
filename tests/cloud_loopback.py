@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from unittest.mock import patch
 
@@ -29,6 +30,9 @@ class Loopback(Fleet):
             vm = self.root/args[2]
             if args[1]=="create":
                 vm.mkdir()
+                # Simulate the older main checkout baked into the VM image.
+                subprocess.run(["git", "clone", "-q", "-b", "main", self.root/"image", vm/"shabdiz"],
+                               check=True)
                 (vm/"info").write_text(json.dumps(dict(labels={"shabdiz-run":flag("labels").split("=")[1]},
                     machineType=flag("machine-type"),
                     networkInterfaces=[dict(networkIP="127.0.42."+args[2].split("-")[-1])])))
@@ -39,22 +43,50 @@ class Loopback(Fleet):
                 shutil.rmtree(vm)
             return
         if args[0]=="scp":
-            shutil.copy(args[1], self.root/args[2].split("@")[1].split(":")[0]/"work")
+            host, destination = args[2].split("@")[1].split(":")
+            assert destination == self.repo_dir + "/build/gcp/"
+            shutil.copy(args[1], self.root/host/"shabdiz/build/gcp")
             return
         assert args[0]=="ssh"
-        work = self.root/args[1].split("@")[1]/"work"
-        cmd = flag("command").replace(self.base, str(work))
+        work = self.root/args[1].split("@")[1]/"shabdiz"
+        cmd = flag("command").replace(self.repo_dir, str(work))
         if "timedatectl" in cmd:
-            work.mkdir()
             return
-        cmd = cmd.replace("make -j2", "mkdir build && cp " + str(ROOT/"build/bench") + " build/")
+        cmd = cmd.replace("make -B -j2", "cp " + str(ROOT/"build/bench") + " build/")
+        if "tar xzf" in cmd:
+            assert not (work/"build/gcp/keys").exists()
+            with tarfile.open(next((work/"build/gcp").glob("*.tgz"))) as bundle:
+                assert len([name for name in bundle.getnames() if name.endswith("/key.pem")]) == 1
         return subprocess.run(["bash", "-c", cmd], check=True, **kw)
 
 
 def exercise(root, trials, revision):
-    # Keep the loopback test offline and use the source matching the local binary.
-    subprocess.run(["git", "archive", "--format=tar.gz", "-o", root/"source.tar.gz", revision,
-                    "src", "Makefile", "scripts/remote.py"], cwd=ROOT, check=True)
+    # Create a local main history so the real VM update works offline, even in shallow clones.
+    image = root/"image"
+    def git(repo, *args):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                        *args], cwd=repo, text=True).strip()
+
+    git(root, "init", "-q", "-b", "main", image)
+    (image/"Makefile").write_text("# previous image\n")
+    git(image, "add", "Makefile")
+    git(image, "commit", "-qm", "VM image")
+    source = root/"source"
+    git(root, "clone", "-q", "-b", "main", image, source)
+    if revision:
+        git(ROOT, "archive", "--format=tar", "-o", root/"source.tar", revision,
+            "src", "Makefile", "scripts/remote.py")
+        subprocess.run(["tar", "xf", root/"source.tar", "-C", source], check=True)
+    else:
+        shutil.copytree(ROOT/"src", source/"src")
+        shutil.copy(ROOT/"Makefile", source)
+        (source/"scripts").mkdir()
+        shutil.copy(ROOT/"scripts/remote.py", source/"scripts")
+    git(source, "add", "src", "Makefile", "scripts/remote.py")
+    git(source, "commit", "-qm", "Current main")
+    current = git(source, "rev-parse", "HEAD")
+    git(source, "bundle", "create", root/"main.bundle", "refs/heads/main")
+    (root/"manifest.json").write_text(json.dumps(dict(revision=current)))
     with patch("scripts.cloud.shutil.which", return_value="dummy"):
         runner = Loopback(root, project="mock", install_deps=False)
     with runner as launch:
@@ -67,8 +99,12 @@ def exercise(root, trials, revision):
             hosts = json.loads((folder/"hosts.json").read_text())
             assert len(hosts) == t["replicas"] + t["active_clients"]
             for role, vm in launch.fleet.items():
-                saved = root/vm["name"]/"work"/folder.name/"keys"
-                assert len(list(saved.rglob("key.pem"))) == int(role in hosts)
+                checkout = root/vm["name"]/"shabdiz"
+                assert git(checkout, "rev-parse", "HEAD") == current == vm["revision"]
+                assert git(checkout, "branch", "--show-current") == "main"
+                assert (checkout/"build/bench").is_file()
+                assert not list((checkout/"build/gcp").glob("*.tgz"))
+                assert not (checkout/"build/gcp/keys").exists()
             print("Verified", t["study"], t["mode"], t["active_clients"], t["events"])
     assert all(vm["state"] == "deleted" for vm in runner.history)
     if "client_pool_zones" in trials[0]:
@@ -76,9 +112,7 @@ def exercise(root, trials, revision):
 
 
 if __name__ == "__main__":
-    revision = subprocess.check_output(["git","rev-parse","HEAD"], cwd=ROOT, text=True).strip()
-    if len(sys.argv)>1:
-        revision = sys.argv[1]
+    revision = sys.argv[1] if len(sys.argv)>1 else None
     options = dict(sizes=[4], duration=4, start=0, lead=2, iths_delta_ms=30)
     for study, overrides in [
         ("size_two_regions", dict(sizes=[4,7], duration=2, lead=1,

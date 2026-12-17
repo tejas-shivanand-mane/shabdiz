@@ -51,7 +51,9 @@ To reproduce the **pipelining comparison**, run section 5 of `RunLocal.ipynb`.
 It compares pipelining on and off with 0, 5, and 10 ms of added one-way delay
 between replicas.
 
-Local runs build the current checkout. GCP runs fetch `main` once per study.
+Local runs build the current checkout. GCP runs fetch `main` once per study
+and build in the VM image's existing checkout. Set `CLOUD["repo_dir"]`
+to its path (default `/home/tejas/shabdiz`).
 For GCP, [install and authenticate the Google Cloud CLI](https://docs.cloud.google.com/sdk/docs/install-sdk),
 review the [VM requirements](docs/benchmark.md#run-on-gcp), and edit `CLOUD`.
 Preview the plan before setting `EXECUTE=True`, which creates billable VMs.

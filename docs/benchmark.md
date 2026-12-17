@@ -59,8 +59,9 @@ Previews run offline. Actual trials use the C++ benchmark and OpenSSL.
   and `src/main.cpp`. Set `REPO` to your local Shabdiz directory if you run
   Jupyter elsewhere. The cells never fetch or switch revisions.
 * **GCP** runs fetch the latest GitHub `main` once per study. Push benchmark
-  edits to `main` before launching. Every VM and trial in the study uses
-  the same source archive. The next execution fetches `main` again.
+  edits to `main` before launching. The controller sends the same Git bundle
+  to every VM, including clients added later. Each VM builds in its existing
+  Shabdiz checkout. The next execution fetches `main` again.
 
 Run `python3 tests/notebooks.py` from the repository to compare all
 default notebook plans and configurations with the command-line code.
@@ -588,13 +589,24 @@ The controller needs gcloud authentication, a synchronized clock, Git
 and OpenSSL. Internal connections need TCP 9100 for replica/control,
 12000 for requests, and 12100 between load generators. Restrict these
 ports to the VPC participants. Use `iap=True` for IAP SSH transport.
-The controller fetches `main` in a temporary directory and archives `src/`
-and the Makefile before creating VMs. If the fetch fails, the run stops.
-The session manifest records the fetched commit and source hash. The
-runner checks VM clock synchronization. It saves the cell's VM supervisor as
-`remote.py` in the session and sends it with each trial. For a preinstalled
-toolchain, set `install_deps=False`.
-The default installation assumes apt and passwordless sudo on fresh VMs.
+
+Set `CLOUD["repo_dir"]` to the absolute path of the Shabdiz Git checkout
+on your image, by default `/home/tejas/shabdiz`. The SSH user needs write
+access. Use the `main` branch and leave `build/gcp/` absent or empty on the
+image. For a preinstalled toolchain including Git, set `install_deps=False`.
+The default installation assumes apt and passwordless sudo.
+
+The controller saves `main.bundle`, `source.tar.gz`, the revision and the
+source hash before provisioning. Each VM checks clock synchronization,
+fast-forwards its checkout from the bundle, and verifies the revision.
+The runner stops on conflicting edits, modified benchmark sources, or a
+divergent branch. Inspect the VM's `.build.log` in the study folder.
+
+Each VM rebuilds once with `make -B` so that objects baked into the image
+cannot affect results. It runs `build/bench` from the checkout root and
+reuses `build/gcp/` for the current configuration, role keys and notebook
+supervisor. The supervisor removes the keys after each trial. Logs and
+results remain on the controller.
 
 Each session creates a dedicated fleet. The runner reuses matching roles,
 retires surplus VMs when shrinking, and replaces roles that change zones.

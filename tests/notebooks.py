@@ -125,6 +125,8 @@ def check_gcp_commands(fleet_class):
 
     with tempfile.TemporaryDirectory() as tmp, patch("shutil.which", return_value="gcloud"), \
             patch("subprocess.run") as run, redirect_stdout(StringIO()):
+        (Path(tmp) / "manifest.json").write_text(json.dumps({"revision": "a" * 40}))
+        (Path(tmp) / "main.bundle").touch()
         for iap in (False, True):
             run.reset_mock()
             fleet = fleet_class(Path(tmp), project="mock", image_project="images", iap=iap)
@@ -133,13 +135,13 @@ def check_gcp_commands(fleet_class):
             info = reply(dict(labels={"shabdiz-run": fleet.uid}, machineType=vm["machine"],
                               networkInterfaces=[dict(networkIP="10.0.0.1")]))
             run.side_effect = [reply({"name": "test-image"}), reply(), info, reply(), reply(),
-                               reply(), info, reply()]
+                               reply(), reply(), info, reply()]
             with fleet:
                 fleet.provision(vm)
                 assert vm["state"] == "built"
             assert vm["state"] == "deleted"
             commands = [call.args[0] for call in run.call_args_list]
-            image, create, inspect, ssh, upload, build, recheck, delete = commands
+            image, create, inspect, ssh, prepare, upload, build, recheck, delete = commands
             for cmd in commands:
                 assert cmd[:2] == ["gcloud", "compute"] and cmd[-1] == "--quiet"
                 if cmd is not image:
@@ -155,11 +157,16 @@ def check_gcp_commands(fleet_class):
                 assert create[create.index(key) + 1] == value
             assert inspect == recheck and inspect[2:5] == ["instances", "describe", vm["name"]]
             target = f"{fleet.user}@{vm['name']}"
-            for cmd in (ssh, upload, build):
+            for cmd in (ssh, prepare, upload, build):
                 assert ("--tunnel-through-iap" in cmd) == iap
-            for cmd in (ssh, build):
+            for cmd in (ssh, prepare, build):
                 assert cmd[2:4] == ["ssh", target] and "--command" in cmd
-            assert upload[2:5] == ["scp", str(fleet.archive), f"{target}:{fleet.base}/"]
+            assert fleet.repo_dir == "/home/tejas/shabdiz"
+            assert upload[2:5] == ["scp", str(fleet.bundle), f"{target}:{fleet.repo_dir}/build/gcp/"]
+            assert "cd " + fleet.repo_dir in prepare[prepare.index("--command") + 1]
+            script = build[build.index("--command") + 1]
+            assert "git merge --ff-only" in script and "make -B" in script and fleet.revision in script
+            assert vm["revision"] == fleet.revision
             assert delete[2:5] == ["instances", "delete", vm["name"]]
 
         # A rejected create should surface the original error, even if a VM in
@@ -224,6 +231,7 @@ def check_size_sweep(state, analysis):
                 redirect_stdout(StringIO()):
             fleet = cls(Path(tmp), project="mock")
             fleet.image = "mock"
+            fleet.revision = "a" * 40
             fleet.provision = lambda vm: vm.update(state="built")
             fleet.remove = lambda vm: vm.update(state="deleted")
             for t in trials:
@@ -262,6 +270,7 @@ def check_results(state, analysis):
 
     def archive(path):
         path.write_bytes(b"fresh source")
+        path.with_name("main.bundle").write_bytes(b"fresh bundle")
         return "test", "hash"
 
     with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
@@ -284,6 +293,7 @@ def check_results(state, analysis):
                 else:
                     root = state["new_session"](trials)
                     assert (root / "source.tar.gz").read_bytes() == b"fresh source"
+                    assert (root / "main.bundle").read_bytes() == b"fresh bundle"
                 assert root == expected
                 manifest = json.loads((root / "manifest.json").read_text())
                 assert len(manifest["trials"]) == len(trials)
@@ -292,7 +302,7 @@ def check_results(state, analysis):
                     for name in ("analysis", "trial-0002", "20260101-000000-000000"):
                         (root / name).mkdir()
                         (root / name / "old.csv").touch()
-        files = {"manifest.json", "source.tar.gz"} if platform == "gcp" else {"manifest.json"}
+        files = {"manifest.json", "source.tar.gz", "main.bundle"} if platform == "gcp" else {"manifest.json"}
         assert {p.name for p in expected.iterdir()} == files
         assert all(p.exists() for p in keep)
 

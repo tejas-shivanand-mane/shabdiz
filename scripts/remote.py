@@ -1,5 +1,6 @@
-"""Run one GCE role in a private trial directory and supervise its lifetime."""
+"""Run one GCE role from the VM checkout and remove its trial keys on exit."""
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -8,9 +9,9 @@ import time
 
 def main(role, start, crash, timeout):
     if start:
-        with Path("run.conf").open("a") as stream:
+        with Path("build/gcp/run.conf").open("a") as stream:
             stream.write(f"start_unix_ms {start}\n")
-    child = subprocess.Popen(["../build/bench", "run.conf", role, "keys"])
+    child = subprocess.Popen(["build/bench", "build/gcp/run.conf", role, "build/gcp/keys"])
     try:
         print("[BOOT]", role, file=sys.stderr, flush=True)
         if not crash:
@@ -31,6 +32,8 @@ def main(role, start, crash, timeout):
         if child.poll() is None:
             child.kill()
             child.wait()
+        # The runner owns build/gcp. Each new trial receives only its role's fresh keys.
+        shutil.rmtree("build/gcp/keys")
 
 
 if __name__ == "__main__":

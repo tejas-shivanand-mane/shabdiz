@@ -21,14 +21,17 @@ REPO_URL = "https://github.com/tejas-shivanand-mane/shabdiz.git"
 def archive_main(archive):
     """Fetch GitHub main once per study, without touching the local working tree."""
     with tempfile.TemporaryDirectory() as source:
-        subprocess.run(["git", "clone", "--bare", "--depth=1", "--single-branch", "--branch", "main",
+        subprocess.run(["git", "clone", "--bare", "--quiet", "--single-branch", "--branch", "main",
                         "--no-tags", REPO_URL, source], check=True)
         revision = subprocess.check_output(["git", "rev-parse", "refs/heads/main"],
                                            cwd=source, text=True).strip()
+        # Send main to the existing VM checkouts without a separate GitHub fetch per VM.
+        subprocess.run(["git", "bundle", "create", archive.with_name("main.bundle"), "refs/heads/main"],
+                       cwd=source, check=True)
         subprocess.run(["git", "archive", "--format=tar.gz", "-o", archive, revision,
                         "src", "Makefile", "scripts/remote.py"], cwd=source, check=True)
 
-    # Hash the exact files sent to the VMs, using the same path order as local runs.
+    # Hash the archived benchmark files in the same path order as local runs.
     digest = hashlib.sha256()
     with tarfile.open(archive) as bundle:
         bundle.getmember("src/main.cpp")
@@ -50,7 +53,7 @@ class Fleet:
     def __init__(self, root, *, project, image_project=None,
                  image_family="tsm-sc-family", user="tejas", network="default",
                  machine="e2-standard-2", client_machine="e2-standard-2", boot_disk=50,
-                 prefix="tsm-shabdiz", iap=False, workers=8, jobs=2, install_deps=True):
+                 prefix="tsm-shabdiz", iap=False, workers=8, jobs=2, install_deps=True, repo_dir=None):
         require(shutil.which("gcloud"), "Install and authenticate gcloud on the controller")
         require(all(re.fullmatch("[a-zA-Z][a-zA-Z0-9_.-]*", x)
                     for x in [project, user, network, machine, client_machine, image_family, image_project or project])
@@ -63,8 +66,12 @@ class Fleet:
         self.prefix, self.workers, self.jobs, self.install = prefix, workers, jobs, install_deps
         self.tunnel = ["--tunnel-through-iap"] if iap else []
         self.uid = secrets.token_hex(7)
-        self.base = "/tmp/shabdiz-" + self.uid
-        self.archive = root/"source.tar.gz"
+        self.repo_dir = f"/home/{user}/shabdiz" if repo_dir is None else repo_dir
+        require(isinstance(self.repo_dir, str) and
+                re.fullmatch(r"(/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)+", self.repo_dir),
+                "Set repo_dir to an absolute VM checkout path, e.g. /home/tejas/shabdiz")
+        self.runtime = self.repo_dir + "/build/gcp"
+        self.bundle = root / "main.bundle"
         self.fleet = {}
         self.history = []
 
@@ -73,6 +80,9 @@ class Fleet:
                                "--quiet"], timeout=timeout, text=True, check=True, **kwargs)
 
     def __enter__(self):
+        self.revision = json.loads((self.root / "manifest.json").read_text())["revision"]
+        require(re.fullmatch("[0-9a-f]{40}", self.revision) and self.bundle.is_file(),
+                "Missing main revision or Git bundle")
         image = self.compute("images", "describe-from-family", self.family, "--format=json",
                              project=self.image_project, stdout=subprocess.PIPE)
         self.image = json.loads(image.stdout)["name"]
@@ -83,14 +93,15 @@ class Fleet:
     def record(self):
         save(self.root/"fleet.json", dict(project=self.project, label=self.uid, network=self.network,
              image=self.image, image_project=self.image_project, disk_gb=self.disk,
-             iap=bool(self.tunnel), user=self.user, history=self.history))
+             iap=bool(self.tunnel), user=self.user, repo_dir=self.repo_dir,
+             revision=self.revision, history=self.history))
 
     def ssh(self, vm, command, **kwargs):
         return self.compute("ssh", self.user+"@"+vm["name"], "--zone", vm["zone"],
                             *self.tunnel, "--command", command, **kwargs)
 
     def upload(self, vm, path):
-        dst = self.user+"@"+vm["name"]+":"+self.base+"/"
+        dst = f"{self.user}@{vm['name']}:{self.runtime}/"
         self.compute("scp", str(path), dst, "--zone", vm["zone"], *self.tunnel)
 
     def describe(self, vm):
@@ -99,6 +110,32 @@ class Fleet:
         data = json.loads(response.stdout)
         require(data.get("labels", {}).get("shabdiz-run") == self.uid, "Instance ownership mismatch")
         return data
+
+    def checkout_commands(self):
+        # Build from the image's main checkout. Never reset or clean the user's worktree.
+        prepare = f"""set -eu
+cd {self.repo_dir}
+test -e .git || {{ echo "Expected a Git checkout in $PWD" >&2; exit 1; }}
+test ! -L build && test ! -L build/gcp || {{ echo "Refusing a symlinked build directory" >&2; exit 1; }}
+umask 077
+mkdir -p build/gcp
+test -z "$(ls -A build/gcp)" || {{ echo "Expected an empty build/gcp" >&2; exit 1; }}
+chmod 700 build/gcp"""
+        packages = ("sudo -n apt-get update && sudo -n env DEBIAN_FRONTEND=noninteractive "
+                    "apt-get install -y git g++ make libasio-dev libssl-dev python3 || exit 1") if self.install else ""
+        build = f"""set -eu
+cd {self.repo_dir}
+{packages}
+test "$(git branch --show-current)" = main || {{ echo "Expected main in $PWD" >&2; exit 1; }}
+changes=$(git status --porcelain --untracked-files=all --ignored -- src Makefile scripts/remote.py)
+test -z "$changes" || {{ echo "Local benchmark changes in $PWD: $changes" >&2; exit 1; }}
+git fetch --no-tags ./build/gcp/main.bundle refs/heads/main
+test "$(git rev-parse FETCH_HEAD)" = {self.revision}
+git merge --ff-only --no-overwrite-ignore FETCH_HEAD
+test "$(git rev-parse HEAD)" = {self.revision} || {{ echo "VM main is ahead of this run" >&2; exit 1; }}
+rm build/gcp/main.bundle
+make -B -j{self.jobs}"""
+        return prepare, build
 
     def provision(self, vm):
         name, zone = vm["name"], vm["zone"]
@@ -120,19 +157,21 @@ class Fleet:
         with (self.root/(name+".build.log")).open("w") as log:
             while True:
                 try:
-                    self.ssh(vm, f"umask 077 && mkdir -p {self.base} && "
-                             'test "$(timedatectl show -p NTPSynchronized --value)" = yes',
+                    self.ssh(vm, 'test "$(timedatectl show -p NTPSynchronized --value)" = yes',
                              timeout=45, stdout=log, stderr=log)
                     break
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                     if time.monotonic() > deadline:
                         raise RuntimeError(f"{name} SSH or clock sync failed. See {log.name}")
                     time.sleep(5)
-            self.upload(vm, self.archive)
-            packages = ("sudo -n apt-get update && sudo -n env DEBIAN_FRONTEND=noninteractive "
-                        "apt-get install -y g++ make libasio-dev libssl-dev python3 && ") if self.install else ""
-            self.ssh(vm, f"cd {self.base} && tar xzf source.tar.gz && {packages}make -j{self.jobs}",
-                     timeout=1200, stdout=log, stderr=log)
+            prepare, build = self.checkout_commands()
+            try:
+                self.ssh(vm, prepare, stdout=log, stderr=log)
+                self.upload(vm, self.bundle)
+                self.ssh(vm, build, timeout=1200, stdout=log, stderr=log)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError(f"{name} failed to prepare {self.repo_dir}. See {log.name}") from exc
+        vm["revision"] = self.revision
         vm["state"] = "built"
 
     def remove(self, vm):
@@ -236,9 +275,9 @@ class Fleet:
         limit = t["lead"] + t["duration"] + 390
 
         def launch(role):
-            cmd = (f"set -eu; cd {self.base}; mkdir -m700 {folder.name}; cd {folder.name}; "
-                   f"tar xzf ../{role}.tgz; rm ../{role}.tgz; "
-                   f"exec python3 ../scripts/remote.py {role} {start} {kills.get(role,0)} {limit}")
+            cmd = (f"set -eu; cd {self.repo_dir}; umask 077; "
+                   f"tar xzf build/gcp/{role}.tgz -C build/gcp; rm build/gcp/{role}.tgz; "
+                   f"exec python3 scripts/remote.py {role} {start} {kills.get(role,0)} {limit}")
             with (folder/(role+".log")).open("w") as log:
                 if role == "client":
                     with (folder/"client.json").open("w") as out:
