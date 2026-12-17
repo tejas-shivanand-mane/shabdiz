@@ -1,5 +1,6 @@
 """Provision a session-scoped GCE fleet and run exactly the archived revision."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -14,7 +15,28 @@ from .keys import generate
 from .records import save
 from .studies import config, require
 
-ROOT = Path(__file__).resolve().parents[1]
+REPO_URL = "https://github.com/tejas-shivanand-mane/shabdiz.git"
+
+
+def archive_main(archive):
+    """Fetch GitHub main once per study, without touching the local working tree."""
+    with tempfile.TemporaryDirectory() as source:
+        subprocess.run(["git", "clone", "--bare", "--depth=1", "--single-branch", "--branch", "main",
+                        "--no-tags", REPO_URL, source], check=True)
+        revision = subprocess.check_output(["git", "rev-parse", "refs/heads/main"],
+                                           cwd=source, text=True).strip()
+        subprocess.run(["git", "archive", "--format=tar.gz", "-o", archive, revision,
+                        "src", "Makefile", "scripts/remote.py"], cwd=source, check=True)
+
+    # Hash the exact files sent to the VMs, using the same path order as local runs.
+    digest = hashlib.sha256()
+    with tarfile.open(archive) as bundle:
+        bundle.getmember("src/main.cpp")
+        for item in sorted(bundle.getmembers(), key=lambda entry: Path(entry.name)):
+            if item.isfile():
+                digest.update(item.name.encode() + b"\0" + bundle.extractfile(item).read())
+    print("Fetched main at", revision, flush=True)
+    return revision, digest.hexdigest()
 
 
 def parallel(workers, function, items):
@@ -25,7 +47,7 @@ def parallel(workers, function, items):
 class Fleet:
     """No machine is adopted by name. Only this run's labeled instances are deleted."""
 
-    def __init__(self, root, trials, revision, *, project, image_project=None,
+    def __init__(self, root, *, project, image_project=None,
                  image_family="tsm-sc-family", user="tejas", network="default",
                  machine="e2-standard-2", client_machine="e2-standard-2", boot_disk=50,
                  prefix="tsm-shabdiz", iap=False, workers=8, jobs=2, install_deps=True):
@@ -34,7 +56,7 @@ class Fleet:
                     for x in [project, user, network, machine, client_machine, image_family, image_project or project])
                 and re.fullmatch("[a-z][a-z0-9-]{0,32}", prefix), "Invalid GCP settings")
         require(all(type(x) is int and x > 0 for x in [jobs, boot_disk, workers]), "Invalid fleet size")
-        self.root, self.trials, self.revision = root, trials, revision
+        self.root = root
         self.project, self.user, self.network = project, user, network
         self.image_project, self.family = image_project or project, image_family
         self.machine, self.client_machine, self.disk = machine, client_machine, boot_disk
@@ -51,8 +73,6 @@ class Fleet:
                                "--quiet"], timeout=timeout, text=True, check=True, **kwargs)
 
     def __enter__(self):
-        subprocess.run(["git", "archive", "--format=tar.gz", "-o", self.archive, self.revision,
-                        "src", "Makefile", "scripts/remote.py"], cwd=ROOT, check=True)
         image = self.compute("images", "describe-from-family", self.family, "--format=json",
                              project=self.image_project, stdout=subprocess.PIPE)
         self.image = json.loads(image.stdout)["name"]

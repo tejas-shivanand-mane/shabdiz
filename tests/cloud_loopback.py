@@ -52,8 +52,11 @@ class Loopback(Fleet):
 
 
 def exercise(root, trials, revision):
+    # Keep the loopback test offline and use the source matching the local binary.
+    subprocess.run(["git", "archive", "--format=tar.gz", "-o", root/"source.tar.gz", revision,
+                    "src", "Makefile", "scripts/remote.py"], cwd=ROOT, check=True)
     with patch("scripts.cloud.shutil.which", return_value="dummy"):
-        runner = Loopback(root, trials, revision, project="mock", install_deps=False)
+        runner = Loopback(root, project="mock", install_deps=False)
     with runner as launch:
         for t in trials:
             folder = root/f"trial-{t['trial']:04d}"

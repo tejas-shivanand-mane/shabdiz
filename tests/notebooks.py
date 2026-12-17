@@ -44,6 +44,18 @@ def offline(source):
 
 
 def check_local_study(study, state, analysis):
+    # The kernel starts in an empty directory. A missing source must never trigger a download.
+    assert "PIN" not in state and "AUTO_FETCH" not in state
+    with patch("subprocess.Popen", side_effect=AssertionError("Unexpected subprocess")):
+        try:
+            state["benchmark_source"]()
+        except FileNotFoundError as exc:
+            assert "REPO" in str(exc)
+        else:
+            raise AssertionError("Accepted a directory without local source")
+        with patch.dict(state, REPO=ROOT):
+            assert state["benchmark_source"]() == ROOT
+
     trials = state["trials"]
     assert all(t["replicas"] == 4 for t in trials)
     assert state["TIMELINE"] == analysis["TIMELINE"]
@@ -68,6 +80,32 @@ def check_local_study(study, state, analysis):
             for key in a.keys() - {"mode", "pipeline", "trial"}:
                 assert a[key] == b[key], key
         check_pipeline_math(trials, analysis)
+
+
+def check_gcp_source(state):
+    # Even inside a checkout, a failed fetch must stop the run before provisioning.
+    assert "PIN" not in state and "AUTO_FETCH" not in state
+    assert state["REPO_URL"] == "https://github.com/tejas-shivanand-mane/shabdiz.git"
+    original = Path.cwd()
+    try:
+        os.chdir(ROOT)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(state, RESULTS=tmp), \
+                patch("subprocess.run", side_effect=OSError("offline")) as fetch, \
+                patch("subprocess.Popen", side_effect=AssertionError("Unexpected subprocess")), \
+                redirect_stdout(StringIO()):
+            try:
+                state["run_study"](state["trials"])
+            except OSError as exc:
+                assert str(exc) == "offline"
+            else:
+                raise AssertionError("A GCP run continued after a failed fetch")
+            fetch.assert_called_once()
+            args = fetch.call_args.args[0]
+            assert args[:2] == ["git", "clone"] and state["REPO_URL"] in args
+            assert args[args.index("--branch") + 1] == "main"
+            assert fetch.call_args.kwargs["check"]
+    finally:
+        os.chdir(original)
 
 
 def check_pipeline_math(trials, analysis):
@@ -114,6 +152,7 @@ def check(platform, studies):
             assert state["config"](trial, hosts, clients) == config(trial, hosts, clients)
         if platform == "gcp":
             compile(state["REMOTE_RUNNER"], "remote.py", "exec")
+            check_gcp_source(state)
         analysis = offline(report)
         assert (analysis["STUDY"], analysis["PLATFORM"]) == (study, platform)
         assert analysis["summary"] is None  # The temporary directory has no sessions.

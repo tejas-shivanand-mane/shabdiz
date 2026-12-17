@@ -45,36 +45,42 @@ def preview(trials):
                "collection_rounds","memory_scenario"]]
 
 
+def local_source():
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+    revision = git("rev-parse", "HEAD")
+    dirty = git("status","--porcelain","--","src","Makefile","scripts")
+    paths = [ROOT/"Makefile", *sorted((ROOT/"src").rglob("*")), *sorted((ROOT/"scripts").glob("*.py"))]
+    h = hashlib.sha256()
+    for p in paths:
+        if p.is_file():
+            h.update(str(p.relative_to(ROOT)).encode()+b"\0"+p.read_bytes())
+    return revision, bool(dirty), h.hexdigest()
+
+
 def run(study, platform="local", *, execute=False, cloud=None, results=None, jobs=4, **options):
     if type(execute) is not bool:
         raise TypeError("Set execute to True or False")
     trials = plan(study, platform, **options)
     if not execute:
         return preview(trials)
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
-    revision = git("rev-parse", "HEAD")
-    dirty = git("status","--porcelain","--","src","Makefile","scripts")
-    if dirty and platform == "gcp":
-        raise ValueError("Commit the benchmark and scripts before deploying a pinned archive")
-    paths = [ROOT/"Makefile", *sorted((ROOT/"src").rglob("*")), *sorted((ROOT/"scripts").glob("*.py"))]
-    h = hashlib.sha256()
-    for p in paths:
-        if p.is_file():
-            h.update(str(p.relative_to(ROOT)).encode()+b"\0"+p.read_bytes())
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
     root = Path(results or ROOT/"results").expanduser().resolve()/platform/study/stamp
     root.mkdir(parents=True)
     print("Session", root, flush=True)
-    save(root/"manifest.json", dict(study=study, platform=platform, trials=trials,
-        revision=revision, modified=bool(dirty), source_sha256=h.hexdigest(), benchmark_version=9))
     if platform == "local":
         from contextlib import nullcontext
-        subprocess.run(["make",f"-j{jobs}"], cwd=ROOT, check=True)
+        revision, modified, source_hash = local_source()
         runner = nullcontext(local_trial)
     else:
-        from .cloud import Fleet
-        runner = Fleet(root, trials, revision, **(cloud or {}))
+        from .cloud import Fleet, archive_main
+        runner = Fleet(root, **(cloud or {}))
+        revision, source_hash = archive_main(root/"source.tar.gz")
+        modified = False
+    save(root/"manifest.json", dict(study=study, platform=platform, trials=trials,
+        revision=revision, modified=modified, source_sha256=source_hash, benchmark_version=9))
+    if platform == "local":
+        subprocess.run(["make",f"-j{jobs}"], cwd=ROOT, check=True)
     with runner as launch:
         for t in trials:
             folder = root/f"trial-{t['trial']:04d}"

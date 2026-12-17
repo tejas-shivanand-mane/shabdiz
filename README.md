@@ -54,11 +54,16 @@ apply only to that study.
   unchanged.
 
 Previews run offline. Actual trials use the C++ benchmark and OpenSSL.
-Open the run notebook in the repository or set `REPO` to its path.
-With `REPO=None` and no local source, Git checks out a pinned copy of
-`src/`, the Makefile and license files under the working directory.
-Set `AUTO_FETCH=False` to disable this. Local runs need the build packages
-below. Run `python3 tests/notebooks.py` from the repository to compare all
+
+* **Local** runs build the files on disk, including saved, uncommitted edits.
+  With `REPO=None`, the kernel's working directory must contain `Makefile`
+  and `src/main.cpp`. Set `REPO` to your local Shabdiz directory if you run
+  Jupyter elsewhere. The cells never fetch or switch revisions.
+* **GCP** runs fetch the latest GitHub `main` once per study. Push benchmark
+  edits to `main` before launching. Every VM and trial in the study uses
+  the same source archive. The next execution fetches `main` again.
+
+Run `python3 tests/notebooks.py` from the repository to compare all
 default notebook plans and configurations with the command-line code.
 
 ### Local experiments
@@ -532,8 +537,10 @@ The controller needs gcloud authentication, a synchronized clock, Git
 and OpenSSL. Internal connections need TCP 9100 for replica/control,
 12000 for requests, and 12100 between load generators. Restrict these
 ports to the VPC participants. Use `iap=True` for IAP SSH transport.
-The runner checks VM clock synchronization and archives `src/` and the
-Makefile from the current commit. It saves the cell's VM supervisor as
+The controller fetches `main` in a temporary directory and archives `src/`
+and the Makefile before creating VMs. If the fetch fails, the run stops.
+The session manifest records the fetched commit and source hash. The
+runner checks VM clock synchronization. It saves the cell's VM supervisor as
 `remote.py` in the session and sends it with each trial. For a preinstalled
 toolchain, set `install_deps=False`.
 The default installation assumes apt and passwordless sudo on fresh VMs.
@@ -544,8 +551,8 @@ It never adopts existing VMs by prefix. It checks the session label before
 deleting its instances at exit. A hard kernel shutdown or API failure can
 leave chargeable VMs running. Inspect fleet.json and list the recorded
 label with `gcloud compute instances list --project PROJECT --filter="labels.shabdiz-run=RUN_ID"`.
-The runner leaves VPC firewall rules unchanged. GCP requires a clean Git
-checkout of `src/` and `Makefile`. You can edit the notebook before launch.
+The runner leaves VPC firewall rules unchanged. Your local checkout stays
+untouched. You can edit the notebook settings and supervisor before launch.
 
 ### Manual deployment
 
