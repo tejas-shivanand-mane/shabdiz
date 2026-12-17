@@ -106,7 +106,7 @@ class Fleet:
         self.compute("instances", "create", name, "--zone", zone, "--machine-type", vm["machine"],
                      "--network", self.network, "--image", self.image, "--image-project", self.image_project,
                      "--boot-disk-size", f"{self.disk}GB", "--boot-disk-type", "pd-balanced",
-                     "--no-service-account", "--labels", "shabdiz-run="+self.uid, "--format=json",
+                     "--no-service-account", "--no-scopes", "--labels", "shabdiz-run="+self.uid, "--format=json",
                      stdout=subprocess.PIPE, timeout=600)
         info = self.describe(vm)
         vm["ip"] = info["networkInterfaces"][0]["networkIP"]

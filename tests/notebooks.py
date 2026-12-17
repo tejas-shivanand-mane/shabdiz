@@ -117,6 +117,25 @@ def check_gcp_source(state):
         os.chdir(original)
 
 
+def check_vm_creation(fleet_class):
+    # Inspect the actual gcloud command, stopping before any VM or SSH access.
+    with patch("shutil.which", return_value="gcloud"), \
+            patch("subprocess.run", side_effect=OSError("offline")) as create:
+        fleet = fleet_class(Path.cwd(), project="mock")
+        fleet.image = "test-image"
+        try:
+            fleet.provision(dict(name="test-vm", zone="us-central1-c", machine="e2-standard-2"))
+        except OSError as exc:
+            assert str(exc) == "offline"
+        else:
+            raise AssertionError("Expected the mocked gcloud command to fail")
+        create.assert_called_once()
+        args = create.call_args.args[0]
+        assert args[:4] == ["gcloud", "compute", "instances", "create"]
+        assert "--no-service-account" in args and "--no-scopes" in args
+        assert args[args.index("--labels") + 1] == "shabdiz-run=" + fleet.uid
+
+
 def check_size_sweep(state, analysis):
     import pandas as pd
 
@@ -265,6 +284,7 @@ def check(platform, studies):
         if platform == "gcp":
             compile(state["REMOTE_RUNNER"], "remote.py", "exec")
             check_gcp_source(state)
+            check_vm_creation(state["Fleet"])
         analysis = offline(report)
         assert (analysis["STUDY"], analysis["PLATFORM"]) == (study, platform)
         assert analysis["summary"] is None  # The temporary directory has no sessions.
@@ -288,6 +308,7 @@ if __name__ == "__main__":
             os.chdir(tmp)
             assert list(LOCAL) == ["throughput", "failure", "collection_rounds", "memory", "pipeline"]
             check("local", LOCAL)
+            check_vm_creation(Fleet)
             check("gcp", GCP)
             assert not list(Path(tmp).iterdir())
         finally:
