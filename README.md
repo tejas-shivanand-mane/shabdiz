@@ -63,9 +63,10 @@ Preview the plan before setting `EXECUTE=True`, which creates billable VMs.
 Results are grouped by study, protocol and workload. For example, a client
 load run can write to `results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/repeat-01/`.
 
-**Rerunning a combination replaces its previous repetitions.** To continue
-after an interruption, select the remaining protocols and settings in
-`OPTIONS`. Preview with `EXECUTE=False`. The matching postprocessing cell
+**Rerunning a combination replaces its previous repetitions.** To resume
+a GCP experiment, keep the same `OPTIONS`, set `RESUME=True` and preview
+with `EXECUTE=False`. Completed configurations are skipped. Incomplete ones
+restart from their first repetition. The matching postprocessing cell
 reads verified results across runs and writes tables and plots to `analysis/`.
 
 [Experimental settings and protocol details](docs/benchmark.md) · [License](LICENSE-APACHE.txt) · [Credits](NOTICE)

@@ -165,23 +165,23 @@ def finish(fig, out, name, show):
     plt.close(fig)
 
 
-def curve_segments(summary):
-    """Draw the load overview by protocol and replica count, independent of run metadata."""
+def curve_segments(summary, x="in_flight"):
+    """Use the study series and x-axis, independent of run metadata."""
     if "comparison_group" not in summary:
         return [(g, dict(label=name, marker="o")) for name, g in summary.groupby("series", sort=False)]
 
     segments = []
-    for i, (_, points) in enumerate(summary.groupby(["mode", "replicas"], sort=False)):
-        points = points.sort_values("in_flight")
+    for i, (_, points) in enumerate(summary.groupby("series", sort=False)):
+        points = points.sort_values(x)
         style = dict(label=points.series.iloc[0], color=f"C{i % 10}", marker="o")
         # Keep every verified point. Never average or pick between different
-        # layouts at the same total load just to draw a line.
-        repeated = points.in_flight.duplicated(keep=False)
+        # layouts at the same x value just to draw a line.
+        repeated = points[x].duplicated(keep=False)
         if not repeated.all():
             segments.append((points[~repeated], style))
         if repeated.any():
-            loads = sorted(set(points.loc[repeated, "in_flight"]))
-            print(style["label"], "has multiple measurements at loads", loads, "shown as separate markers.")
+            values = sorted(set(points.loc[repeated, x]))
+            print(style["label"], "has multiple measurements at", x, values, "shown as separate markers.")
             label = style["label"] if repeated.all() else "_nolegend_"
             segments.append((points[repeated], dict(style, linestyle="none", label=label)))
     return segments
@@ -189,7 +189,7 @@ def curve_segments(summary):
 
 def curves(study, summary, out, show):
     x,xlabel = AXES[study]
-    segments = curve_segments(summary)
+    segments = curve_segments(summary, x)
     for metric,ylabel in METRICS.items():
         fig,ax = plt.subplots(figsize=(7,3.6))
         for g, style in segments:
@@ -202,7 +202,9 @@ def curves(study, summary, out, show):
             ax.set_xscale("symlog",linthresh=1)
             ax.set_xticks(sorted(summary[x].unique()), [f"{n:g}" for n in sorted(summary[x].unique())])
         if "replica_layout" in summary:
-            ax.set_title(" / ".join(dict.fromkeys(summary.replica_layout.iloc[0].split(","))))
+            zones = summary.replica_layout.map(lambda z: " / ".join(dict.fromkeys(z.split(","))))
+            if zones.nunique() == 1:
+                ax.set_title(zones.iloc[0])
         finish(fig,out,metric,show)
     if study=="load":
         fig,ax = plt.subplots(figsize=(7,3.6))
@@ -227,6 +229,11 @@ def timelines(study, trials, times, out, show, normalize):
         groups.append("read_percent")
     elif study in ("delay", "pipeline"):
         groups.append("delay_ms")
+    # A crash marker must describe every trace on its axes.
+    schedules = trials.events.map(lambda events: tuple(sorted(map(tuple, events))))
+    if schedules.nunique() > 1:
+        trials = trials.assign(schedule=pd.factorize(schedules)[0] + 1)
+        groups.append("schedule")
     for _, rows in trials.groupby(groups, sort=False):
         for field, ylabel in METRICS.items():
             fig,ax = plt.subplots(figsize=(7,3.3))
@@ -250,7 +257,7 @@ def timelines(study, trials, times, out, show, normalize):
                 ax.axvline(sec,ls="--",lw=1,color="0.35")
                 ax.text(sec,1.01,f"R{node}",transform=ax.get_xaxis_transform(),fontsize=8)
             ax.set(xlabel="Elapsed client time (s)",ylabel="Ratio to baseline" if normalize else ylabel,
-                   ylim=(0,None), xlim=(0,first.duration+.15))
+                   ylim=(0,None), xlim=(0,rows.duration.max() + .15))
             prefix = "normalized" if normalize else "timeline"
             suffix = "_".join(f"{k}-{first[k]}" for k in groups)
             finish(fig,out,f"{prefix}_{field}_{suffix}",show)
@@ -261,96 +268,120 @@ def memory_plots(memory, out, show):
         for x,xlabel in [("elapsed_s","Elapsed client time (s)"),("view","View")]:
             for y,ylabel in [("rss_mib","Resident memory (MiB)"),("retained_ballots","Retained ballots")]:
                 fig,ax = plt.subplots(figsize=(7,3.5))
-                for name,g in group.groupby("trace",sort=False):
+                for _, g in group.groupby("trial", sort=False):
+                    name = g.trace.iloc[0]
                     ax.plot(g[x],g[y],label=name,linewidth=1.4)
                 ax.set(xlabel=xlabel, ylabel=ylabel, ylim=(0,None))
                 finish(fig,out,f"{y}_by_{x}_repeat-{rep}",show)
 
 
+def write_report(study, out, frames, window, normalize, timeline, show, settings):
+    if window:
+        out = out / f"window-{window[0]}-{window[1]}"
+    out.mkdir(parents=True, exist_ok=True)
+    save(out / "settings.json", dict(window=window, normalize=normalize, **settings))
+    for name, data in frames.items():
+        if data is not None and not data.empty:
+            data.to_csv(out / (name + ".csv"), index=False)
+    trials, times, summary = frames["trials"], frames["seconds"], frames["summary"]
+    if "post_crash_ops_sec" in trials:
+        trials[["trial", "mode", "replicas", "in_flight", "repeat", "events", "verified_ids",
+                "post_crash_seconds", "post_crash_ops_sec", "post_crash_zero_seconds"]].to_csv(
+                    out / "post_crash.csv", index=False)
+    if study in AXES:
+        curves(study, summary, out, show)
+    if timeline:
+        timelines(study, trials, times, out, show, None)
+    if normalize:
+        timelines(study, trials, times, out, show, normalize)
+    if frames.get("memory") is not None:
+        memory_plots(frames["memory"], out, show)
+    print("Saved", out)
+
+
+def combined_report(reports):
+    # Trial numbers restart on every launch. Remap the IDs in every raw table
+    # together so independent time series can never be stitched together.
+    parts = {}
+    offset = 0
+    for i, frames in enumerate(reports, 1):
+        for name, data in frames.items():
+            if name == "paired" or data is None or data.empty:
+                continue
+            data = data.assign(comparison_group=i)
+            if name == "summary":
+                first = frames["trials"].iloc[0]
+                data = data.assign(revision=first.revision, source_sha256=first.source_sha256)
+            if "trial" in data:
+                data["trial"] += offset
+            parts.setdefault(name, []).append(data)
+        offset += len(frames["trials"])
+    combined = {name: pd.concat(pieces, ignore_index=True) for name, pieces in parts.items()}
+    summary = combined["summary"]
+    combined["summary"] = summary.sort_values(["mode", "replicas", "in_flight", "read_percent"],
+                                              ignore_index=True)
+    trials = combined["trials"]
+    duplicate = trials.duplicated(["trace", "repeat"], keep=False)
+    if duplicate.any():
+        trials.loc[duplicate, "trace"] += " · trial " + trials.loc[duplicate, "trial"].astype(str)
+        labels = trials.set_index("trial").trace
+        for data in combined.values():
+            if "trace" in data:
+                data["trace"] = data.trial.map(labels)
+    return combined
+
+
 def analyze(study, platform="local", *, session=None, results=None, window=None, normalize=None,
             show=True, timeline=None):
-    root = Path(session).expanduser().resolve() if session else latest(study,platform,results)
+    root = Path(session).expanduser().resolve() if session else latest(study, platform, results)
     if not root:
         print(f"No {platform} {study} session yet")
         return
+    if timeline is None:
+        timeline = study not in AXES
     print("Reading", root)
     groups = result_groups(root, platform, study)
-    overview = platform == "gcp" and study == "load" and len(groups) > 1
-    tables = []
+    if not groups:
+        return None
+    overview = platform == "gcp" and len(groups) > 1
+    reports, settings, tables = [], [], []
     for i, manifest in enumerate(groups, 1):
+        require(manifest["benchmark_version"] == 9 and manifest["study"] == study and
+                manifest["platform"] == platform and manifest["trials"], "Wrong study, platform or version")
+        trials, times, memory, events = collect(root, manifest, window)
+        summary = summarize(trials)
+        frames = dict(trials=trials, seconds=times, summary=summary, memory=memory, events=events)
+        # Compute all statistics within a single build and configuration.
+        frames["paired"] = paired(trials)
+        metadata = {k: manifest.get(k) for k in ("revision", "modified", "source_sha256", "environment")}
         out = root / "analysis"
         if len(groups) > 1:
             out /= f"group-{i:02d}"
-            print("Separate comparison group", i, "·", manifest["revision"][:12], "·", out)
-        summary = analyze_group(root, manifest, out, study, platform, window, normalize, timeline, show,
-                                overview=overview)
-        if len(groups) > 1:
-            summary = summary.assign(comparison_group=i)
+            print("Revision", manifest["revision"][:8], "·", len(trials), "verified trials")
+        if study == "load":
+            print("Verified loads", sorted(set(trials.in_flight)), "·", len(trials), "trials")
+        write_report(study, out, frames, window, normalize, timeline, show and not overview, metadata)
+        if "observed_rounds" in trials and (trials.observed_rounds.fillna(0) != trials.collection_rounds).any():
+            print("Observed collection counts differ from the requested windows. See trials.csv and events.csv.")
+        if not frames["paired"].empty:
+            print("Matched Shabdiz gains by repeat are in paired.csv. Positive values favor Shabdiz.")
         if overview:
-            summary = summary.assign(revision=manifest["revision"], source_sha256=manifest["source_sha256"])
-        tables.append(summary)
-    if not tables:
-        return None
-    result = pd.concat(tables, ignore_index=True)
-    if overview:
-        out = root / "analysis"
-        if window:
-            out /= f"window-{window[0]}-{window[1]}"
-        out.mkdir(parents=True, exist_ok=True)
-        # Concatenate already summarized points. Never pool repeats or pair across groups.
-        result = result.sort_values(["mode", "replicas", "in_flight"], ignore_index=True)
-        result.to_csv(out / "summary.csv", index=False)
-        print("Connected load overview ·", out)
-        print("Lines span runs. See summary.csv for each point's revision and the per-run folders for paired gains.")
-        settings = {comparison_key(m, m["trials"][0], include_source=False) for m in groups}
-        if len(settings) > 1:
-            print("Deployment or experiment settings differ between runs. Check the manifests before comparing loads.")
-        curves(study, result, out, show)
-        result = compact_summary(result.drop(columns="source_sha256"))
-        result = result.assign(revision=result.revision.str[:8])
-    return result
+            reports.append(frames)
+            settings.append(metadata)
+        else:
+            table = compact_summary(summary)
+            tables.append(table.assign(comparison_group=i) if len(groups) > 1 else table)
+    if not overview:
+        return pd.concat(tables, ignore_index=True)
 
-
-def analyze_group(root, manifest, out, study, platform, window, normalize, timeline, show, *, overview=False):
-    require(manifest["benchmark_version"]==9 and manifest["study"]==study and
-            manifest["platform"]==platform and manifest["trials"], "Wrong study, platform or version")
-    trials,times,memory,events = collect(root,manifest,window)
-    summary = summarize(trials)
-    if study == "load":
-        print("Verified loads", sorted(set(trials.in_flight)), "·", len(trials), "trials")
-    pairs = paired(trials)
-    if window:
-        out = out/f"window-{window[0]}-{window[1]}"
-    out.mkdir(parents=True,exist_ok=True)
-    save(out/"settings.json", dict(window=window,normalize=normalize,revision=manifest["revision"],
-                                    modified=manifest["modified"], source_sha256=manifest["source_sha256"],
-                                    environment=manifest.get("environment")))
-    for name,data in [("trials",trials), ("seconds",times), ("summary",summary),
-                      ("paired",pairs), ("memory",memory), ("events",events)]:
-        if data is not None and not data.empty:
-            data.to_csv(out/(name+".csv"),index=False)
-    if "post_crash_ops_sec" in trials:
-        trials[["trial","mode","replicas","in_flight","repeat","events","verified_ids",
-                "post_crash_seconds","post_crash_ops_sec","post_crash_zero_seconds"]].to_csv(
-                    out/"post_crash.csv",index=False)
-    if study in AXES:
-        curves(study,summary,out,show and not overview)
-    if timeline is None:
-        timeline = study not in AXES
-    if timeline:
-        timelines(study,trials,times,out,show,None)
-    if normalize:
-        timelines(study,trials,times,out,show,normalize)
-    if memory is not None:
-        memory_plots(memory,out,show)
-    print("Saved",out)
-    if "observed_rounds" in trials and (trials.observed_rounds.fillna(0)!=trials.collection_rounds).any():
-        print("Observed collection counts differ from the requested windows. See trials.csv and events.csv.")
-    if not pairs.empty:
-        print("Matched Shabdiz gains by repeat are in paired.csv. Positive values favor Shabdiz.")
-    elif "replica_layout" in trials:
-        print("All loads are plotted. No matching Shabdiz pairs for these settings.")
-    return summary if overview else compact_summary(summary)
+    combined = combined_report(reports)
+    print("Combined overview ·", len(combined["trials"]), "verified trials")
+    print("See summary.csv for revisions. Compare gains within matching builds and settings.")
+    if len({comparison_key(m, m["trials"][0], include_source=False) for m in groups}) > 1:
+        print("Deployment or experiment settings differ. Check the manifests before comparing results.")
+    write_report(study, root / "analysis", combined, window, normalize, timeline, show, dict(groups=settings))
+    result = compact_summary(combined["summary"].drop(columns="source_sha256"))
+    return result.assign(revision=result.revision.str[:8])
 
 
 def compact_summary(summary):

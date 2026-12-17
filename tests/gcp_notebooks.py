@@ -1,0 +1,126 @@
+"""Run every GCP experiment cell with real benchmark processes on loopback.
+
+Run after make. Replace the GitHub download and GCE commands with local
+fixtures. Each study fails once between cases, resumes, and verifies logs.
+"""
+import os
+from pathlib import Path
+import shutil
+import tempfile
+from unittest.mock import patch
+
+import pandas as pd
+
+from cloud_loopback import Loopback, make_source
+from notebooks import cells, offline
+from scripts.studies import GCP
+
+CASES = {
+    "load": dict(protocols=["pbft_fixed"], loads=[(1, 2, 100), (2, 2, 100)]),
+    "size": dict(protocols=["pbft_fixed"], sizes=[4, 7]),
+    "size_two_regions": dict(protocols=["shabdiz"], sizes=[4, 7]),
+    "failure": dict(protocols=["shabdiz", "pbft_fixed"], crashes=[(1, 1)], lead=4),
+    "reads": dict(protocols=["pbft_rotating"], ratios=[40, 100]),
+    "collection_rounds": dict(rounds=[0, 2], after=1),
+    "collection_latency": dict(rounds=[2], after=1, remotes=["us-west1-b", "europe-west3-c"]),
+    "collection_size": dict(sizes=[7, 4], rounds=[2], after=1),
+    "memory": dict(scenarios=["normal_pruning", "never_pruned"], window=(30, 500, 20)),
+}
+
+
+def exercise(source, revision, root, runner, study):
+    state = offline(runner)
+    assert state["STUDY"] == study and state["RESUME"] is False
+    state["OPTIONS"].update(sizes=[4], duration=4, start=0, end=4, lead=1)
+    state["OPTIONS"].update(CASES[study])
+    state["CLOUD"].update(project="mock", install_deps=False)
+    launches = []
+
+    def archive(path):
+        path.write_bytes(b"mock")
+        shutil.copy(source / "main.bundle", path.with_name("main.bundle"))
+        return revision, "test"
+
+    class LocalFleet(state["Fleet"]):
+        compute = Loopback.compute
+
+        def __enter__(self):
+            shutil.copytree(source / "image", self.root / "image")
+            super().__enter__()
+            self.image = f"image-{len(launches)}"
+            launches.append(self)
+            return self
+
+        def __call__(self, t, folder, roles=None):
+            if len(launches) == 1 and t["trial"] == 2:
+                raise RuntimeError("Injected role failure")
+            super().__call__(t, folder, roles)
+
+    run = runner.split("# ---- Run this cell ----")[1]
+    with patch.dict(state, RESULTS=root, archive_main=archive, Fleet=LocalFleet, EXECUTE=True), \
+            patch("shutil.which", return_value="mock"):
+        try:
+            exec(run, state)
+        except RuntimeError as exc:
+            assert str(exc) == "Injected role failure", exc
+        else:
+            raise AssertionError("Failure hidden")
+        a, b = state["trials"]
+        first, second = [root / "gcp" / study / state["case_path"](t) / "repeat-01" for t in (a, b)]
+        assert (second / "failed.json").exists()
+        before = (first / "verified.json").read_bytes()
+        state["RESUME"] = True
+        exec(run, state)
+        assert len(state["trials"]) == 1 and state["trials"][0]["trial"] == 1
+        assert (first / "verified.json").read_bytes() == before
+        assert (second / "verified.json").exists() and not (second / "failed.json").exists()
+        exec(run, state)
+        assert not state["trials"] and len(launches) == 2
+        assert all(vm["state"] == "deleted" for fleet in launches for vm in fleet.history)
+
+
+def check_reports(root):
+    for study, cell in zip(GCP, cells("PostProcessGCP.ipynb"), strict=True):
+        folder = root / "gcp" / study
+        figures = []
+        namespace = offline(cell.replace('RESULTS = "results"', 'RESULTS = "no-results"'))
+        with patch.dict(namespace, FORMATS=(), display=figures.append):
+            summary = namespace["analyze"](folder)
+        assert len(summary) == 2
+        data = pd.read_csv(folder / "analysis/summary.csv")
+        assert len(data) == 2 and data.comparison_group.nunique() == 2
+        trials = pd.read_csv(folder / "analysis/trials.csv")
+        seconds = pd.read_csv(folder / "analysis/seconds.csv")
+        assert trials.trial.is_unique and set(seconds.trial) == set(trials.trial) == {1, 2}
+        assert list(seconds.groupby("trial").size()) == [4, 4]
+        assert len(figures) == {"memory": 6, "load": 3}.get(study, 2)
+        if study in ("load", "size", "size_two_regions", "reads"):
+            assert all(len(fig.axes[0].lines) == 1 and len(fig.axes[0].lines[0].get_xdata()) == 2
+                       for fig in figures)
+        else:
+            assert all(len([line for line in fig.axes[0].lines if len(line.get_xdata()) >= 4]) == 2
+                       for fig in figures[:2])
+        if study == "memory":
+            assert all(len(fig.axes[0].lines) == 2 for fig in figures[2:])
+        print("Verified combined plots", study)
+
+
+def run(root):
+    source = root / "source"
+    source.mkdir()
+    revision = make_source(source)
+    for study, runner in zip(GCP, cells("RunGCP.ipynb"), strict=True):
+        exercise(source, revision, root, runner, study)
+        print("Verified resume and cleanup", study)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        original = Path.cwd()
+        try:
+            os.chdir(root)
+            run(root)
+            check_reports(root)
+        finally:
+            os.chdir(original)

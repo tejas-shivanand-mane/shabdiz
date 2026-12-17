@@ -266,8 +266,9 @@ make -B -j{self.jobs}"""
                     details.extend(f"{source.name}  {line[-500:]}" for line in tail)
             raise RuntimeError("\n".join(details)) from exc
 
-    def __call__(self, t, folder):
-        roles = self.placement(t)
+    def __call__(self, t, folder, roles=None):
+        if roles is None:
+            roles = self.placement(t)
         save(folder/"hosts.json", {role: self.fleet[role] for role in roles})
         n, k = t["replicas"], t["active_clients"]
         conf = config(t, [self.fleet[str(i)]["ip"] for i in range(1,n+1)],

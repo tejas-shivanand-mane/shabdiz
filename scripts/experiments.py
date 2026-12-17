@@ -9,8 +9,8 @@ import subprocess
 import sys
 import tempfile
 
-from .records import check, save
-from .results import planned_action, prepare_run, results_folder, start_trial
+from .records import check, save, verify
+from .results import planned_action, prepare_run, remaining_trials, results_folder, start_trial
 from .studies import config, plan
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,10 +79,20 @@ def local_source():
     return revision, bool(dirty), h.hexdigest()
 
 
-def run(study, platform="local", *, execute=False, cloud=None, results=None, jobs=4, **options):
+def run(study, platform="local", *, execute=False, resume=False, cloud=None, results=None, jobs=4, **options):
     if type(execute) is not bool:
         raise TypeError("Set execute to True or False")
     trials = plan(study, platform, **options)
+    if type(resume) is not bool:
+        raise TypeError("Set resume to True or False")
+    if resume:
+        root = results_folder(results or ROOT/"results", platform, study)
+        trials = remaining_trials(root, trials, verify)
+        if not trials:
+            if execute:
+                return root
+            import pandas as pd
+            return pd.DataFrame()
     if not execute:
         return preview(trials, results)
     root = results_folder(results or ROOT/"results", platform, study)
@@ -108,14 +118,22 @@ def run(study, platform="local", *, execute=False, cloud=None, results=None, job
         deltas=[options.get("delta_ms", 1000), options.get("iths_delta_ms", 1000)]))
     with runner as launch:
         for t in trials:
+            if platform == "gcp":
+                # Keep any previous successful result until provisioning succeeds.
+                roles = launch.placement(t)
             folder = start_trial(root, t, launch if platform == "gcp" else None)
             print(f"[{t['trial']}/{len(trials)}] {t['mode']} n={t['replicas']} load={t['in_flight']}",
                   flush=True)
             try:
-                launch(t, folder)
+                if platform == "gcp":
+                    launch(t, folder, roles)
+                else:
+                    launch(t, folder)
                 result = check(folder, t)
             except BaseException as e:
                 save(folder/"failed.json", {"error":str(e), "kind":type(e).__name__})
+                print(f"Failed trial saved in {folder}. Set resume=True to keep completed configurations.",
+                      flush=True)
                 raise
             print(f"  {result['throughput_ops_sec']:,.0f} ACK/s · {result['mean_latency_ms']:.3f} ms"
                   f" · {result['verified_replicas']} verified", flush=True)

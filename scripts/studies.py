@@ -126,8 +126,10 @@ def plan(study, platform, **overrides):
     size_sweep = platform == "gcp" and study in ("size", "size_two_regions")
     if size_sweep:
         cfg["sizes"] = sorted(cfg["sizes"], reverse=True)
-        require(isinstance(cfg["protocol_loads"], dict) and
-                set(cfg["protocol_loads"]) <= set(BASELINES + ["shabdiz_off"]),
+    if platform == "gcp":
+        supported = {"shabdiz"} if study.startswith("collection_") or study == "memory" else set(BASELINES + ["shabdiz_off"])
+        require(isinstance(cfg.get("protocol_loads", {}), dict) and
+                set(cfg.get("protocol_loads", {})) <= supported,
                 "Unknown protocol in protocol_loads")
     if study == "size_two_regions":
         pair = split_zones(cfg)

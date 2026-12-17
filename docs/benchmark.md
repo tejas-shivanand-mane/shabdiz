@@ -207,9 +207,18 @@ With `zone="us-central1-c"`, the selected folder is
 `results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/`.
 Here `2x2x75` means two client VMs, two threads per VM and 75 outstanding
 requests per thread. Preview with `EXECUTE=False` to see `new`, `replace`
-or `retry`. Every selected combination runs. Remove completed protocols
-from `protocols` and completed settings from the relevant lists. Run
-separate selections if different protocols need different remaining loads.
+or `retry`. By default every selected combination runs. You can narrow
+the protocol and settings lists to choose exactly which cases to replace.
+
+To continue **any GCP study** after an interruption, leave `OPTIONS`
+unchanged and set `RESUME=True`. Preview with `EXECUTE=False` and then
+set `EXECUTE=True` to launch the remaining cases. The cell checks saved
+plans and revalidates raw logs before skipping completed cases, even
+if GitHub has moved to a newer revision. It restarts incomplete cases
+from repetition one so all repetitions of a case use the same build.
+If nothing remains, it makes no cloud calls. With different trial
+settings at the same path, select that case with `RESUME=False` to
+replace it. A failed provisioning step leaves the old case intact.
 
 **Each combination is cleared when its first repetition starts**, including
 old repetitions if you lower `repeats`. Changing timing, source or batch
@@ -233,14 +242,17 @@ contribute to paired gains. To read a complete archived version 9 study
 with numbered trial folders, set `SESSION` to its original study folder.
 The new layout does not import numbered trials.
 
-For **GCP client load**, the plots and `summary.csv` directly under
-`analysis/` cover every verified load. The overview connects points in
-load order for each protocol and replica count, even across builds or
-deployments. If multiple client layouts have the same total load, their
-points appear as separate markers. Changes in setup can affect the trend.
-Check `summary.csv` and the case manifests before attributing a difference
-to load alone. Averages and paired gains remain separate for each build
-and configuration.
+For **all GCP studies**, the overview directly under `analysis/` covers
+verified cases across launches. Client load, both size studies and read
+fraction connect measured points in axis order for each series. Multiple
+measurements at the same coordinate appear as separate markers. Timelines
+and memory plots keep each trial's samples together and repetitions
+separate. Different crash schedules get separate plots.
+
+Check the revision and source hash in the combined `summary.csv` and
+the saved manifests before interpreting trends. Hardware, code and
+timing changes can affect performance. Averages and paired gains remain
+separate for each build and configuration.
 
 Use `WINDOW=(start,end)` to recompute client metrics with a different
 half-open measurement window and `TIMELINE=True` for per-second plots.
@@ -392,12 +404,15 @@ following after building a clean checkout.
 ```bash
 MPLBACKEND=Agg python3 tests/experiments.py
 python3 tests/cloud_loopback.py
+MPLBACKEND=Agg python3 tests/gcp_notebooks.py
 python3 tests/verification.py
 ```
 
-The second test substitutes local directories and loopback IPs for GCE and
-runs real role processes. It does not test billing, IAM, SSH, firewall policy,
-VM dependencies, quotas or physical inter-region delay.
+The cloud tests use local directories and loopback IPs with real role
+processes. The notebook test interrupts and resumes all nine GCP studies
+and checks their combined plots. These tests leave billing, IAM, SSH,
+firewall policy, VM dependencies, quotas and physical inter-region delay
+untested.
 The verification test pauses four of 16 PBFT backups near the end of a
 two-client workload and checks that all 16 verify once the backups resume.
 

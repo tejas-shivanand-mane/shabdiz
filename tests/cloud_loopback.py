@@ -61,14 +61,14 @@ class Loopback(Fleet):
         return subprocess.run(["bash", "-c", cmd], check=True, **kw)
 
 
-def exercise(study_root, trials, revision):
-    root = prepare_run(study_root, trials)
+def git(repo, *args):
+    return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                    *args], cwd=repo, text=True).strip()
+
+
+def make_source(root, revision=None):
     # Create a local main history so the real VM update works offline, even in shallow clones.
     image = root/"image"
-    def git(repo, *args):
-        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
-                                        *args], cwd=repo, text=True).strip()
-
     git(root, "init", "-q", "-b", "main", image)
     (image/"Makefile").write_text("# previous image\n")
     git(image, "add", "Makefile")
@@ -88,6 +88,12 @@ def exercise(study_root, trials, revision):
     git(source, "commit", "-qm", "Current main")
     current = git(source, "rev-parse", "HEAD")
     git(source, "bundle", "create", root/"main.bundle", "refs/heads/main")
+    return current
+
+
+def exercise(study_root, trials, revision):
+    root = prepare_run(study_root, trials)
+    current = make_source(root, revision)
     (root/"manifest.json").write_text(json.dumps(dict(
         revision=current, benchmark_version=9, study=trials[0]["study"], platform="gcp",
         source_sha256="test", created_utc="test", modified=False, trials=trials)))

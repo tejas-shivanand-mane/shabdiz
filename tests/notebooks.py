@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("MPLBACKEND", "Agg")
 from scripts.studies import BASELINES, GCP, LOCAL, config, plan
 from scripts.cloud import Fleet
-from scripts.results import case_path, result_groups
+from scripts.results import case_path, remaining_trials, result_groups
 
 
 def cells(filename):
@@ -332,6 +332,8 @@ def check_results(state, analysis):
             saved = analysis["result_groups"](root, platform, study)
             assert saved == result_groups(root, platform, study)
             assert len(saved) == 1 and len(saved[0]["trials"]) == len(trials)
+            if platform == "gcp":
+                check_resume(state, root, trials)
             # A resumed plan can start at a previously later protocol/load.
             last = dict(trials[-1], trial=1, repeat=1)
             case = root / case_path(last)
@@ -361,6 +363,60 @@ def check_results(state, analysis):
                 path.write_text(json.dumps(dict(meta, revision="another-build")))
                 assert len(analysis["result_groups"](root, platform, study)) == 2
         assert all(p.exists() for p in keep)
+
+
+def check_resume(state, root, trials):
+    """Keep verified cases intact, including when a replacement fails to provision."""
+    assert not state["RESUME"]
+    checked = []
+
+    def verify(folder, old):
+        assert json.loads((folder / "plan.json").read_text()) == old
+        checked.append(folder)
+
+    resume = state["remaining_trials"]
+    assert not resume(root, trials, verify) and len(checked) == len(trials)
+    last = root / case_path(trials[-1])
+    failed = last / "repeat-02/failed.json"
+    failed.touch()
+    retry = resume(root, trials, verify)
+    assert retry == remaining_trials(root, trials, verify)
+    assert [t["trial"] for t in retry] == [1, 2]
+    assert [t["repeat"] for t in retry] == [1, 2]
+    assert all(root / case_path(t) == last for t in retry)
+    if "client_pool_zones" in retry[0]:
+        assert retry[0]["client_pool_zones"] == retry[0]["client_zones"]
+    failed.unlink()
+    try:
+        resume(root, [dict(trials[0], duration=trials[0]["duration"] + 1)], verify)
+    except ValueError as exc:
+        assert "Saved settings differ" in str(exc)
+    else:
+        raise AssertionError("Resumed a different measurement plan")
+
+    class BuildFailure:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def placement(self, trial):
+            raise RuntimeError("Injected build failure")
+
+        def __exit__(self, *exc):
+            pass
+
+    marker = root / case_path(trials[0]) / "repeat-01/verified.json"
+    before = marker.stat().st_mtime_ns
+    with patch.dict(state, Fleet=BuildFailure):
+        try:
+            state["run_study"](trials)
+        except RuntimeError as exc:
+            assert str(exc) == "Injected build failure"
+        else:
+            raise AssertionError("Build failure hidden")
+    assert marker.stat().st_mtime_ns == before
 
 
 def check_load_overview(analysis):

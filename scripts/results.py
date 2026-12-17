@@ -64,6 +64,39 @@ def planned_action(root, t):
     return "replace"
 
 
+def remaining_trials(root, trials, verify):
+    """Skip complete matching configurations, keeping repetitions on one build."""
+    def settings(t):
+        # A resumed sweep can change trial order and the idle client pool.
+        return json.dumps({k: v for k, v in t.items() if k not in ("trial", "client_pool_zones")},
+                          sort_keys=True)
+
+    pending = set()
+    for t in trials:
+        case = root / case_path(t)
+        if case in pending:
+            continue
+        if planned_action(root, t) != "replace":
+            pending.add(case)
+            continue
+        folder = case / f"repeat-{t['repeat']:02d}"
+        old = json.loads((folder / "plan.json").read_text())
+        manifest = json.loads((case / "manifest.json").read_text())
+        require(old == manifest["trials"][t["repeat"] - 1] and settings(old) == settings(t),
+                f"Saved settings differ at {case}. Select that case with resume off to replace it.")
+        verify(folder, old)
+
+    remaining = [dict(t) for t in trials if root / case_path(t) in pending]
+    for i, t in enumerate(remaining, 1):
+        t["trial"] = i
+    if remaining and "client_pool_zones" in remaining[0]:
+        pool = max((t["client_zones"] for t in remaining), key=len)
+        for t in remaining:
+            t["client_pool_zones"] = pool
+    print(f"Resume kept {len(trials) - len(remaining)} verified trials. {len(remaining)} trials remain.")
+    return remaining
+
+
 def prepare_run(root, trials):
     # Validate every destination before changing the latest run's working files.
     seen = set()
