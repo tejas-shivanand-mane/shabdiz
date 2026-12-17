@@ -364,7 +364,7 @@ def check_results(state, analysis):
 
 
 def check_load_overview(analysis):
-    """Two GCP launches, seven protocols, six loads, and a code change after 300."""
+    """Two launches with different builds and VM images on either side of load 300."""
     import pandas as pd
     from scripts.analysis import analyze
     from scripts.records import save
@@ -381,6 +381,7 @@ def check_load_overview(analysis):
             work = prepare_run(root, trials)
             save(work / "manifest.json", dict(platform="gcp", study="load", benchmark_version=9,
                  trials=trials, revision=build*40, source_sha256=build*64, modified=False,
+                 environment={"image": "image-" + build, "machine": "e2-standard-4"},
                  created_utc="2026-01-01T00:00:00Z"))
             for t in trials:
                 folder = start_trial(root, t)
@@ -418,7 +419,7 @@ def check_load_overview(analysis):
         assert len(shown) == 3
         for figure in shown:
             ax = figure.axes[0]
-            assert len(ax.lines) == 7
+            assert len(ax.lines) == 7, [list(line.get_xdata()) for line in ax.lines]
             assert all(len(line.get_xdata()) == 6 for line in ax.lines)
             assert len({line.get_color() for line in ax.lines}) == 7
             labels = [text.get_text() for text in ax.get_legend().get_texts()]
@@ -436,16 +437,14 @@ def check_load_overview(analysis):
             rows = saved[saved["mode"] == mode].sort_values("in_flight")
             assert list(rows.in_flight) == expected
             assert list(rows.revision) == ["a"*40]*4 + ["b"*40]*2
-        # A revision change alone allows a continuous line. Different machines
-        # or conflicting client layouts still require separate segments.
-        groups = analysis["result_groups"](root, "gcp", "load")
-        groups[1]["environment"] = {"machine": "other"}
-        segments = analysis["curve_segments"](saved, groups)
-        assert len(segments) == 14
-        assert all(g.in_flight.max() <= 300 or g.in_flight.min() >= 400 for g, _ in segments)
-        del groups[1]["environment"]
-        duplicate = saved.assign(in_flight=saved.in_flight.replace(400, 300))
-        assert len(analysis["curve_segments"](duplicate, groups)) == 14
+        # An additional layout at one load must not split every other load.
+        extra = saved[saved.in_flight == 150].assign(active_clients=2, threads_per_client=1)
+        duplicate = pd.concat([saved, extra], ignore_index=True)
+        segments = analysis["curve_segments"](duplicate)
+        assert sum(len(points) for points, _ in segments) == 49
+        lines = [points for points, style in segments if style.get("linestyle") != "none"]
+        assert len(lines) == 7
+        assert all(list(g.in_flight) == [100, 200, 300, 400, 500] for g in lines)
         cli = analyze("load", "gcp", session=root, window=(0, 1), show=False)
         assert set(cli.in_flight) == set(expected)
         assert len(pd.read_csv(out / "window-0-1/summary.csv")) == 42
@@ -455,7 +454,7 @@ def check_load_overview(analysis):
         # A failed rerun must never reappear just because the old log exists.
         for manifest in root.glob("*/*/manifest.json"):
             data = json.loads(manifest.read_text())
-            save(manifest, dict(data, revision="a"*40, source_sha256="a"*64))
+            save(manifest, dict(data, revision="a"*40, source_sha256="a"*64, environment={}))
         (folder / "failed.json").touch()
         shown.clear()
         with patch.dict(analysis, FORMATS=(), display=shown.append):

@@ -165,34 +165,31 @@ def finish(fig, out, name, show):
     plt.close(fig)
 
 
-def curve_segments(summary, groups=None):
-    """Connect measured loads across revisions only when the experimental settings match."""
-    series = summary.groupby("series", sort=False)
-    if groups is None:
-        return [(rows, dict(label=name, marker="o")) for name, rows in series]
+def curve_segments(summary):
+    """Draw the load overview by protocol and replica count, independent of run metadata."""
+    if "comparison_group" not in summary:
+        return [(g, dict(label=name, marker="o")) for name, g in summary.groupby("series", sort=False)]
 
-    # This affects the overview only. Aggregation and pairing still use the full key.
-    settings = {i: comparison_key(m, m["trials"][0], include_source=False)
-                for i, m in enumerate(groups, 1)}
     segments = []
-    for i, (name, rows) in enumerate(series):
-        label = name
-        for _, points in rows.groupby(rows.comparison_group.map(settings), sort=False):
-            # Distinct layouts can have the same total load. Avoid a vertical
-            # line between two measurements at the same x coordinate.
-            if points.in_flight.duplicated().any():
-                parts = [g for _, g in points.groupby("comparison_group", sort=False)]
-            else:
-                parts = [points]
-            for part in parts:
-                segments.append((part, dict(label=label, color=f"C{i % 10}", marker="o")))
-                label = "_nolegend_"
+    for i, (_, points) in enumerate(summary.groupby(["mode", "replicas"], sort=False)):
+        points = points.sort_values("in_flight")
+        style = dict(label=points.series.iloc[0], color=f"C{i % 10}", marker="o")
+        # Keep every verified point. Never average or pick between different
+        # layouts at the same total load just to draw a line.
+        repeated = points.in_flight.duplicated(keep=False)
+        if not repeated.all():
+            segments.append((points[~repeated], style))
+        if repeated.any():
+            loads = sorted(set(points.loc[repeated, "in_flight"]))
+            print(style["label"], "has multiple measurements at loads", loads, "shown as separate markers.")
+            label = style["label"] if repeated.all() else "_nolegend_"
+            segments.append((points[repeated], dict(style, linestyle="none", label=label)))
     return segments
 
 
-def curves(study, summary, out, show, groups=None):
+def curves(study, summary, out, show):
     x,xlabel = AXES[study]
-    segments = curve_segments(summary, groups)
+    segments = curve_segments(summary)
     for metric,ylabel in METRICS.items():
         fig,ax = plt.subplots(figsize=(7,3.6))
         for g, style in segments:
@@ -303,9 +300,12 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
         # Concatenate already summarized points. Never pool repeats or pair across groups.
         result = result.sort_values(["mode", "replicas", "in_flight"], ignore_index=True)
         result.to_csv(out / "summary.csv", index=False)
-        print("All verified loads ·", out)
-        print("See summary.csv for the code revision of each point. Paired gains use matching builds and settings.")
-        curves(study, result, out, show, groups)
+        print("Connected load overview ·", out)
+        print("Lines span runs. See summary.csv for each point's revision and the per-run folders for paired gains.")
+        settings = {comparison_key(m, m["trials"][0], include_source=False) for m in groups}
+        if len(settings) > 1:
+            print("Deployment or experiment settings differ between runs. Check the manifests before comparing loads.")
+        curves(study, result, out, show)
         result = compact_summary(result.drop(columns="source_sha256"))
         result = result.assign(revision=result.revision.str[:8])
     return result

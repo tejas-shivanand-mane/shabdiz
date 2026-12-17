@@ -234,12 +234,13 @@ with numbered trial folders, set `SESSION` to its original study folder.
 The new layout does not import numbered trials.
 
 For **GCP client load**, the plots and `summary.csv` directly under
-`analysis/` cover every verified load. Each line connects measured points
-in load order for one protocol and replica count. The overview can span
-Git revisions when deployment and experiment settings match. Check the
-revision and source hash in `summary.csv` before interpreting a change
-in performance across loads. Averages and paired gains remain separate
-for each build and configuration.
+`analysis/` cover every verified load. The overview connects points in
+load order for each protocol and replica count, even across builds or
+deployments. If multiple client layouts have the same total load, their
+points appear as separate markers. Changes in setup can affect the trend.
+Check `summary.csv` and the case manifests before attributing a difference
+to load alone. Averages and paired gains remain separate for each build
+and configuration.
 
 Use `WINDOW=(start,end)` to recompute client metrics with a different
 half-open measurement window and `TIMELINE=True` for per-second plots.
