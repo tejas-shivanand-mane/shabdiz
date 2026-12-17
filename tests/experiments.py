@@ -21,11 +21,22 @@ def expect_rejection(action):
 
 def plans():
     cloud = {s:plan(s,"gcp") for s in GCP}
-    assert {k:len(v) for k,v in cloud.items()} == dict(load=6,size=10,failure=1,reads=16,
+    assert {k:len(v) for k,v in cloud.items()} == dict(load=6,size=10,size_two_regions=15,failure=1,reads=16,
         collection_rounds=1,collection_latency=5,collection_size=4,memory=4)
     assert [t["in_flight"] for t in cloud["load"]] == [100,150,200,300,400,500]
     assert [t["active_clients"] for t in cloud["load"]] == [1,1,1,2,2,2]
     assert [t["replicas"] for t in cloud["size"][::2]] == [49,31,16,7,4]
+    split = cloud["size_two_regions"]
+    assert [t["replicas"] for t in split[::3]] == [49,31,16,7,4]
+    assert [t["mode"] for t in split[:3]] == ["forget_it","shabdiz","shabdiz_off"]
+    for t in split:
+        assert t["replica_zones"] == (["us-central1-c","us-west1-b"] * 25)[:t["replicas"]]
+        assert t["client_pool_zones"] == t["client_zones"] == ["us-central1-c"]
+        assert t["in_flight"] == 200 and t["replica_delay_us"] == 0
+    for invalid in [dict(regions=("us-west1","us-west1")), dict(regions=("us-west1-b","us-east1")),
+                    dict(zone_suffixes=("a",)), dict(replica_zones=["us-central1-c"]*49),
+                    dict(protocol_loads={"typo": (1,2,100)}), dict(sizes=[49,31,31])]:
+        expect_rejection(lambda:plan("size_two_regions","gcp",**invalid))
     assert [t["replicas"] for t in cloud["collection_size"]] == [24,16,8,4]
     assert cloud["failure"][0]["events"] == [(100,5),(120,6),(140,7)]
     assert {(t["start"],t["end"],t["duration"]) for t in cloud["reads"]} == {(110,150,210)}
@@ -37,7 +48,7 @@ def plans():
     expect_rejection(lambda:plan("size","local",sizes=[8]))
     expect_rejection(lambda:plan("load","local",loads=[(3,1,100)]))
     expect_rejection(lambda:plan("reads","gcp",ratios=[101]))
-    print("Verified 47 GCP trial definitions and all local plans")
+    print(f"Verified {sum(map(len,cloud.values()))} GCP trial definitions and all local plans")
 
 
 def process_checks():

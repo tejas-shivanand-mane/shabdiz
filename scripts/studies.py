@@ -14,12 +14,16 @@ CENTRAL = "us-central1-c"
 WEST = "us-west1-b"
 SCENARIOS = ["never_pruned", "normal_pruning", "drop_votes", "pause_pruning"]
 
-# The eight GCP studies in RunGCP.ipynb use these defaults.
+# The GCP studies in RunGCP.ipynb use these defaults.
 GCP = {
     "load": dict(protocols=["shabdiz"], loads=[(1, 1, 100), (1, 2, 75), ONE,
                                               (2, 2, 75), (2, 2, 100), (2, 2, 125)]),
     "size": dict(protocols=["forget_it", "shabdiz"], sizes=[49, 31, 16, 7, 4],
                  protocol_loads={"iths": (1, 1, 100), "tetrabft": (2, 2, 150)}),
+    "size_two_regions": dict(protocols=["forget_it", "shabdiz", "shabdiz_off"],
+                             sizes=[49, 31, 16, 7, 4], regions=("us-central1", "us-west1"),
+                             zone_suffixes=("c", "b"),
+                             protocol_loads={"iths": (1, 1, 100), "tetrabft": (2, 2, 150)}),
     "failure": dict(start=0, crashes=[(100, 5), (120, 6), (140, 7)]),
     "reads": dict(protocols=BASELINES, ratios=[10, 40], start=110, end=150,
                   loads=[(1, 2, 150)], zone="us-central1-a"),
@@ -69,12 +73,26 @@ def settings(study, platform):
                     lead=45 if cloud and not slow else 0, zone=CENTRAL if cloud else "local")
     studies = GCP if cloud else {**EXTRA_LOCAL, **LOCAL}
     defaults.update(deepcopy(studies[study]))
+    if study == "size_two_regions":
+        del defaults["zone"]
     return defaults
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def split_zones(cfg):
+    regions, suffixes = cfg["regions"], cfg["zone_suffixes"]
+    require(isinstance(regions, (list, tuple)) and len(regions) == 2 and
+            all(isinstance(r, str) and re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", r) for r in regions)
+            and regions[0] != regions[1], "Choose two distinct GCP regions, e.g. us-central1 and us-west1")
+    require(isinstance(suffixes, (list, tuple)) and len(suffixes) == 2 and
+            all(isinstance(s, str) and re.fullmatch(r"[a-z]", s) for s in suffixes),
+            "Choose a zone suffix for each region")
+    require("replica_zones" not in cfg, "Use regions and zone_suffixes for the two-region sweep")
+    return [f"{r}-{s}" for r, s in zip(regions, suffixes)]
 
 
 def plan(study, platform, **overrides):
@@ -105,6 +123,15 @@ def plan(study, platform, **overrides):
         require(modes == ["shabdiz"], "This intervention is specific to Shabdiz")
     require(set(cfg.get("scenarios", [])) <= set(SCENARIOS), "Invalid memory scenario")
     require(all(type(n) is int and 4 <= n <= 256 for n in cfg["sizes"]), "Use 4..256 replicas")
+    size_sweep = platform == "gcp" and study in ("size", "size_two_regions")
+    if size_sweep:
+        cfg["sizes"] = sorted(cfg["sizes"], reverse=True)
+        require(isinstance(cfg["protocol_loads"], dict) and
+                set(cfg["protocol_loads"]) <= set(BASELINES + ["shabdiz_off"]),
+                "Unknown protocol in protocol_loads")
+    if study == "size_two_regions":
+        pair = split_zones(cfg)
+        cfg["zone"] = pair[0]
     require(all(type(p) is int and 0 <= p <= 100 for p in cfg.get("ratios", [])), "Invalid read ratio")
     require(all(type(n) is int and 0 <= n < 2**32 for n in cfg.get("rounds", [])), "Invalid rounds")
     require(type(cfg.get("after", 0)) is int and 0 <= cfg.get("after", 0) < duration, "Collection trigger is outside the run")
@@ -126,7 +153,11 @@ def plan(study, platform, **overrides):
         require(1 <= cfg.get("measured", 2) <= n, "Invalid measurement replica")
         require("forget_it" not in modes or n % 3 == 1, "Forget-IT requires n=3f+1")
         zones = cfg.get("replica_zones", [cfg["zone"]] * n)[:n]
-        if remote:
+        if study == "size_two_regions":
+            # Keeping each replica ID in its zone lets us shrink without moving any VM.
+            zones = [pair[i % 2] for i in range(n)]
+            remote = pair[1]
+        elif remote:
             require(n % 2 == 0 and "replica_zones" not in cfg, "Use an even, half-and-half placement")
             zones = [cfg["zone"]] * (n//2) + [remote] * (n//2)
         require(len(zones) == n, "Provide a zone for each replica")
@@ -159,6 +190,11 @@ def plan(study, platform, **overrides):
                     collect_after_seconds=cfg.get("after", 0), memory_scenario=scenario,
                     measured_replica=cfg.get("measured", 2), window_start=a,
                     window_period=b, window_length=length))
+    if size_sweep:
+        # Reserve the largest selected client layout once. Only active clients send requests.
+        pool = max((t["client_zones"] for t in trials), key=len)
+        for t in trials:
+            t["client_pool_zones"] = pool
     return trials
 
 

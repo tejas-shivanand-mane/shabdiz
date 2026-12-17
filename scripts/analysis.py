@@ -14,6 +14,7 @@ NAMES = {"shabdiz": "Shabdiz", "shabdiz_off": "Shabdiz (pipeline off)", "iths": 
          "pbft_fixed": "PBFT (fixed)", "pbft_rotating": "PBFT (rotating)", "tetrabft": "TetraBFT"}
 METRICS = {"throughput_ops_sec":"Throughput (ACK/s)", "mean_latency_ms":"Mean ACK latency (ms)"}
 AXES = {"load":("in_flight","Outstanding requests"), "size":("replicas","Replicas"),
+        "size_two_regions":("replicas","Replicas"),
         "pipeline":("delay_ms","One-way replica delay (ms)"),
         "delay":("delay_ms","One-way replica delay (ms)"), "reads":("read_percent","Reads (%)")}
 FACTORS = ["replicas", "active_clients", "threads_per_client", "in_flight", "delay_ms", "read_percent",
@@ -29,11 +30,22 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def size_fields(t):
+    zones = t["replica_zones"]
+    counts = [f"{zones.count(z)} in {z}" for z in dict.fromkeys(zones)]
+    return dict(placement=" + ".join(counts), replica_layout=",".join(zones),
+                client_placement=",".join(t["client_zones"]),
+                per_thread=t["in_flight"] // t["client_threads"])
+
+
 def label(t, study, timeline):
     parts = [NAMES[t["mode"]]]
-    if timeline or study != "size":
+    if timeline or study not in ("size", "size_two_regions"):
         parts.append(f"n={t['replicas']}")
-    if timeline or study != "load":
+    if "per_thread" in t:
+        parts.append(f"{t['in_flight']} outstanding "
+                     f"({t['active_clients']}×{t['threads_per_client']}×{t['per_thread']})")
+    elif timeline or study != "load":
         parts.append(f"{t['in_flight']} outstanding")
     if timeline:
         if study in ("delay", "pipeline") or (study=="collection_latency" and not t["remote"]):
@@ -42,7 +54,7 @@ def label(t, study, timeline):
             parts.append(f"{t['read_percent']}% reads")
         if study.startswith("collection"):
             parts.append(f"{t.get('observed_rounds', 0)}/{t['collection_rounds']} collections")
-        if t["remote"]:
+        if t["remote"] and study != "size_two_regions":
             parts.append(t["remote"])
         if study=="memory":
             parts.append(t["memory_scenario"].replace("_"," "))
@@ -69,6 +81,8 @@ def collect(root, manifest, window):
             total = int(a.acked_ops.sum())
             require(total>0,"Empty measurement window")
             row = {**t, **r}
+            if t["platform"] == "gcp" and t["study"] in ("size", "size_two_regions"):
+                row.update(size_fields(t))
             row.update(analysis_start=left, analysis_end=right, delay_ms=t["replica_delay_us"]/1000,
                        acked_ops=total, throughput_ops_sec=total/(right-left),
                        mean_latency_ms=a.latency_sum_us.sum()/(1000*total),
@@ -107,6 +121,9 @@ def collect(root, manifest, window):
 def paired(trials):
     """Pair on load layout, placement, delay, read mix and repetition."""
     keys = [*FACTORS,"repeat"]
+    if "replica_layout" in trials:
+        keys += ["replica_layout", "client_placement", "batch_size", "duration",
+                 "analysis_start", "analysis_end", "lead", "hints", "catch_up"]
     shab = trials[trials["mode"]=="shabdiz"]
     other = trials[trials["mode"]!="shabdiz"]
     data = shab.merge(other, on=keys, suffixes=("_shabdiz","_baseline"), validate="one_to_many")
@@ -126,7 +143,10 @@ def summarize(trials):
         if k in trials and trials[k].notna().any():
             stats[k] = (k,"mean")
             stats[k+"_sd"] = (k,"std")
-    return trials.groupby(["mode","series",*FACTORS], sort=False, dropna=False).agg(**stats).reset_index()
+    groups = ["mode", "series", *FACTORS]
+    if "replica_layout" in trials:
+        groups += ["per_thread", "placement", "replica_layout", "client_placement"]
+    return trials.groupby(groups, sort=False, dropna=False).agg(**stats).reset_index()
 
 
 def finish(fig, out, name, show):
@@ -155,6 +175,8 @@ def curves(study, summary, out, show):
         if study=="delay" and len(summary)>3:
             ax.set_xscale("symlog",linthresh=1)
             ax.set_xticks(sorted(summary[x].unique()), [f"{n:g}" for n in sorted(summary[x].unique())])
+        if "replica_layout" in summary:
+            ax.set_title(" / ".join(dict.fromkeys(summary.replica_layout.iloc[0].split(","))))
         finish(fig,out,metric,show)
     if study=="load":
         fig,ax = plt.subplots(figsize=(7,3.6))
@@ -173,7 +195,7 @@ def timelines(study, trials, times, out, show, normalize):
     groups = ["repeat"]
     if study=="load":
         groups.append("in_flight")
-    elif study=="size":
+    elif study in ("size", "size_two_regions"):
         groups.append("replicas")
     elif study=="reads":
         groups.append("read_percent")
@@ -261,6 +283,8 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
         print("Observed collection counts differ from the requested windows. See trials.csv and events.csv.")
     if not pairs.empty:
         print("Matched Shabdiz gains by repeat are in paired.csv. Positive values favor Shabdiz.")
+    elif "replica_layout" in trials:
+        print("All loads are plotted. No matching Shabdiz pairs for these settings.")
     compact = ["mode","replicas","in_flight","repeats","throughput_ops_sec","mean_latency_ms"]
-    return summary[[k for k in summary if k in compact or (k!="series" and
+    return summary[[k for k in summary if k in compact or (k not in ("series", "replica_layout") and
             (k not in FACTORS and summary[k].notna().any() or summary[k].nunique()>1))]]

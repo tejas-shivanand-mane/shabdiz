@@ -155,9 +155,22 @@ class Fleet:
         self.retire(list(self.fleet))
 
     def placement(self, t):
-        zones = {str(i): z for i,z in enumerate(t["replica_zones"], 1)}
-        zones.update({f"load-{i}" if i else "client": z for i,z in enumerate(t["client_zones"])})
-        self.retire([role for role,vm in self.fleet.items() if zones.get(role) != vm["zone"]])
+        zones = {str(i): z for i, z in enumerate(t["replica_zones"], 1)}
+        pool = t.get("client_pool_zones", t["client_zones"])
+        clients = ["client"] + [f"load-{i}" for i in range(1, len(pool))]
+        active = list(zones) + clients[:t["active_clients"]]
+        zones.update(zip(clients, pool))
+        if "client_pool_zones" in t:
+            require(t["client_zones"] == pool[:t["active_clients"]], "Inconsistent client placement")
+            if self.fleet:
+                require(all(role in self.fleet and self.fleet[role]["zone"] == zone
+                            for role, zone in zones.items()), "Size sweep would grow or move the fleet")
+        surplus = [role for role, vm in self.fleet.items() if zones.get(role) != vm["zone"]]
+        if surplus:
+            print(f"Deleting {len(surplus)} surplus VMs before n={t['replicas']}", flush=True)
+            self.retire(surplus)
+        if len(self.fleet) == len(zones):
+            return active
         new = []
         for role, zone in zones.items():
             if role in self.fleet:
@@ -175,11 +188,11 @@ class Fleet:
             parallel(self.workers, self.provision, new)
         finally:
             self.record()
-        return list(zones)
+        return active
 
     def __call__(self, t, folder):
         roles = self.placement(t)
-        save(folder/"hosts.json", self.fleet)
+        save(folder/"hosts.json", {role: self.fleet[role] for role in roles})
         n, k = t["replicas"], t["active_clients"]
         conf = config(t, [self.fleet[str(i)]["ip"] for i in range(1,n+1)],
                       [self.fleet[f"load-{i}"]["ip"] for i in range(1,k)])

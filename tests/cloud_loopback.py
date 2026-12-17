@@ -64,11 +64,15 @@ def exercise(root, trials, revision):
             launch(t, folder)
             report = check(folder, t)
             assert report["verified_replicas"] == t["replicas"]-len(t["events"])
-            for vm in launch.fleet.values():
+            hosts = json.loads((folder/"hosts.json").read_text())
+            assert len(hosts) == t["replicas"] + t["active_clients"]
+            for role, vm in launch.fleet.items():
                 saved = root/vm["name"]/"work"/folder.name/"keys"
-                assert len(list(saved.rglob("key.pem"))) == 1
+                assert len(list(saved.rglob("key.pem"))) == int(role in hosts)
             print("Verified", t["study"], t["mode"], t["active_clients"], t["events"])
     assert all(vm["state"] == "deleted" for vm in runner.history)
+    if "client_pool_zones" in trials[0]:
+        assert len(runner.history) == trials[0]["replicas"] + len(trials[0]["client_pool_zones"])
 
 
 if __name__ == "__main__":
@@ -77,6 +81,8 @@ if __name__ == "__main__":
         revision = sys.argv[1]
     options = dict(sizes=[4], duration=4, start=0, lead=2, iths_delta_ms=30)
     for study, overrides in [
+        ("size_two_regions", dict(sizes=[4,7], duration=2, lead=1,
+                                  protocol_loads={"forget_it": (2,2,75)})),
         ("load", dict(loads=[(1,1,100),(2,2,75)], protocols=["shabdiz","iths"])),
         ("failure", dict(crashes=[(1,1)],lead=4)),
         ("reads", dict(ratios=[40,100], protocols=["pbft_fixed"], end=3)),

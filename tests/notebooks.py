@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("MPLBACKEND", "Agg")
 from scripts.studies import BASELINES, GCP, LOCAL, config, plan
+from scripts.cloud import Fleet
 
 
 def cells(filename):
@@ -116,6 +117,67 @@ def check_gcp_source(state):
         os.chdir(original)
 
 
+def check_size_sweep(state, analysis):
+    import pandas as pd
+
+    study = state["STUDY"]
+    loads = {"shabdiz": (1, 2, 200), "forget_it": (2, 2, 75),
+             "shabdiz_off": (1, 2, 200), "tetrabft": (2, 2, 100)}
+    options = dict(sizes=[4, 49, 7, 31, 16], protocols=list(loads), repeats=2, protocol_loads=loads)
+    if study == "size_two_regions":
+        options.update(regions=["us-east1", "europe-west3"], zone_suffixes=["b", "c"],
+                       client_zones=["us-east1-b", "europe-west3-c"])
+    trials = state["plan"]({**state["OPTIONS"], **options})
+    assert trials == plan(study, "gcp", **options)
+    assert [t["replicas"] for t in trials] == [n for n in (49, 31, 16, 7, 4) for _ in range(8)]
+    assert [t["mode"] for t in trials[:8]] == list(loads) + list(loads)[1:] + ["shabdiz"]
+    with redirect_stdout(StringIO()):
+        preview = state["preview"](trials)
+    assert list(preview.delete_before[preview.delete_before > 0]) == [18, 15, 9, 3]
+    assert list(preview.in_flight[:4]) == [400, 300, 400, 400]
+    independent = dict(options, protocol_loads={**loads, "shabdiz_off": (1, 1, 100)})
+    separate = state["plan"]({**state["OPTIONS"], **independent})
+    assert separate == plan(study, "gcp", **independent)
+    assert [t["in_flight"] for t in separate[:4]] == [400, 300, 100, 400]
+    if study == "size_two_regions":
+        assert trials[0]["replica_zones"] == (["us-east1-b", "europe-west3-c"] * 25)[:49]
+
+    for cls in (state["Fleet"], Fleet):
+        with tempfile.TemporaryDirectory() as tmp, patch("shutil.which", return_value="gcloud"), \
+                redirect_stdout(StringIO()):
+            fleet = cls(Path(tmp), project="mock")
+            fleet.image = "mock"
+            fleet.provision = lambda vm: vm.update(state="built")
+            fleet.remove = lambda vm: vm.update(state="deleted")
+            for t in trials:
+                active = fleet.placement(t)
+                replicas = {str(i) for i in range(1, t["replicas"] + 1)}
+                clients = {"client", "load-1"} if t["active_clients"] == 2 else {"client"}
+                assert set(active) == replicas | clients
+                assert set(fleet.fleet) == replicas | {"client", "load-1"}
+                assert len(fleet.history) == 51
+                for vm in fleet.history:
+                    assert vm["state"] == ("built" if vm["role"] in fleet.fleet else "deleted")
+            fleet.__exit__(None, None, None)
+            assert not fleet.fleet and all(vm["state"] == "deleted" for vm in fleet.history)
+
+    # Same aggregate but different client layouts are distinct comparisons.
+    rows = []
+    for t in trials:
+        row = dict(t, **analysis["size_fields"](t), analysis_start=t["start"], analysis_end=t["end"],
+                   delay_ms=0, throughput_ops_sec=100, mean_latency_ms=2)
+        row["series"] = analysis["label"](row, False)
+        rows.append(row)
+    data = pd.DataFrame(rows)
+    summary = analysis["summarize"](data)
+    assert len(summary) == 20 and all(summary.repeats == 2)
+    assert "400 outstanding (1×2×200)" in summary.series.iloc[0]
+    pairs = analysis["paired"](data)
+    assert len(pairs) == 10 and set(pairs.mode_baseline) == {"shabdiz_off"}
+    data.loc[data["mode"] == "shabdiz_off", "client_placement"] = "other"
+    assert analysis["paired"](data).empty
+
+
 def check_results(state, analysis):
     """Exercise the actual folder setup twice without launching any roles."""
     platform, study = state["PLATFORM"], state["STUDY"]
@@ -209,6 +271,8 @@ def check(platform, studies):
         check_results(state, analysis)
         if platform == "local":
             check_local_study(study, state, analysis)
+        elif study in ("size", "size_two_regions"):
+            check_size_sweep(state, analysis)
     print(f"Verified {label} notebooks, {len(studies)} studies and {count} planned trials")
 
 

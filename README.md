@@ -112,7 +112,7 @@ IT-HS delay bound, use long windows covering many batches for actual comparisons
 
 ### GCP study coverage
 
-[RunGCP.ipynb](RunGCP.ipynb) defines eight studies. The defaults run 47
+[RunGCP.ipynb](RunGCP.ipynb) defines nine studies. The defaults run 62
 trials with one repetition per configuration. Intervals use elapsed client seconds.
 Collection and memory summaries use the full workload.
 
@@ -120,6 +120,7 @@ Collection and memory summaries use the full workload.
 | --- | --- | --- | ---: |
 | Load | Shabdiz, n=10, 100 / 150 / 200 / 300 / 400 / 500 outstanding, two client VMs from 300 | 210 s, [150, 210) | 6 |
 | Size | Forget-IT and Shabdiz, n=49 / 31 / 16 / 7 / 4, 200 outstanding | 210 s, [150, 210) | 10 |
+| Size across two regions | Same sizes, Forget-IT and Shabdiz with pipelining on and off, 200 outstanding | 210 s, [150, 210) | 15 |
 | Crashes | Shabdiz, n=10, stop replicas 5, 6, 7 at 100, 120, 140 s | 210 s, [0, 210) | 1 |
 | Reads | Eight modes including IT-HS, n=10, 300 outstanding, 10% and 40% reads | 210 s, [110, 150) | 16 |
 | Collection rounds | n=10, force 50 views after 90 s | 180 s | 1 |
@@ -135,11 +136,56 @@ views. The event logs and graphs distinguish requested and observed counts.
 Memory perturbations start at view 30,000, repeat every 10,000 views and
 last 3,000 views. Shorten this schedule for a small smoke test.
 
-Add `"iths"` to a comparison cell’s `protocols` to include IT-HS.
-The size sweep uses optional per-protocol loads of 100 for IT-HS and
-600 for TetraBFT. Set `protocol_loads={}`
-for matched concurrency. Repeat measurements and keep the same configuration
-for each pair.
+#### System size with per-protocol loads
+
+In sections 2 and 3 of [RunGCP.ipynb](RunGCP.ipynb), edit `protocols`
+and `protocol_loads` in the cell you plan to run. Each tuple gives the
+client VM count, threads per VM and outstanding requests per thread.
+Their product is the total outstanding load. For example, these settings
+run Forget-IT at 300, both Shabdiz modes at 400 and TetraBFT at 600.
+
+```python
+OPTIONS.update(
+    protocols=["forget_it", "shabdiz", "shabdiz_off", "tetrabft"],
+    protocol_loads={
+        "forget_it": (2, 2, 75),
+        "shabdiz": (1, 2, 200),
+        "shabdiz_off": (1, 2, 200),
+        "tetrabft": (2, 2, 150),
+    },
+)
+```
+
+Modes without an override use `loads`, initially 200 outstanding. The
+provided overrides for IT-HS and TetraBFT give 100 and 600 if selected.
+Set `protocol_loads={}` to use a common load or sweep several common loads.
+Keep the total at least one batch and the batch divisible by the number
+of clients. Forget-IT requires n = 3f + 1.
+
+Each sweep builds one fleet at the largest size. It finishes every
+selected protocol, load and repetition before moving to the next smaller
+size. With 49 → 31 → 16 → 7 → 4, it deletes 18, 15, 9 and 3 replica VMs
+respectively. Surviving VMs keep their binaries. Each measurement starts
+fresh processes with new keys and logs. The maximum client VM count among
+selected modes stays provisioned. Idle clients remain billable and send
+no traffic. The preview shows the client pool, active clients, load and
+planned deletions. The runner deletes the remaining fleet on exit.
+
+Section 3 uses `regions=("us-central1", "us-west1")` and
+`zone_suffixes=("c", "b")` by default. Choose a valid zone letter for
+each region on the same VPC. Odd replica IDs stay in the first zone and
+even IDs in the second, giving splits of 25/24, 16/15, 8/8, 4/3 and 2/2.
+Client VMs are separate and default to the first zone. Set `client_zones`
+to a list of zones for the largest client pool to change this placement.
+
+Use the matching sections in [PostProcessGCP.ipynb](PostProcessGCP.ipynb)
+for `results/gcp/size/` and `results/gcp/size_two_regions/`. Both plot every
+configured load and label each curve with its client layout. For an
+estimate of the pipeline effect, match `shabdiz` and `shabdiz_off` loads
+and inspect their same-repetition gains in `paired.csv`. Include both modes
+in section 2 as well to compare the effect across placements. Region choice
+changes both replica and client paths. The sweep adds no artificial delay
+and does not measure RTT.
 
 ### Data and figures
 

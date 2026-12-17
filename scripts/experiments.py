@@ -35,6 +35,20 @@ def local_trial(t, folder):
                 raise RuntimeError(f"Trial failed. Inspect {folder/'local.log'}")
 
 
+def size_preview(df):
+    """Show which VMs stay up, and the actual client load of each protocol."""
+    df = df.copy()
+    df["placement"] = df.replica_zones.map(
+        lambda zs: " + ".join(f"{zs.count(z)} in {z}" for z in dict.fromkeys(zs)))
+    df["delete_before"] = (-df.replicas.diff()).fillna(0).astype(int)
+    df["client_pool"] = df.client_pool_zones.map(len)
+    df["per_thread"] = df.in_flight // df.client_threads
+    print("One fleet. Extra client VMs stay idle and billable between uses. "
+          "All remaining VMs are deleted at the end.")
+    return df[["trial", "replicas", "placement", "delete_before", "repeat", "mode", "client_pool",
+               "active_clients", "threads_per_client", "per_thread", "in_flight", "duration", "start", "end"]]
+
+
 def preview(trials):
     import pandas as pd
     df = pd.DataFrame(trials)
@@ -43,6 +57,8 @@ def preview(trials):
     if trials[0]["platform"] == "gcp":
         print(f"Peak planned roles per placement: {df.replicas.max()} replicas + "
               f"{df.active_clients.max()} clients. Plans alone never contact GCP.")
+        if "client_pool_zones" in df:
+            return size_preview(df)
     return df[["trial","repeat","mode","replicas","active_clients","threads_per_client","in_flight",
                "duration","start","end","read_percent","replica_delay_us","remote","events",
                "collection_rounds","memory_scenario"]]
