@@ -103,11 +103,16 @@ class Fleet:
     def provision(self, vm):
         name, zone = vm["name"], vm["zone"]
         vm["state"] = "creating"
-        self.compute("instances", "create", name, "--zone", zone, "--machine-type", vm["machine"],
-                     "--network", self.network, "--image", self.image, "--image-project", self.image_project,
-                     "--boot-disk-size", f"{self.disk}GB", "--boot-disk-type", "pd-balanced",
-                     "--no-service-account", "--no-scopes", "--labels", "shabdiz-run="+self.uid, "--format=json",
-                     stdout=subprocess.PIPE, timeout=600)
+        try:
+            self.compute("instances", "create", name, "--zone", zone, "--machine-type", vm["machine"],
+                         "--network", self.network, "--image", self.image, "--image-project", self.image_project,
+                         "--boot-disk-size", f"{self.disk}GB", "--boot-disk-type", "pd-balanced",
+                         "--no-service-account", "--no-scopes", "--labels", "shabdiz-run="+self.uid, "--format=json",
+                         stdout=subprocess.PIPE, timeout=600)
+        except subprocess.CalledProcessError:
+            vm["state"] = "create_failed"
+            raise
+        vm["state"] = "created"
         info = self.describe(vm)
         vm["ip"] = info["networkInterfaces"][0]["networkIP"]
         require(info["machineType"].split("/")[-1] == vm["machine"], "Machine type mismatch")
@@ -131,7 +136,7 @@ class Fleet:
         vm["state"] = "built"
 
     def remove(self, vm):
-        if vm["state"] in ("planned", "deleted"):
+        if vm["state"] in ("planned", "not_found", "deleted"):
             return
         self.describe(vm)  # A missing or changed ownership label prevents deletion.
         self.compute("instances", "delete", vm["name"], "--zone", vm["zone"])
@@ -152,6 +157,20 @@ class Fleet:
             del self.fleet[role]
 
     def __exit__(self, *exc):
+        # A rejected create may leave no VM. Check once before attempting cleanup.
+        # Successful creates and ambiguous timeouts always get individual ownership checks.
+        failed = [v for v in self.fleet.values() if v["state"] == "create_failed"]
+        if failed:
+            try:
+                result = self.compute("instances", "list", "--format=json(name,zone)",
+                                      stdout=subprocess.PIPE)
+                existing = {(v["name"], v["zone"].split("/")[-1]) for v in json.loads(result.stdout)}
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                print("Cannot list instances. Checking each VM individually.", flush=True)
+            else:
+                for vm in failed:
+                    if (vm["name"], vm["zone"]) not in existing:
+                        vm["state"] = "not_found"
         self.retire(list(self.fleet))
 
     def placement(self, t):

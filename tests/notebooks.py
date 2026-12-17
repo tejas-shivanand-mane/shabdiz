@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
@@ -117,23 +118,80 @@ def check_gcp_source(state):
         os.chdir(original)
 
 
-def check_vm_creation(fleet_class):
-    # Inspect the actual gcloud command, stopping before any VM or SSH access.
-    with patch("shutil.which", return_value="gcloud"), \
-            patch("subprocess.run", side_effect=OSError("offline")) as create:
-        fleet = fleet_class(Path.cwd(), project="mock")
-        fleet.image = "test-image"
+def check_gcp_commands(fleet_class):
+    # Exercise the actual gcloud argument lists, including the command that failed on GCE.
+    def reply(value=None):
+        return subprocess.CompletedProcess([], 0, json.dumps(value))
+
+    with tempfile.TemporaryDirectory() as tmp, patch("shutil.which", return_value="gcloud"), \
+            patch("subprocess.run") as run, redirect_stdout(StringIO()):
+        for iap in (False, True):
+            run.reset_mock()
+            fleet = fleet_class(Path(tmp), project="mock", image_project="images", iap=iap)
+            vm = dict(name="test-vm", zone="us-central1-c", machine="e2-standard-2", state="planned")
+            fleet.fleet["1"] = vm
+            info = reply(dict(labels={"shabdiz-run": fleet.uid}, machineType=vm["machine"],
+                              networkInterfaces=[dict(networkIP="10.0.0.1")]))
+            run.side_effect = [reply({"name": "test-image"}), reply(), info, reply(), reply(),
+                               reply(), info, reply()]
+            with fleet:
+                fleet.provision(vm)
+                assert vm["state"] == "built"
+            assert vm["state"] == "deleted"
+            commands = [call.args[0] for call in run.call_args_list]
+            image, create, inspect, ssh, upload, build, recheck, delete = commands
+            for cmd in commands:
+                assert cmd[:2] == ["gcloud", "compute"] and cmd[-1] == "--quiet"
+                if cmd is not image:
+                    assert cmd[-3:-1] == ["--project", "mock"]
+                    assert cmd[cmd.index("--zone") + 1] == vm["zone"]
+            assert image[2:5] == ["images", "describe-from-family", fleet.family]
+            assert image[-3:-1] == ["--project", "images"]
+            assert create[2:5] == ["instances", "create", vm["name"]]
+            assert "--no-service-account" in create and "--no-scopes" in create
+            for key, value in [("--image", "test-image"), ("--image-project", "images"),
+                               ("--network", fleet.network), ("--machine-type", vm["machine"]),
+                               ("--labels", "shabdiz-run=" + fleet.uid)]:
+                assert create[create.index(key) + 1] == value
+            assert inspect == recheck and inspect[2:5] == ["instances", "describe", vm["name"]]
+            target = f"{fleet.user}@{vm['name']}"
+            for cmd in (ssh, upload, build):
+                assert ("--tunnel-through-iap" in cmd) == iap
+            for cmd in (ssh, build):
+                assert cmd[2:4] == ["ssh", target] and "--command" in cmd
+            assert upload[2:5] == ["scp", str(fleet.archive), f"{target}:{fleet.base}/"]
+            assert delete[2:5] == ["instances", "delete", vm["name"]]
+
+        # A rejected create should surface the original error, even if a VM in
+        # another zone happens to have the same name.
+        run.reset_mock()
+        error = subprocess.CalledProcessError(1, ["gcloud", "compute", "instances", "create"])
+        run.side_effect = [reply({"name": "test-image"}), error,
+                           reply([{"name": vm["name"], "zone": "zones/us-west1-b"}])]
+        fleet.fleet["1"] = vm
         try:
-            fleet.provision(dict(name="test-vm", zone="us-central1-c", machine="e2-standard-2"))
-        except OSError as exc:
-            assert str(exc) == "offline"
+            with fleet:
+                fleet.provision(vm)
+        except subprocess.CalledProcessError as exc:
+            assert exc is error
         else:
-            raise AssertionError("Expected the mocked gcloud command to fail")
-        create.assert_called_once()
-        args = create.call_args.args[0]
-        assert args[:4] == ["gcloud", "compute", "instances", "create"]
-        assert "--no-service-account" in args and "--no-scopes" in args
-        assert args[args.index("--labels") + 1] == "shabdiz-run=" + fleet.uid
+            raise AssertionError("Creation failure was suppressed")
+        assert run.call_count == 3 and run.call_args.args[0][2:4] == ["instances", "list"]
+        assert vm["state"] == "not_found"
+
+        # Listing can never authorize deleting a VM owned by another run.
+        run.reset_mock()
+        vm["state"] = "create_failed"
+        fleet.fleet["1"] = vm
+        run.side_effect = [reply([dict(vm, zone="zones/" + vm["zone"])]),
+                           reply({"labels": {"shabdiz-run": "another-run"}})]
+        try:
+            fleet.__exit__(None, None, None)
+        except RuntimeError as exc:
+            assert "ownership mismatch" in str(exc)
+        else:
+            raise AssertionError("Accepted another run's VM")
+        assert run.call_count == 2 and run.call_args.args[0][2:4] == ["instances", "describe"]
 
 
 def check_size_sweep(state, analysis):
@@ -284,7 +342,7 @@ def check(platform, studies):
         if platform == "gcp":
             compile(state["REMOTE_RUNNER"], "remote.py", "exec")
             check_gcp_source(state)
-            check_vm_creation(state["Fleet"])
+            check_gcp_commands(state["Fleet"])
         analysis = offline(report)
         assert (analysis["STUDY"], analysis["PLATFORM"]) == (study, platform)
         assert analysis["summary"] is None  # The temporary directory has no sessions.
@@ -308,7 +366,7 @@ if __name__ == "__main__":
             os.chdir(tmp)
             assert list(LOCAL) == ["throughput", "failure", "collection_rounds", "memory", "pipeline"]
             check("local", LOCAL)
-            check_vm_creation(Fleet)
+            check_gcp_commands(Fleet)
             check("gcp", GCP)
             assert not list(Path(tmp).iterdir())
         finally:
