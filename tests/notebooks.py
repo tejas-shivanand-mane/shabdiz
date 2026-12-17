@@ -363,6 +363,96 @@ def check_results(state, analysis):
         assert all(p.exists() for p in keep)
 
 
+def check_load_overview(analysis):
+    """Two GCP launches, seven protocols, six loads, and a code change after 300."""
+    import pandas as pd
+    from scripts.analysis import analyze
+    from scripts.records import save
+    from scripts.results import prepare_run, start_trial
+
+    modes = ["shabdiz", "forget_it", "iths", "tetrabft", "simple_it", "pbft_fixed", "pbft_rotating"]
+    loads = GCP["load"]["loads"]
+    expected = [100, 150, 200, 300, 400, 500]
+    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+        root = Path(tmp) / "gcp/load"
+        for build, selection in [("a", loads[:4]), ("b", loads[4:])]:
+            trials = plan("load", "gcp", sizes=[16], protocols=modes, loads=selection,
+                          start=0, end=2, duration=2)
+            work = prepare_run(root, trials)
+            save(work / "manifest.json", dict(platform="gcp", study="load", benchmark_version=9,
+                 trials=trials, revision=build*40, source_sha256=build*64, modified=False,
+                 created_utc="2026-01-01T00:00:00Z"))
+            for t in trials:
+                folder = start_trial(root, t)
+                # Synthetic ACK records exercise the same verifier as real trials.
+                n = t["active_clients"]
+                mode = t["mode"]
+                rate = t["in_flight"] * (1 + modes.index(mode))
+                recovery = {"shabdiz": "wish", "iths": "synchronized_blog_views",
+                            "tetrabft": "suffix_view_change", "forget_it": "guarded_view_change"}
+                pbft = mode.startswith("pbft")
+                fields = {k: t[k] for k in ("protocol", "replicas", "in_flight", "active_clients",
+                          "client_threads", "replica_delay_us", "batch_size", "read_percent")}
+                save(folder / "client.json", dict(**fields, benchmark_version=9, verified_replicas=16,
+                     verified_ids=",".join(map(str, range(1, 17))), skip_failed_leaders=t["hints"],
+                     pipeline=t["pipeline"] if mode=="shabdiz" else None,
+                     catch_up=t["catch_up"] if mode=="shabdiz" else None,
+                     iths_rotate=t["iths_rotate"] if mode=="iths" else None,
+                     delta_ms=None if mode=="shabdiz" or pbft else t["delta_ms"],
+                     pbft_timeout_ms=t["pbft_timeout_ms"] if pbft else None,
+                     recovery=recovery.get(mode, "signed_view_change" if pbft else "reliable_notification"),
+                     warmup_seconds=0, seconds=2, cooldown_seconds=0, acked_ops=2*rate,
+                     executed_ops=2*rate, executed_batches=2*rate//100, client_frames_per_replica=2*rate,
+                     reads_acked_total=0, partial_ops=0, client_start_ms=1, start_skew_ms=0,
+                     proposals=1, throughput_ops_sec=rate, mean_latency_ms=1))
+                (folder / "client.log").write_text("".join(
+                    f"[CLIENT_START] index={i} unix_ms=1\n" +
+                    "".join(f"[CLIENT_SEC] index={i} sec={s} requests={rate//n} latency_sum_us={1000*rate//n}\n"
+                            for s in (1, 2)) for i in range(n)))
+                (folder / "verified.json").write_text("{}")
+
+        out = root / "analysis"
+        shown = []
+        with patch.dict(analysis, FORMATS=(), display=shown.append):
+            summary = analysis["analyze"](root)
+        assert len(shown) == 3
+        for figure in shown[:2]:
+            ax = figure.axes[0]
+            assert list(ax.get_xticks()) == expected
+            assert sum(len(line.get_xdata()) for line in ax.lines) == 42
+            assert len({line.get_color() for line in ax.lines}) == 7
+            assert len({line.get_marker() for line in ax.lines}) == 2
+            # Lines must stop at the build boundary, even in the overview.
+            assert all(not (min(line.get_xdata()) <= 300 < max(line.get_xdata()))
+                       for line in ax.lines if len(line.get_xdata()))
+        assert len(summary) == 42
+        assert len(pd.read_csv(out / "group-01/paired.csv")) == 24
+        assert len(pd.read_csv(out / "group-02/paired.csv")) == 12
+        assert not (out / "paired.csv").exists()
+        saved = pd.read_csv(out / "summary.csv")
+        for mode in modes:
+            rows = saved[saved["mode"] == mode].sort_values("in_flight")
+            assert list(rows.in_flight) == expected
+            assert list(rows.revision) == ["a"*40]*4 + ["b"*40]*2
+        cli = analyze("load", "gcp", session=root, window=(0, 1), show=False)
+        assert set(cli.in_flight) == set(expected)
+        assert len(pd.read_csv(out / "window-0-1/summary.csv")) == 42
+        assert (out / "window-0-1/throughput_ops_sec.png").is_file()
+
+        # A single build still gives one continuous series per protocol.
+        # A failed rerun must never reappear just because the old log exists.
+        for manifest in root.glob("*/*/manifest.json"):
+            data = json.loads(manifest.read_text())
+            save(manifest, dict(data, revision="a"*40, source_sha256="a"*64))
+        (folder / "failed.json").touch()
+        shown.clear()
+        with patch.dict(analysis, FORMATS=(), display=shown.append):
+            summary = analysis["analyze"](root)
+        assert len(summary) == 41 and "comparison_group" not in summary
+        assert len(shown[0].axes[0].lines) == 7
+        assert len(pd.read_csv(out / "paired.csv")) == 35
+
+
 def check_pipeline_math(trials, analysis):
     import pandas as pd
 
@@ -416,6 +506,8 @@ def check(platform, studies):
         check_results(state, analysis)
         if platform == "local":
             check_local_study(study, state, analysis)
+        elif study == "load":
+            check_load_overview(analysis)
         elif study in ("size", "size_two_regions"):
             check_size_sweep(state, analysis)
     print(f"Verified {label} notebooks, {len(studies)} studies and {count} planned trials")

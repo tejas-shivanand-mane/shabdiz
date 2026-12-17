@@ -233,6 +233,14 @@ contribute to paired gains. To read a complete archived version 9 study
 with numbered trial folders, set `SESSION` to its original study folder.
 The new layout does not import numbered trials.
 
+For **GCP client load**, the plots and `summary.csv` directly under
+`analysis/` cover every verified load. If the sweep spans multiple
+comparison groups, marker shapes distinguish groups and colors identify
+protocols. Lines stop at group boundaries. The overview preserves the
+group, revision and source hash for each point. Use the separate group
+folders for paired gains. Repetitions from different groups are never
+averaged together.
+
 Use `WINDOW=(start,end)` to recompute client metrics with a different
 half-open measurement window and `TIMELINE=True` for per-second plots.
 Change `FIGSIZE`, `DPI` and `FORMATS` at the top of the cell to control figure

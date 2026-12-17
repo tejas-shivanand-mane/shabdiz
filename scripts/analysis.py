@@ -152,11 +152,11 @@ def summarize(trials):
     return trials.groupby(groups, sort=False, dropna=False).agg(**stats).reset_index()
 
 
-def finish(fig, out, name, show):
+def finish(fig, out, name, show, handles=None):
     for ax in fig.axes:
         ax.grid(axis="y", color="0.88", linewidth=.65)
         ax.spines[["top","right"]].set_visible(False)
-        ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01,1))
+        ax.legend(handles=handles, frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01,1))
     for ext in ("png","pdf"):
         fig.savefig(out/(name+"."+ext), dpi=180, bbox_inches="tight")
     if show:
@@ -165,32 +165,51 @@ def finish(fig, out, name, show):
     plt.close(fig)
 
 
+def curve_segments(summary):
+    """Use one color per series and never draw a line across comparison groups."""
+    if "comparison_group" not in summary:
+        return [(g, dict(label=name, marker="o")) for name, g in summary.groupby("series", sort=False)], None
+
+    colors = {name: f"C{i % 10}" for i, name in enumerate(summary.series.unique())}
+    handles = [plt.Line2D([], [], color=color, label=name) for name, color in colors.items()]
+    segments = []
+    markers = "os^DvP<X>h"
+    for i, group in summary.groupby("comparison_group"):
+        marker = markers[(i - 1) % len(markers)]
+        label = f"Group {i} · {group.revision.iloc[0][:8]}"
+        handles.append(plt.Line2D([], [], color="0.3", ls="", marker=marker, label=label))
+        for name, rows in group.groupby("series", sort=False):
+            segments.append((rows, dict(color=colors[name], marker=marker)))
+    return segments, handles
+
+
 def curves(study, summary, out, show):
     x,xlabel = AXES[study]
+    segments, handles = curve_segments(summary)
     for metric,ylabel in METRICS.items():
         fig,ax = plt.subplots(figsize=(7,3.6))
-        for name,g in summary.groupby("series",sort=False):
+        for g, style in segments:
             g = g.sort_values(x)
             err = g[metric+"_sd"]
-            ax.errorbar(g[x],g[metric],yerr=err if err.notna().any() else None, marker="o",
-                        markersize=4, linewidth=1.5, capsize=3, label=name)
+            ax.errorbar(g[x],g[metric],yerr=err if err.notna().any() else None,
+                        markersize=4, linewidth=1.5, capsize=3, **style)
         ax.set(xlabel=xlabel, ylabel=ylabel, xticks=sorted(summary[x].unique()), ylim=(0,None))
         if study=="delay" and len(summary)>3:
             ax.set_xscale("symlog",linthresh=1)
             ax.set_xticks(sorted(summary[x].unique()), [f"{n:g}" for n in sorted(summary[x].unique())])
         if "replica_layout" in summary:
             ax.set_title(" / ".join(dict.fromkeys(summary.replica_layout.iloc[0].split(","))))
-        finish(fig,out,metric,show)
+        finish(fig,out,metric,show,handles)
     if study=="load":
         fig,ax = plt.subplots(figsize=(7,3.6))
-        for name,g in summary.groupby("series",sort=False):
+        for g, style in segments:
             g = g.sort_values(x)
-            ax.plot(g.throughput_ops_sec,g.mean_latency_ms,marker="o",markersize=4,label=name)
+            ax.plot(g.throughput_ops_sec,g.mean_latency_ms,markersize=4,**style)
             for r in g.itertuples():
                 ax.annotate(str(r.in_flight),(r.throughput_ops_sec,r.mean_latency_ms),
                             textcoords="offset points",xytext=(3,5),fontsize=7)
         ax.set(xlabel="Throughput (ACK/s)",ylabel="Mean ACK latency (ms)")
-        finish(fig,out,"throughput_vs_latency",show)
+        finish(fig,out,"throughput_vs_latency",show,handles)
 
 
 def timelines(study, trials, times, out, show, normalize):
@@ -252,24 +271,46 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
         return
     print("Reading", root)
     groups = result_groups(root, platform, study)
+    overview = platform == "gcp" and study == "load" and len(groups) > 1
     tables = []
     for i, manifest in enumerate(groups, 1):
         out = root / "analysis"
         if len(groups) > 1:
             out /= f"group-{i:02d}"
             print("Separate comparison group", i, "·", manifest["revision"][:12], "·", out)
-        summary = analyze_group(root, manifest, out, study, platform, window, normalize, timeline, show)
+        summary = analyze_group(root, manifest, out, study, platform, window, normalize, timeline, show,
+                                overview=overview)
         if len(groups) > 1:
             summary = summary.assign(comparison_group=i)
+        if overview:
+            summary = summary.assign(revision=manifest["revision"], source_sha256=manifest["source_sha256"])
         tables.append(summary)
-    return pd.concat(tables, ignore_index=True) if tables else None
+    if not tables:
+        return None
+    result = pd.concat(tables, ignore_index=True)
+    if overview:
+        out = root / "analysis"
+        if window:
+            out /= f"window-{window[0]}-{window[1]}"
+        out.mkdir(parents=True, exist_ok=True)
+        # Concatenate already summarized points. Never pool repeats or pair across groups.
+        result = result.sort_values(["mode", "replicas", "in_flight"], ignore_index=True)
+        result.to_csv(out / "summary.csv", index=False)
+        print("All verified loads ·", out)
+        print("Groups differ in build, deployment or settings. Compare gains within each group.")
+        curves(study, result, out, show)
+        result = compact_summary(result.drop(columns="source_sha256"))
+        result = result.assign(revision=result.revision.str[:8])
+    return result
 
 
-def analyze_group(root, manifest, out, study, platform, window, normalize, timeline, show):
+def analyze_group(root, manifest, out, study, platform, window, normalize, timeline, show, *, overview=False):
     require(manifest["benchmark_version"]==9 and manifest["study"]==study and
             manifest["platform"]==platform and manifest["trials"], "Wrong study, platform or version")
     trials,times,memory,events = collect(root,manifest,window)
     summary = summarize(trials)
+    if study == "load":
+        print("Verified loads", sorted(set(trials.in_flight)), "·", len(trials), "trials")
     pairs = paired(trials)
     if window:
         out = out/f"window-{window[0]}-{window[1]}"
@@ -286,7 +327,7 @@ def analyze_group(root, manifest, out, study, platform, window, normalize, timel
                 "post_crash_seconds","post_crash_ops_sec","post_crash_zero_seconds"]].to_csv(
                     out/"post_crash.csv",index=False)
     if study in AXES:
-        curves(study,summary,out,show)
+        curves(study,summary,out,show and not overview)
     if timeline is None:
         timeline = study not in AXES
     if timeline:
@@ -302,6 +343,10 @@ def analyze_group(root, manifest, out, study, platform, window, normalize, timel
         print("Matched Shabdiz gains by repeat are in paired.csv. Positive values favor Shabdiz.")
     elif "replica_layout" in trials:
         print("All loads are plotted. No matching Shabdiz pairs for these settings.")
+    return summary if overview else compact_summary(summary)
+
+
+def compact_summary(summary):
     compact = ["mode","replicas","in_flight","repeats","throughput_ops_sec","mean_latency_ms"]
     return summary[[k for k in summary if k in compact or (k not in ("series", "replica_layout") and
             (k not in FACTORS and summary[k].notna().any() or summary[k].nunique()>1))]]
