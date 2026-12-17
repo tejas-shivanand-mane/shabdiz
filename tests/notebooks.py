@@ -493,6 +493,24 @@ def check_load_overview(analysis):
             rows = saved[saved["mode"] == mode].sort_values("in_flight")
             assert list(rows.in_flight) == expected
             assert list(rows.revision) == ["a"*40]*4 + ["b"*40]*2
+        # Only the figures change when we show two protocols across both builds.
+        csvs = {p: p.read_bytes() for p in out.rglob("*.csv")}
+        shown.clear()
+        selected = ["shabdiz", "forget_it"]
+        with patch.dict(analysis, PROTOCOLS=selected, FORMATS=(), display=shown.append):
+            filtered = analysis["analyze"](root)
+        assert len(shown) == 3
+        for figure in shown:
+            ax = figure.axes[0]
+            assert len(ax.lines) == 2 and all(len(line.get_xdata()) == 6 for line in ax.lines)
+            assert [t.get_text() for t in ax.get_legend().get_texts()] == ["Shabdiz · n=16", "Forget-IT · n=16"]
+        pd.testing.assert_frame_equal(filtered, summary)
+        assert {p: p.read_bytes() for p in out.rglob("*.csv")} == csvs
+        assert json.loads((out / "settings.json").read_text())["plot_protocols"] == selected
+        shown.clear()
+        with patch.dict(analysis, PROTOCOLS=["shabdiz_off"], FORMATS=(), display=shown.append):
+            pd.testing.assert_frame_equal(analysis["analyze"](root, timeline=True), summary)
+        assert not shown
         # An additional layout at one load must not split every other load.
         extra = saved[saved.in_flight == 150].assign(active_clients=2, threads_per_client=1)
         duplicate = pd.concat([saved, extra], ignore_index=True)
@@ -537,12 +555,41 @@ def check_pipeline_math(trials, analysis):
     assert (summary.repeats == 3).all()
     assert (summary.throughput_gain_pct - (30 + 15 + 10) / 3).abs().max() < 1e-9
     assert (summary.latency_reduction_pct == 25).all()
+    points = analysis["summarize"](pd.DataFrame([dict(row, series=analysis["NAMES"][row["mode"]])
+                                                  for row in rows]))
+    shown = []
+    with patch.dict(analysis, PROTOCOLS=["shabdiz_off"], FORMATS=(), display=shown.append):
+        analysis["curves"](analysis["plot_rows"](points), summary, None, True)
+    assert len(shown) == 2  # No gain figure when hiding one side of a comparison.
+    assert all(fig.axes[0].get_legend_handles_labels()[1] == ["Pipeline off"] for fig in shown)
     try:
         analysis["paired"](pd.DataFrame(rows[1:]))
     except ValueError as exc:
         assert "Missing matching pipeline trial" in str(exc)
     else:
         raise AssertionError("Incomplete pair accepted")
+
+
+def check_plot_protocols(analysis, trials):
+    import pandas as pd
+
+    assert set(analysis["PROTOCOLS"]) == set(analysis["NAMES"])
+    data = pd.DataFrame(trials)
+    with patch.dict(analysis, PROTOCOLS=[]):
+        assert analysis["plot_rows"](data).empty
+    if analysis["PLATFORM"] != "local" or analysis["STUDY"] not in ("throughput", "failure"):
+        return
+    data = data.assign(analysis_start=data.start, analysis_end=data.end)
+    times = pd.DataFrame([dict(trial=t["trial"], second=s, acked_ops=100)
+                          for t in trials for s in (1, 2)])
+    shown = []
+    with patch.dict(analysis, PROTOCOLS=["forget_it", "shabdiz"], FORMATS=(), display=shown.append):
+        analysis["timelines"](analysis["plot_rows"](data), times, None, True, None)
+    assert len(shown) == 1 and len(shown[0].axes) == 1  # No separate IT-HS panel.
+    labels = shown[0].axes[0].get_legend_handles_labels()[1]
+    assert [label for label in labels if label in analysis["NAMES"].values()] == ["Forget-IT", "Shabdiz"]
+    if analysis["STUDY"] == "failure":
+        assert "R1 stopped at 12 s" in labels
 
 
 def check(platform, studies):
@@ -570,6 +617,7 @@ def check(platform, studies):
         analysis = offline(report)
         assert (analysis["STUDY"], analysis["PLATFORM"]) == (study, platform)
         assert analysis["summary"] is None  # The temporary directory has no sessions.
+        check_plot_protocols(analysis, expected)
         check_results(state, analysis)
         if platform == "local":
             check_local_study(study, state, analysis)
