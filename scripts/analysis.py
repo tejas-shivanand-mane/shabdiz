@@ -14,6 +14,7 @@ NAMES = {"shabdiz": "Shabdiz", "shabdiz_off": "Shabdiz (pipeline off)", "iths": 
          "pbft_fixed": "PBFT (fixed)", "pbft_rotating": "PBFT (rotating)", "tetrabft": "TetraBFT"}
 METRICS = {"throughput_ops_sec":"Throughput (ACK/s)", "mean_latency_ms":"Mean ACK latency (ms)"}
 AXES = {"load":("in_flight","Outstanding requests"), "size":("replicas","Replicas"),
+        "pipeline":("delay_ms","One-way replica delay (ms)"),
         "delay":("delay_ms","One-way replica delay (ms)"), "reads":("read_percent","Reads (%)")}
 FACTORS = ["replicas", "active_clients", "threads_per_client", "in_flight", "delay_ms", "read_percent",
            "collection_rounds", "remote", "memory_scenario"]
@@ -36,7 +37,7 @@ def label(t, study, timeline):
     if timeline or study != "load":
         parts.append(f"{t['in_flight']} outstanding")
     if timeline:
-        if study=="delay" or (study=="collection_latency" and not t["remote"]):
+        if study in ("delay", "pipeline") or (study=="collection_latency" and not t["remote"]):
             parts.append(f"{t['delay_ms']:g} ms")
         if study=="reads":
             parts.append(f"{t['read_percent']}% reads")
@@ -177,7 +178,7 @@ def timelines(study, trials, times, out, show, normalize):
         groups.append("replicas")
     elif study=="reads":
         groups.append("read_percent")
-    elif study=="delay":
+    elif study in ("delay", "pipeline"):
         groups.append("delay_ms")
     for _, rows in trials.groupby(groups, sort=False):
         for field, ylabel in METRICS.items():

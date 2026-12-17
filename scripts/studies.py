@@ -1,4 +1,4 @@
-"""Experiment definitions shared by RunLocal and RunGCP. No cloud calls on import."""
+"""CLI defaults matching the independent notebook cells. No cloud calls on import."""
 
 from itertools import product
 import ipaddress
@@ -32,17 +32,27 @@ GCP = {
                    loads=[(1, 2, 150)], duration=360, window=(30000, 10000, 3000)),
 }
 
+# RunLocal has five four-replica studies. The first two share the same workload.
 LOCAL = {
+    "throughput": dict(protocols=BASELINES, loads=[(1, 2, 200)], start=2, duration=23),
+    "failure": dict(protocols=BASELINES, loads=[(1, 2, 200)], start=2, duration=23,
+                    crashes=[(12, 1)]),
+    "collection_rounds": dict(after=5, rounds=[0, 5, 50, 100, 300], duration=15,
+                              loads=[(1, 2, 150)]),
+    "memory": dict(scenarios=SCENARIOS, window=(100, 1000, 100), measured=2, duration=12),
+    "pipeline": dict(protocols=["shabdiz_off", "shabdiz"], delays=[0, 5, 10],
+                     loads=[(1, 2, 200)], start=2, duration=10, repeats=3),
+}
+
+# Retain the earlier sweeps for scripts that call plan() directly.
+EXTRA_LOCAL = {
     "load": dict(protocols=COMPARISON, loads=[ONE, (1, 2, 200)], start=1, duration=4, repeats=3),
     "delay": dict(protocols=COMPARISON, delays=[0, .5, 1, 5, 10, 25],
                   loads=[(1, 2, 200)], start=1, duration=4, repeats=3),
     "size": dict(protocols=["forget_it", "shabdiz", "iths"], sizes=[4, 7, 16], start=1),
-    "failure": dict(sizes=[10], crashes=[(100, 5), (120, 6), (140, 7)], duration=300),
     "reads": dict(protocols=BASELINES, ratios=[10, 40], start=1, loads=[(1, 2, 150)]),
-    "collection_rounds": dict(after=30, rounds=[5, 50, 100, 300], duration=40, loads=[(1, 2, 150)]),
     "collection_latency": dict(after=4, rounds=[5], delays=[0, 1, 5], duration=12),
     "collection_size": dict(after=4, rounds=[5], sizes=[4, 8, 16, 24], duration=12),
-    "memory": dict(scenarios=SCENARIOS, window=(100, 1000, 100), measured=2, duration=12),
 }
 
 
@@ -57,7 +67,8 @@ def settings(study, platform):
                     iths_delta_ms=1000, iths_rotate=False, pbft_timeout_ms=2000,
                     catch_up=True, hints=True, start=150 if cloud and not slow else 0,
                     lead=45 if cloud and not slow else 0, zone=CENTRAL if cloud else "local")
-    defaults.update(deepcopy((GCP if cloud else LOCAL)[study]))
+    studies = GCP if cloud else {**EXTRA_LOCAL, **LOCAL}
+    defaults.update(deepcopy(studies[study]))
     return defaults
 
 
@@ -87,6 +98,9 @@ def plan(study, platform, **overrides):
             require(cfg[key] and len(set(map(str, cfg[key]))) == len(cfg[key]), f"Check {key}")
     modes = cfg["protocols"]
     require(set(modes) <= set(BASELINES + ["shabdiz_off"]), "Unknown protocol")
+    if study == "pipeline":
+        require(set(modes) == {"shabdiz", "shabdiz_off"} and not cfg.get("protocol_loads"),
+                "Compare pipeline on and off with the same loads")
     if study.startswith("collection_") or study == "memory":
         require(modes == ["shabdiz"], "This intervention is specific to Shabdiz")
     require(set(cfg.get("scenarios", [])) <= set(SCENARIOS), "Invalid memory scenario")

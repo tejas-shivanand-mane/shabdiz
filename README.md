@@ -61,12 +61,38 @@ Set `AUTO_FETCH=False` to disable this. Local runs need the build packages
 below. Run `python3 tests/notebooks.py` from the repository to compare all
 default notebook plans and configurations with the command-line code.
 
-The local launch cells build, execute and plot. Set `EXECUTE=False` to
-inspect a plan. For a quick smoke test, edit the first cell's `OPTIONS`
-before running it. For example, use
+### Local experiments
+
+[RunLocal.ipynb](RunLocal.ipynb) and [PostProcessLocal.ipynb](PostProcessLocal.ipynb)
+have the same five cells in the same order. Each defaults to four replicas.
+The run cells build, execute, verify and plot. Set `EXECUTE=False` to
+inspect a plan. All five cells together schedule 43 trials and 671 seconds
+of workload, plus build, setup, drain and plotting time.
+
+| Cell | Default run | Main outputs |
+| --- | --- | --- |
+| 1. Throughput over time | All eight modes, 400 outstanding writes, 23 s per mode | ACKs per second, `throughput_by_second.csv` |
+| 2. One crash | Same workload, stop replica 1 at 12 s, verify replicas 2–4 | Timeline with crash marker, before and after rates in `post_crash.csv` |
+| 3. Collection | Shabdiz, 300 outstanding, force 0, 5, 50, 100 or 300 rounds after 5 s | Throughput, latency and collection events |
+| 4. Memory | Shabdiz, 200 outstanding, sample replica 2 in four pruning and vote scenarios | Resident memory and retained ballots by elapsed time and view |
+| 5. Pipelining | Shabdiz on and off, 400 outstanding, 0, 5 and 10 ms added one-way delay, three repetitions | Throughput, latency and paired gains by delay in `pipeline_summary.csv` |
+
+The first two cells cover Shabdiz, IT-HS, both PBFT primary policies,
+TetraBFT, both Simple-IT variants and Forget-IT. They exclude the first
+two seconds from the summary and show the entire timeline. The failure
+table compares [2, 12) with [13, 23), excluding the second containing the
+crash. Each surviving replica must verify the same history.
+
+The last cell alternates the first mode and reverses the delay order on
+even repetitions. It matches on and off trials within each repetition.
+It computes throughput gain as `100 × (on / off − 1)` and latency reduction
+as `100 × (1 − on / off)`. The plots show sample standard deviations.
+The comparison uses the configured delay on remote consensus traffic only.
+
+For a quick smoke test, add the following after `OPTIONS` in the first cell.
 
 ```python
-OPTIONS.update(protocols=["shabdiz_off", "shabdiz", "forget_it", "iths"],
+OPTIONS.update(protocols=["shabdiz", "forget_it"],
                sizes=[4], loads=[(1, 2, 100)], repeats=1,
                start=1, end=6, duration=6)
 ```
@@ -108,8 +134,7 @@ Add `"iths"` to a comparison cell’s `protocols` to include IT-HS.
 The size sweep uses optional per-protocol loads of 100 for IT-HS and
 600 for TetraBFT. Set `protocol_loads={}`
 for matched concurrency. Repeat measurements and keep the same configuration
-for each pair. The local delay sweep adds 0, 0.5, 1, 5, 10 and 25 ms to
-remote consensus deliveries. Compare Shabdiz on and off to isolate pipelining.
+for each pair.
 
 ### Data and figures
 
@@ -203,8 +228,8 @@ kills processes at the requested client seconds. It gives the replicas no
 advance notice of whom it will kill. Dropping a connection to a peer is a
 local suspicion. Each protocol still requires its own quorum evidence.
 
-In the failure cell, use the following options to run ten replicas with
-400 outstanding writes for 60 seconds, including ten seconds of warmup.
+The local failure cell defaults to one crash in four replicas. For a separate
+ten-replica experiment with three crashes, use the following settings.
 
 ```python
 OPTIONS.update(sizes=[10], loads=[(1, 2, 200)], start=10, end=60, duration=60,
