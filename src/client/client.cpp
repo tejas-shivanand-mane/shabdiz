@@ -4,6 +4,11 @@
 
 using namespace std::chrono_literals;
 
+namespace
+{
+constexpr auto verificationTimeout = 30s;
+}
+
 Client::Client(Config const& cfg, Network& transport, std::string dir)
     : config(cfg), network(transport), keys(std::move(dir)) {}
 
@@ -44,16 +49,23 @@ Client::unavailable(std::set<unsigned> const& missing)
 void
 Client::finishIfVerified()
 {
-    if (finished || results.size() < config.quorum())
+    if (finished || !trial.acked)
         return;
-    if (results != readyNodes)
+    if (results != readyNodes || results.size() < config.quorum())
     {
-        // A silent process may hold its control socket open indefinitely.
-        // Give every survivor time to report before accepting a matching quorum.
-        if (Clock::now() - progress < 6s)
+        // ACKs can precede execution at other replicas. Keep the peers online
+        // for recovery until every survivor reports or verification expires.
+        if (Clock::now() - progress < verificationTimeout)
             return;
-        std::cerr << "Verification timed out for " << readyNodes.size() - results.size()
-                  << " replicas. Reporting only the matching quorum.\n";
+        std::string missing;
+        for (auto id : readyNodes)
+            if (!results.count(id))
+                missing += (missing.empty() ? "" : ",") + std::to_string(id);
+        auto error = "Verification timed out after " + std::to_string(verificationTimeout.count()) +
+                     "s waiting for replicas " + missing;
+        if (results.size() < config.quorum())
+            throw std::runtime_error(error + ". No matching quorum.");
+        std::cerr << error << ". Reporting only the matching quorum.\n";
     }
     finished = true;
     network.broadcast(Writer(Tag::Stop).bytes);
@@ -102,8 +114,8 @@ Client::tick()
 {
     startIfReady();
     finishIfVerified();
-    if (Clock::now() - progress > (trial.acked ? 30s : 180s))
-        throw std::runtime_error("Timed out waiting for readiness or verification");
+    if (!trial.acked && Clock::now() - progress > 180s)
+        throw std::runtime_error("Timed out waiting for readiness");
 }
 
 void

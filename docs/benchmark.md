@@ -354,11 +354,14 @@ following after building a clean checkout.
 ```bash
 MPLBACKEND=Agg python3 tests/experiments.py
 python3 tests/cloud_loopback.py
+python3 tests/verification.py
 ```
 
 The second test substitutes local directories and loopback IPs for GCE and
 runs real role processes. It does not test billing, IAM, SSH, firewall policy,
 VM dependencies, quotas or physical inter-region delay.
+The verification test pauses four of 16 PBFT backups near the end of a
+two-client workload and checks that all 16 verify once the backups resume.
 
 ## IT-HS
 
@@ -727,10 +730,14 @@ of linearizable reads.
 
 Check `catch_up` and `verified_replicas` in each trial. The client checks
 the ordered execution digest and counts of responding replicas, requires
-at least the original quorum, and rejects conflicting results. When a peer
-keeps a connection open without replying, the client can accept a matching
-quorum after six seconds of verification. The notebook requires all replicas
-for its normal comparisons. Proposal statistics cover the verified replicas.
+at least the original quorum, and rejects conflicting results. After the
+workload drains, the client keeps peers available for recovery until all
+connected participants report or 30 seconds elapse. This wait is outside
+the measurement window. At the deadline the client logs missing replica IDs
+and can report a matching quorum. The notebook still requires every expected
+survivor and rejects incomplete trials. Check `client.log` and each missing
+replica's numbered log for unfinished batches or open client streams.
+Proposal statistics cover the verified replicas.
 
 The failure tests cover replica crashes in the in-memory write benchmark.
 The workload client must stay up. Individual ACKs are measurement events

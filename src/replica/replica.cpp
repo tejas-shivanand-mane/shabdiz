@@ -114,8 +114,16 @@ Replica::receive(unsigned from, Tag tag, Reader& frame)
         if (config.clients() > 1)
             ingress.window.closeTail(*sent / config.batchSize);
     }
-    else if (from == 0 && tag == Tag::Stop && (resultSent || !sent))
+    else if (from == 0 && tag == Tag::Stop)
+    {
+        frame.finish();
+        if (sent && !resultSent)
+            throw std::runtime_error(
+                "Stopped before verification. Executed batches " + std::to_string(executed) +
+                "/" + std::to_string(*sent / config.batchSize) + ", closed client streams " +
+                std::to_string(ingress.closed) + "/" + std::to_string(config.clientThreads));
         network.finish();
+    }
     else
         throw std::runtime_error("Unexpected replica message");
     reportIfFinished();

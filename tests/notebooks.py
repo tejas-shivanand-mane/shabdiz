@@ -169,6 +169,26 @@ def check_gcp_commands(fleet_class):
             assert vm["revision"] == fleet.revision
             assert delete[2:5] == ["instances", "delete", vm["name"]]
 
+        # An SSH exit code alone hides the failure in the redirected role log.
+        def fail_role(*args, **kwargs):
+            print("[BOOT] 2\n2: Stopped before verification", file=kwargs["stderr"])
+            raise subprocess.CalledProcessError(1, args[0])
+
+        run.side_effect = fail_role
+        folder = Path(tmp) / "trial-0027"
+        folder.mkdir()
+        (folder / "client.log").write_text("Verification timed out waiting for replicas 2,7,14,15\n")
+        fleet.fleet["2"] = vm
+        try:
+            fleet.run_role(folder, "2", "run replica", 60)
+        except RuntimeError as exc:
+            assert isinstance(exc.__cause__, subprocess.CalledProcessError)
+            assert all(s in str(exc) for s in ["trial-0027", "2.log", "Stopped before verification",
+                                               "client.log", "2,7,14,15"])
+        else:
+            raise AssertionError("Replica failure was suppressed")
+        del fleet.fleet["2"]
+
         # A rejected create should surface the original error, even if a VM in
         # another zone happens to have the same name.
         run.reset_mock()

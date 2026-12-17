@@ -248,6 +248,24 @@ make -B -j{self.jobs}"""
             self.record()
         return active
 
+    def run_role(self, folder, role, command, timeout):
+        path = folder / (role + ".log")
+        try:
+            with path.open("w") as log:
+                if role == "client":
+                    with (folder / "client.json").open("w") as out:
+                        self.ssh(self.fleet[role], command, timeout=timeout, stdout=out, stderr=log)
+                else:
+                    self.ssh(self.fleet[role], command, timeout=timeout, stdout=log, stderr=log)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            # SSH redirects the actual benchmark error into the role log.
+            details = [f"Remote role {role} failed in {folder}"]
+            for source in dict.fromkeys([path, folder / "client.log"]):
+                if source.is_file():
+                    tail = source.read_text(errors="replace").strip().splitlines()[-2:]
+                    details.extend(f"{source.name}  {line[-500:]}" for line in tail)
+            raise RuntimeError("\n".join(details)) from exc
+
     def __call__(self, t, folder):
         roles = self.placement(t)
         save(folder/"hosts.json", {role: self.fleet[role] for role in roles})
@@ -278,12 +296,7 @@ make -B -j{self.jobs}"""
             cmd = (f"set -eu; cd {self.repo_dir}; umask 077; "
                    f"tar xzf build/gcp/{role}.tgz -C build/gcp; rm build/gcp/{role}.tgz; "
                    f"exec python3 scripts/remote.py {role} {start} {kills.get(role,0)} {limit}")
-            with (folder/(role+".log")).open("w") as log:
-                if role == "client":
-                    with (folder/"client.json").open("w") as out:
-                        self.ssh(self.fleet[role], cmd, timeout=limit+60, stdout=out, stderr=log)
-                else:
-                    self.ssh(self.fleet[role], cmd, timeout=limit+60, stdout=log, stderr=log)
+            self.run_role(folder, role, cmd, limit + 60)
 
         # Start the coordinator last, after all listeners have launched. This
         # avoids treating slow SSH connections as replica failures.
