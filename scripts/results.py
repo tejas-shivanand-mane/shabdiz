@@ -114,7 +114,7 @@ def has_results(root):
     return (root / "manifest.json").is_file() or any(root.glob("*/*/manifest.json"))
 
 
-def comparison_key(manifest, t):
+def comparison_key(manifest, t, *, include_source=True):
     # Keep study axes (e.g. size, load, remote collection zone) in the same plot.
     controls = ("batch_size", "duration", "start", "end", "lead", "events", "hints", "catch_up",
                 "iths_rotate", "pbft_timeout_ms", "collect_after_seconds",
@@ -128,7 +128,8 @@ def comparison_key(manifest, t):
         zones = zones[:1]
     if len(set(clients)) == 1:
         clients = clients[:1]
-    return json.dumps([manifest["revision"], manifest["source_sha256"], manifest["modified"],
+    source = [manifest["revision"], manifest["source_sha256"]] if include_source else []
+    return json.dumps([*source, manifest["modified"],
                        manifest.get("environment"), manifest.get("deltas"), zones, clients,
                        [t[k] for k in controls]], sort_keys=True)
 

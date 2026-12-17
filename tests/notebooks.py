@@ -416,15 +416,17 @@ def check_load_overview(analysis):
         with patch.dict(analysis, FORMATS=(), display=shown.append):
             summary = analysis["analyze"](root)
         assert len(shown) == 3
+        for figure in shown:
+            ax = figure.axes[0]
+            assert len(ax.lines) == 7
+            assert all(len(line.get_xdata()) == 6 for line in ax.lines)
+            assert len({line.get_color() for line in ax.lines}) == 7
+            labels = [text.get_text() for text in ax.get_legend().get_texts()]
+            assert sorted(labels) == sorted(f"{analysis['NAMES'][mode]} · n=16" for mode in modes)
         for figure in shown[:2]:
             ax = figure.axes[0]
             assert list(ax.get_xticks()) == expected
-            assert sum(len(line.get_xdata()) for line in ax.lines) == 42
-            assert len({line.get_color() for line in ax.lines}) == 7
-            assert len({line.get_marker() for line in ax.lines}) == 2
-            # Lines must stop at the build boundary, even in the overview.
-            assert all(not (min(line.get_xdata()) <= 300 < max(line.get_xdata()))
-                       for line in ax.lines if len(line.get_xdata()))
+            assert all(list(line.get_xdata()) == expected for line in ax.lines)
         assert len(summary) == 42
         assert len(pd.read_csv(out / "group-01/paired.csv")) == 24
         assert len(pd.read_csv(out / "group-02/paired.csv")) == 12
@@ -434,6 +436,16 @@ def check_load_overview(analysis):
             rows = saved[saved["mode"] == mode].sort_values("in_flight")
             assert list(rows.in_flight) == expected
             assert list(rows.revision) == ["a"*40]*4 + ["b"*40]*2
+        # A revision change alone allows a continuous line. Different machines
+        # or conflicting client layouts still require separate segments.
+        groups = analysis["result_groups"](root, "gcp", "load")
+        groups[1]["environment"] = {"machine": "other"}
+        segments = analysis["curve_segments"](saved, groups)
+        assert len(segments) == 14
+        assert all(g.in_flight.max() <= 300 or g.in_flight.min() >= 400 for g, _ in segments)
+        del groups[1]["environment"]
+        duplicate = saved.assign(in_flight=saved.in_flight.replace(400, 300))
+        assert len(analysis["curve_segments"](duplicate, groups)) == 14
         cli = analyze("load", "gcp", session=root, window=(0, 1), show=False)
         assert set(cli.in_flight) == set(expected)
         assert len(pd.read_csv(out / "window-0-1/summary.csv")) == 42

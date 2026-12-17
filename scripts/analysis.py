@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 
 from .experiments import ROOT
 from .records import verify, save
-from .results import has_results, result_groups
+from .results import comparison_key, has_results, result_groups
 from .studies import require
 
 NAMES = {"shabdiz": "Shabdiz", "shabdiz_off": "Shabdiz (pipeline off)", "iths": "IT-HS (Part One)",
@@ -152,11 +152,11 @@ def summarize(trials):
     return trials.groupby(groups, sort=False, dropna=False).agg(**stats).reset_index()
 
 
-def finish(fig, out, name, show, handles=None):
+def finish(fig, out, name, show):
     for ax in fig.axes:
         ax.grid(axis="y", color="0.88", linewidth=.65)
         ax.spines[["top","right"]].set_visible(False)
-        ax.legend(handles=handles, frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01,1))
+        ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01,1))
     for ext in ("png","pdf"):
         fig.savefig(out/(name+"."+ext), dpi=180, bbox_inches="tight")
     if show:
@@ -165,27 +165,34 @@ def finish(fig, out, name, show, handles=None):
     plt.close(fig)
 
 
-def curve_segments(summary):
-    """Use one color per series and never draw a line across comparison groups."""
-    if "comparison_group" not in summary:
-        return [(g, dict(label=name, marker="o")) for name, g in summary.groupby("series", sort=False)], None
+def curve_segments(summary, groups=None):
+    """Connect measured loads across revisions only when the experimental settings match."""
+    series = summary.groupby("series", sort=False)
+    if groups is None:
+        return [(rows, dict(label=name, marker="o")) for name, rows in series]
 
-    colors = {name: f"C{i % 10}" for i, name in enumerate(summary.series.unique())}
-    handles = [plt.Line2D([], [], color=color, label=name) for name, color in colors.items()]
+    # This affects the overview only. Aggregation and pairing still use the full key.
+    settings = {i: comparison_key(m, m["trials"][0], include_source=False)
+                for i, m in enumerate(groups, 1)}
     segments = []
-    markers = "os^DvP<X>h"
-    for i, group in summary.groupby("comparison_group"):
-        marker = markers[(i - 1) % len(markers)]
-        label = f"Group {i} · {group.revision.iloc[0][:8]}"
-        handles.append(plt.Line2D([], [], color="0.3", ls="", marker=marker, label=label))
-        for name, rows in group.groupby("series", sort=False):
-            segments.append((rows, dict(color=colors[name], marker=marker)))
-    return segments, handles
+    for i, (name, rows) in enumerate(series):
+        label = name
+        for _, points in rows.groupby(rows.comparison_group.map(settings), sort=False):
+            # Distinct layouts can have the same total load. Avoid a vertical
+            # line between two measurements at the same x coordinate.
+            if points.in_flight.duplicated().any():
+                parts = [g for _, g in points.groupby("comparison_group", sort=False)]
+            else:
+                parts = [points]
+            for part in parts:
+                segments.append((part, dict(label=label, color=f"C{i % 10}", marker="o")))
+                label = "_nolegend_"
+    return segments
 
 
-def curves(study, summary, out, show):
+def curves(study, summary, out, show, groups=None):
     x,xlabel = AXES[study]
-    segments, handles = curve_segments(summary)
+    segments = curve_segments(summary, groups)
     for metric,ylabel in METRICS.items():
         fig,ax = plt.subplots(figsize=(7,3.6))
         for g, style in segments:
@@ -199,7 +206,7 @@ def curves(study, summary, out, show):
             ax.set_xticks(sorted(summary[x].unique()), [f"{n:g}" for n in sorted(summary[x].unique())])
         if "replica_layout" in summary:
             ax.set_title(" / ".join(dict.fromkeys(summary.replica_layout.iloc[0].split(","))))
-        finish(fig,out,metric,show,handles)
+        finish(fig,out,metric,show)
     if study=="load":
         fig,ax = plt.subplots(figsize=(7,3.6))
         for g, style in segments:
@@ -209,7 +216,7 @@ def curves(study, summary, out, show):
                 ax.annotate(str(r.in_flight),(r.throughput_ops_sec,r.mean_latency_ms),
                             textcoords="offset points",xytext=(3,5),fontsize=7)
         ax.set(xlabel="Throughput (ACK/s)",ylabel="Mean ACK latency (ms)")
-        finish(fig,out,"throughput_vs_latency",show,handles)
+        finish(fig,out,"throughput_vs_latency",show)
 
 
 def timelines(study, trials, times, out, show, normalize):
@@ -297,8 +304,8 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
         result = result.sort_values(["mode", "replicas", "in_flight"], ignore_index=True)
         result.to_csv(out / "summary.csv", index=False)
         print("All verified loads ·", out)
-        print("Groups differ in build, deployment or settings. Compare gains within each group.")
-        curves(study, result, out, show)
+        print("See summary.csv for the code revision of each point. Paired gains use matching builds and settings.")
+        curves(study, result, out, show, groups)
         result = compact_summary(result.drop(columns="source_sha256"))
         result = result.assign(revision=result.revision.str[:8])
     return result
