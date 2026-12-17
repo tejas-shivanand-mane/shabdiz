@@ -9,10 +9,71 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <utility>
 
 namespace consensus::pbft
 {
 using Votes = std::map<uint32_t, Vote>;
+
+// Keep evicted decisions while a peer still needs them. A TLS peer can
+// advance only its own cursor. Silence cannot hold unlimited memory.
+class ReplayBuffer
+{
+    std::vector<uint64_t> next;
+    std::map<uint64_t, std::string> frames;
+    size_t const budget;
+    size_t bytes = 0;
+    uint64_t oldestNeeded = 1;
+
+    void pop()
+    {
+        bytes -= frames.begin()->second.size();
+        frames.erase(frames.begin());
+    }
+
+  public:
+    uint64_t evicted = 0;
+
+    ReplayBuffer(unsigned n, unsigned self, size_t limit = 64 * 1024 * 1024)
+        : next(n, 1), budget(limit)
+    {
+        next.at(self - 1) = UINT64_MAX;
+    }
+
+    void progress(unsigned sender, uint64_t s)
+    {
+        auto& cursor = next.at(sender - 1);
+        if (s <= cursor)
+            return;
+        auto previous = std::exchange(cursor, s);
+        if (previous != oldestNeeded)
+            return;
+        oldestNeeded = *std::min_element(next.begin(), next.end());
+        while (!frames.empty() && frames.begin()->first < oldestNeeded)
+            pop();
+    }
+
+    void retain(uint64_t s, Packet const& decision)
+    {
+        if (s < oldestNeeded)
+            return;
+        auto [it, inserted] = frames.emplace(s, encode(s, decision));
+        if (!inserted)
+            return;
+        bytes += it->second.size();
+        while (bytes > budget)
+        {
+            ++evicted;
+            pop();
+        }
+    }
+
+    std::string const* find(uint64_t s) const
+    {
+        auto it = frames.find(s);
+        return it == frames.end() ? nullptr : &it->second;
+    }
+};
 
 // A replica votes only on its next unexecuted sequence number. Its previous
 // decision is an implicit low watermark. This makes a view-change report
@@ -39,6 +100,9 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
     std::map<uint32_t, uint64_t> requested;
     std::map<uint32_t, Packet> changes;
     std::map<uint64_t, Packet> history;
+    ReplayBuffer replay;
+    uint32_t fetchPeer = 0;
+    uint64_t replayHits = 0, fetchMisses = 0;
     std::map<uint32_t, std::vector<Packet>> nextPackets;
     bool sentNewView = false;
     std::set<unsigned> suspected;
@@ -48,7 +112,7 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
         : owner(replica), keys(std::move(signingKeys)), self(replica.self),
           n(replica.config.count()), quorum(n - (n - 1) / 3),
           rotating(replica.config.protocol == "pbft_rotating"),
-          domain(keys.domain(replica.config.fingerprint, rotating)) {}
+          domain(keys.domain(replica.config.fingerprint, rotating)), replay(n, self) {}
 
     uint32_t leader(uint64_t v) const { return (v - 1) % n + 1; }
 
@@ -443,7 +507,10 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
         owner.commit(d.value);
         history.emplace(seq, d);
         if (history.size() > History)
+        {
+            replay.retain(history.begin()->first, history.begin()->second);
             history.erase(history.begin());
+        }
         // Bind the next sequence's initial primary to the decided value.
         // Replicas can learn the same value in different commit views.
         auto lastView = std::max(view, d.view);
@@ -482,9 +549,27 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
         // Throttle retries for one sequence, not the entire history.
         if (lastFetchedSeq != seq || now - lastFetch >= std::chrono::milliseconds(250))
         {
+            // Avoid n-1 copies of each signed batch during a long replay.
+            // A silent or dishonest source cannot prevent a broadcast retry.
+            bool retry = lastFetchedSeq == seq;
             lastFetchedSeq = seq;
             lastFetch = now;
-            send(packet(Fetch));
+            if (!retry && fetchPeer && highestSeen > seq)
+                send(packet(Fetch), fetchPeer);
+            else
+                send(packet(Fetch));
+        }
+    }
+
+    void
+    workloadFinished(uint64_t batches)
+    {
+        // Peers that reported results stop sending status updates. The
+        // client's count can trigger retrieval, never authorize execution.
+        if (seq <= batches && batches < UINT64_MAX)
+        {
+            highestSeen = std::max(highestSeen, batches + 1);
+            fetch();
         }
     }
 
@@ -496,8 +581,11 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
             return;
         if (p.kind == Status)
         {
+            replay.progress(sender, s);
             if (s > seq)
             {
+                if (s > highestSeen)
+                    fetchPeer = sender;
                 highestSeen = std::max(highestSeen, s);
                 fetch();
             }
@@ -505,15 +593,25 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
         }
         if (p.kind == Fetch)
         {
+            replay.progress(sender, s);
             auto i = history.find(s);
             if (i != history.end())
                 send(i->second, sender, s);
+            else if (auto frame = replay.find(s))
+            {
+                ++replayHits;
+                owner.network.send(sender, *frame);
+            }
+            else if (s < seq)
+                ++fetchMisses;
             return;
         }
         if (s < seq)
             return;
         if (s > seq)
         {
+            if (s > highestSeen)
+                fetchPeer = sender;
             highestSeen = std::max(highestSeen, s);
             // Peers can execute a batch a few messages apart. Replay bounded
             // next-slot traffic immediately after execution, in arrival order
@@ -542,6 +640,7 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
                 certificate(p, p.view, true))
             {
                 ++recoveredDecisions;
+                fetchPeer = sender;
                 execute(p);
             }
             break;

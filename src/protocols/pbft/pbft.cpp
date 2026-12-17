@@ -19,6 +19,14 @@ class PBFT final : public Protocol
     void unavailable(std::set<unsigned> const& missing) override { engine.suspect(missing); }
     void tick() override { engine.tick(); }
 
+    void workloadFinished(uint64_t batches) override
+    {
+        if (engine.seq <= batches)
+            std::cerr << "[PBFT_DRAIN] unix_ms=" << unixMs() << " next=" << engine.seq
+                      << " target=" << batches << " highest_seen=" << engine.highestSeen << '\n';
+        engine.workloadFinished(batches);
+    }
+
     void receive(unsigned from, Reader& frame) override
     {
         auto seq = frame.u64();
@@ -30,7 +38,10 @@ class PBFT final : public Protocol
     {
         std::cerr << ("[PBFT] replica=" + std::to_string(engine.self) +
                       " new_views=" + std::to_string(engine.installedViews) +
-                      " recovered_decisions=" + std::to_string(engine.recoveredDecisions) + "\n");
+                      " recovered_decisions=" + std::to_string(engine.recoveredDecisions) +
+                      " replay_hits=" + std::to_string(engine.replayHits) +
+                      " replay_evictions=" + std::to_string(engine.replay.evicted) +
+                      " fetch_misses=" + std::to_string(engine.fetchMisses) + "\n");
     }
 };
 }

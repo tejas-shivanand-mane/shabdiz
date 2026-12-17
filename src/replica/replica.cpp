@@ -113,6 +113,7 @@ Replica::receive(unsigned from, Tag tag, Reader& frame)
         // queued behind a slower one. All complete groups already have ACKs.
         if (config.clients() > 1)
             ingress.window.closeTail(*sent / config.batchSize);
+        protocol->workloadFinished(*sent / config.batchSize);
     }
     else if (from == 0 && tag == Tag::Stop)
     {

@@ -445,14 +445,27 @@ the study options or use the CLI. For a short local failover test, run
 python3 scripts/local.py --protocol pbft_fixed --pbft-timeout-ms 200 --crash 1@4
 ```
 
-Keep the timeout above normal consensus and handoff times. Each replica
-retains the last 1,000 decisions and commit certificates in memory. A
-lagging replica can request and verify missing decisions in order.
-A successful fetch unlocks the next one immediately. The 250 ms retry
-limit applies to duplicate requests for the same sequence. This
-does not support a restart from disk. Replica logs report `new_views` and
-`recovered_decisions` at shutdown. The client records `pbft_timeout_ms` in
-the trial result for both PBFT modes.
+Keep the timeout above normal consensus and handoff times. The client
+records `pbft_timeout_ms` in the trial result for both PBFT modes.
+
+Each PBFT replica retains the latest 1,000 decisions and their commit
+certificates in memory. If a peer falls further behind, the replica also
+keeps up to 64 MiB of older encoded decisions. Each authenticated peer's
+status or fetch request identifies its next needed sequence. Once every
+peer advances past a decision, the replica frees that extra copy. A
+silent peer can keep the buffer full. The oldest entries are evicted
+first, so a gap beyond all peers' retained history still requires a
+new run. There is no recovery from disk.
+
+For a known gap the replica first asks one peer, then broadcasts a retry
+after 250 ms if needed. Each verified decision immediately unlocks the
+next fetch. The client's final write count also triggers retrieval if
+peers have stopped advertising progress. Execution still requires a
+valid commit certificate for the exact sequence and batch. At shutdown,
+`recovered_decisions` counts decisions accepted by the receiver. On the
+serving side, `replay_hits` counts replies from the extra buffer,
+`replay_evictions` counts removals due to its size limit, and
+`fetch_misses` counts requests for decisions already discarded.
 
 ## Forget-IT
 

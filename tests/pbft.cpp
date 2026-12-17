@@ -264,6 +264,70 @@ void replayGap()
         assert(c.state(i).history.at(14).proof.size() == 5);
 }
 
+// Reproduce the 1,139-decision gap seen at n=16, load=400. The first
+// 139 decisions are already outside the normal history on every peer.
+void replayBeyondHistory()
+{
+    Cluster c(4, false, 23);
+    c.stopped = {4};
+    c.supply(1139);
+    c.drain();
+    auto& donor = c.state(1);
+    auto& behind = c.state(4);
+    assert(donor.seq == 1140 && donor.history.begin()->first == 140);
+    assert(donor.replay.find(1) && donor.replay.find(139) && !donor.replay.find(140));
+
+    // Archived decisions still require a full, valid commit certificate.
+    Reader r(*donor.replay.find(1));
+    assert(r.u8() == unsigned(Tag::Consensus) && r.u64() == 1);
+    auto bad = decode(r, 4);
+    bad.proof.front().signature[0] ^= 1;
+    behind.receive(1, 1, bad);
+    assert(behind.seq == 1 && !behind.recoveredDecisions);
+
+    c.stopped.clear();
+    behind.receive(1, donor.seq, donor.packet(Status));
+    assert(c.events.size() == 1 && c.events.front().to == 1);
+    c.events.clear(); // lose the first request to the preferred peer
+    FakeClock::t += 250ms;
+    behind.tick();
+    c.drain();
+    assert(behind.seq == 1140 && behind.recoveredDecisions == 1139);
+    assert(donor.replayHits && !donor.fetchMisses);
+    for (unsigned id : {2, 3, 4})
+        donor.receive(id, 1140, c.state(id).packet(Status));
+    assert(!donor.replay.find(139) && donor.replay.evicted == 0);
+
+    // The last batch can be missed after the donors stop advertising.
+    c.stopped = {4};
+    c.supply(1140);
+    c.drain();
+    c.stopped.clear();
+    behind.workloadFinished(1140);
+    assert(behind.seq == 1140);
+    c.drain();
+    assert(behind.seq == 1141 && behind.recoveredDecisions == 1140);
+}
+
+void boundedReplay()
+{
+    Cluster c(4, false, 24);
+    c.supply(2);
+    c.finish(2);
+    auto& history = c.state(1).history;
+    ReplayBuffer buffer(4, 1, encode(2, history.at(2)).size());
+    buffer.retain(1, history.at(1));
+    buffer.retain(2, history.at(2));
+    assert(!buffer.find(1) && buffer.find(2) && buffer.evicted == 1);
+    buffer.progress(2, 3);
+    buffer.progress(3, 3);
+    buffer.progress(2, 1); // stale progress cannot pin old decisions
+    buffer.progress(4, 2);
+    assert(buffer.find(2));
+    buffer.progress(4, 3);
+    assert(!buffer.find(2) && buffer.evicted == 1);
+}
+
 void skipFailed(bool rotating)
 {
     Cluster c(7, rotating, 76);
@@ -291,6 +355,8 @@ void skipFailed(bool rotating)
 int main()
 {
     replayGap();
+    replayBeyondHistory();
+    boundedReplay();
     for (bool rotating : {false, true})
     {
         for (unsigned n : {4, 7, 8, 49})

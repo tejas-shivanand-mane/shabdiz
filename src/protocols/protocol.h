@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <string>
@@ -13,6 +14,7 @@ struct Protocol
     virtual ~Protocol() = default;
     virtual void start() {}
     virtual void inputAvailable() = 0;
+    virtual void workloadFinished(uint64_t) {}
     virtual void receive(unsigned from, Reader& message) = 0;
     virtual void unavailable(std::set<unsigned> const&) {}
     virtual void tick() = 0;

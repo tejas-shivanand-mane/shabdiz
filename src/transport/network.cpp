@@ -236,7 +236,8 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
         if (!id)
             throw std::runtime_error("Connection to peer " + std::to_string(id) +
                                      " ended: " + ec.message());
-        std::cerr << "Replica " << id << " disconnected: " << ec.message() << '\n';
+        std::cerr << "Replica " << id << " disconnected: " << ec.message()
+                  << " unix_ms=" << unixMs() << '\n';
         if (net.active)
             net.notifyMissing();
         if (expected && net.self)
