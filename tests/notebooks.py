@@ -89,10 +89,17 @@ def check_gcp_source(state):
     original = Path.cwd()
     try:
         os.chdir(ROOT)
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(state, RESULTS=tmp), \
-                patch("subprocess.run", side_effect=OSError("offline")) as fetch, \
-                patch("subprocess.Popen", side_effect=AssertionError("Unexpected subprocess")), \
-                redirect_stdout(StringIO()):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(state, RESULTS=tmp),
+            patch("shutil.which", return_value="gcloud"),
+            patch("subprocess.run", side_effect=OSError("offline")) as fetch,
+            patch("subprocess.Popen", side_effect=AssertionError("Unexpected subprocess")),
+            redirect_stdout(StringIO()),
+        ):
+            previous = Path(tmp) / "gcp" / state["STUDY"] / "manifest.json"
+            previous.parent.mkdir(parents=True)
+            previous.write_text("previous run")
             try:
                 state["run_study"](state["trials"])
             except OSError as exc:
@@ -100,12 +107,55 @@ def check_gcp_source(state):
             else:
                 raise AssertionError("A GCP run continued after a failed fetch")
             fetch.assert_called_once()
+            assert previous.read_text() == "previous run"
             args = fetch.call_args.args[0]
             assert args[:2] == ["git", "clone"] and state["REPO_URL"] in args
             assert args[args.index("--branch") + 1] == "main"
             assert fetch.call_args.kwargs["check"]
     finally:
         os.chdir(original)
+
+
+def check_results(state, analysis):
+    """Exercise the actual folder setup twice without launching any roles."""
+    platform, study = state["PLATFORM"], state["STUDY"]
+    assert analysis["root"] == Path.cwd() / "results" / platform / study
+
+    def archive(path):
+        path.write_bytes(b"fresh source")
+        return "test", "hash"
+
+    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+        base = Path(tmp).resolve()
+        expected = base / platform / study
+        other = "gcp" if platform == "local" else "local"
+        keep = [base / other / study / "keep", base / platform / "another_study" / "keep"]
+        for path in keep:
+            path.parent.mkdir(parents=True)
+            path.touch()
+        source = base / "checkout"
+        (source / "src").mkdir(parents=True)
+        (source / "Makefile").touch()
+        (source / "src/main.cpp").touch()
+        with patch.dict(state, RESULTS=base, archive_main=archive):
+            for count in (2, 1):
+                trials = state["trials"][:count]
+                if platform == "local":
+                    root, _ = state["new_session"](source, trials)
+                else:
+                    root = state["new_session"](trials)
+                    assert (root / "source.tar.gz").read_bytes() == b"fresh source"
+                assert root == expected
+                manifest = json.loads((root / "manifest.json").read_text())
+                assert len(manifest["trials"]) == len(trials)
+                if count == 2:
+                    (root / ".old").touch()
+                    for name in ("analysis", "trial-0002", "20260101-000000-000000"):
+                        (root / name).mkdir()
+                        (root / name / "old.csv").touch()
+        files = {"manifest.json", "source.tar.gz"} if platform == "gcp" else {"manifest.json"}
+        assert {p.name for p in expected.iterdir()} == files
+        assert all(p.exists() for p in keep)
 
 
 def check_pipeline_math(trials, analysis):
@@ -156,6 +206,7 @@ def check(platform, studies):
         analysis = offline(report)
         assert (analysis["STUDY"], analysis["PLATFORM"]) == (study, platform)
         assert analysis["summary"] is None  # The temporary directory has no sessions.
+        check_results(state, analysis)
         if platform == "local":
             check_local_study(study, state, analysis)
     print(f"Verified {label} notebooks, {len(studies)} studies and {count} planned trials")

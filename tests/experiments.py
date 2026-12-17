@@ -7,7 +7,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.analysis import analyze
-from scripts.experiments import run
+from scripts.experiments import reset_results, run
 from scripts.studies import GCP, LOCAL, plan
 
 
@@ -42,9 +42,20 @@ def plans():
 
 def process_checks():
     with tempfile.TemporaryDirectory() as tmp:
+        results = Path(tmp).resolve()
+        previous = results/"local/failure/analysis/old.csv"
+        previous.parent.mkdir(parents=True)
+        previous.touch()
+        run("failure",results=tmp,execute=False)
+        assert previous.is_file()
+        (results/"local/link").symlink_to(previous.parent, target_is_directory=True)
+        expect_rejection(lambda:reset_results(tmp,"local","link"))
+        expect_rejection(lambda:reset_results(tmp,"local","../local"))
+        assert previous.is_file()
         path = run("failure",execute=True,results=tmp,protocols=["iths","shabdiz"],
                    sizes=[4],crashes=[(1,1)],duration=4,iths_delta_ms=20,loads=[(2,2,75)])
-        summary = analyze("failure",session=path,show=False)
+        assert path == results/"local/failure" and not previous.exists()
+        summary = analyze("failure",results=tmp,show=False)
         assert (summary.post_crash_ops_sec>0).all()
         assert (path/"analysis/post_crash.csv").exists() and (path/"analysis/paired.csv").exists()
         folder = path/"trial-0001"
@@ -56,6 +67,7 @@ def process_checks():
         expect_rejection(lambda:analyze("failure",session=path,show=False))
         path = run("reads",execute=True,results=tmp,protocols=["shabdiz"],ratios=[40,100],
                    loads=[(2,2,75)],duration=3, start=0, end=2)
+        assert path == results/"local/reads" and log.is_file()
         result = json.loads((path/"trial-0002/verified.json").read_text())
         assert result["executed_ops"]==0 and result["reads_acked_total"]>0
         assert len(analyze("reads",session=path,window=(1,3),show=False))==2

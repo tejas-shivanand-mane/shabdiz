@@ -21,9 +21,8 @@ FACTORS = ["replicas", "active_clients", "threads_per_client", "in_flight", "del
 
 
 def latest(study, platform, results=None):
-    base = Path(results or ROOT/"results").expanduser()/platform/study
-    sessions = sorted(p.parent for p in base.glob("*/manifest.json"))
-    return sessions[-1] if sessions else None
+    root = Path(results or ROOT/"results").expanduser().resolve()/platform/study
+    return root if (root/"manifest.json").is_file() else None
 
 
 def read(path):

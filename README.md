@@ -48,10 +48,10 @@ apply only to that study.
 * In a run notebook, **Experiment loop** follows the imports. The same
   cell builds the trial list, starts the processes, verifies the logs and
   saves the results. The GCP cell includes the supervisor sent to each VM.
-* In a postprocessing notebook, set `SESSION` to a saved timestamp folder.
-  Edit **Plot labels and figures** just below the imports. You can regenerate
-  plots offline with only the notebook and that folder. The raw files stay
-  unchanged.
+* In a postprocessing notebook, leave `SESSION=None` to read the matching
+  experiment folder. Edit **Plot labels and figures** just below the imports.
+  You can regenerate plots offline with only the notebook and that folder.
+  The raw files stay unchanged.
 
 Previews run offline. Actual trials use the C++ benchmark and OpenSSL.
 
@@ -143,12 +143,21 @@ for each pair.
 
 ### Data and figures
 
-Results live under `results/<platform>/<study>/<timestamp>/`. Archive that
-whole folder. It contains a versioned manifest, revision and source hash,
-per-trial configs, plans, raw logs and verified JSON. GCP also records the
-resolved image, host placements, build logs and source archive.
-Set `SESSION` in the matching analysis notebook to the timestamp folder.
-The default selects the newest session. Incomplete sessions raise an error.
+Each study has one folder under `results/<platform>/<study>/`. For example,
+the two failure studies use `results/local/failure/` and `results/gcp/failure/`.
+**Rerunning a study clears its entire folder before the first trial**,
+including old timestamped runs, logs, plots and any other files in it.
+Copy the folder elsewhere first to keep a run. Previews and postprocessing
+do not clear results. Run only one copy of a study at a time.
+
+The folder contains `manifest.json` with the UTC creation time, revision,
+source hash and trial plan. Each `trial-0001/`, `trial-0002/`, etc. holds
+one trial's configuration, raw logs and verified JSON. GCP also records
+the resolved image, host placements, build logs and source archive.
+
+Both postprocessing notebooks read the study folder directly. To analyze
+an archived run, including an older timestamped run, set `SESSION` to the
+folder containing its `manifest.json`. Incomplete runs raise an error.
 Use `WINDOW=(start,end)` to recompute client metrics with a different
 half-open measurement window and `TIMELINE=True` for per-second plots.
 Change `FIGSIZE`, `DPI` and `FORMATS` at the top of the cell to control figure

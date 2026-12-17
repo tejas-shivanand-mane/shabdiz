@@ -1,14 +1,17 @@
-"""One immutable session directory per run. Cloud access is opt-in."""
+"""One replaceable results directory per platform and study. Cloud access is opt-in."""
 from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 
 from .records import check, save
-from .studies import config, plan
+from .studies import config, plan, require
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -58,29 +61,50 @@ def local_source():
     return revision, bool(dirty), h.hexdigest()
 
 
+def results_folder(results, platform, study):
+    require(platform in ("local", "gcp") and re.fullmatch(r"[a-z][a-z0-9_]*", study),
+            "Invalid results path")
+    root = Path(results).expanduser().resolve() / platform / study
+    if root.parent.is_symlink() or root.is_symlink() or root.is_mount():
+        raise ValueError(f"Cannot clear a linked or mounted results directory: {root}")
+    return root
+
+
+def reset_results(results, platform, study):
+    """Clear only this experiment's output before the first trial."""
+    root = results_folder(results, platform, study)
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True)
+    print("Results", root, flush=True)
+    return root
+
+
 def run(study, platform="local", *, execute=False, cloud=None, results=None, jobs=4, **options):
     if type(execute) is not bool:
         raise TypeError("Set execute to True or False")
     trials = plan(study, platform, **options)
     if not execute:
         return preview(trials)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-    root = Path(results or ROOT/"results").expanduser().resolve()/platform/study/stamp
-    root.mkdir(parents=True)
-    print("Session", root, flush=True)
+    results = results or ROOT/"results"
     if platform == "local":
         from contextlib import nullcontext
+        subprocess.run(["make",f"-j{jobs}"], cwd=ROOT, check=True)
         revision, modified, source_hash = local_source()
+        root = reset_results(results, platform, study)
         runner = nullcontext(local_trial)
     else:
         from .cloud import Fleet, archive_main
-        runner = Fleet(root, **(cloud or {}))
-        revision, source_hash = archive_main(root/"source.tar.gz")
+        runner = Fleet(results_folder(results, platform, study), **(cloud or {}))
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp)/"source.tar.gz"
+            revision, source_hash = archive_main(archive)
+            root = reset_results(results, platform, study)
+            shutil.move(archive, root/"source.tar.gz")
         modified = False
     save(root/"manifest.json", dict(study=study, platform=platform, trials=trials,
-        revision=revision, modified=modified, source_sha256=source_hash, benchmark_version=9))
-    if platform == "local":
-        subprocess.run(["make",f"-j{jobs}"], cwd=ROOT, check=True)
+        created_utc=datetime.now(timezone.utc).isoformat(), revision=revision,
+        modified=modified, source_sha256=source_hash, benchmark_version=9))
     with runner as launch:
         for t in trials:
             folder = root/f"trial-{t['trial']:04d}"
