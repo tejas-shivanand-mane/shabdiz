@@ -27,9 +27,29 @@ def entries(text, tag):
         yield {k: int(v) if v.isdigit() else v for k, v in re.findall(r"(\w+)=([^\s]+)", line)}
 
 
+def verify_proposals(r, t):
+    # Earlier version 9 runs used two active groups and did not count empty proposals.
+    if "input_window_batches" not in t:
+        require("input_window_batches" not in r, "Missing input window in plan")
+        r["input_window_batches"] = 2
+        return
+    require(r.get("input_window_batches") == t["input_window_batches"], "Input window differs from plan")
+    total, real, empty = (r[k] for k in ("proposals", "real_proposals", "empty_proposals"))
+    require(all(type(v) is int and v >= 0 for v in (total, real, empty)) and real + empty == total,
+            "Inconsistent proposal counts")
+    for key, count in (("empty_proposal_pct", empty), ("pipeline_utilization_pct", real)):
+        value = r[key]
+        if total:
+            require(type(value) in (int, float) and abs(value - 100 * count / total) < 1e-6,
+                    f"Inconsistent {key}")
+        else:
+            require(value is None, f"Expected null {key} with no proposals")
+
+
 def verify(folder, t):
     records = {}
     r = json.loads((folder / "client.json").read_text())
+    verify_proposals(r, t)
     expected = {i for i in range(1, t["replicas"] + 1)} - {i for _, i in t["events"]}
     ids = ",".join(map(str, sorted(expected)))
     shared = ("protocol", "replicas", "in_flight", "active_clients", "client_threads",

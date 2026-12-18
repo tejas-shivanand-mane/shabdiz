@@ -98,7 +98,12 @@ Client::receive(unsigned from, Tag tag, Reader& frame)
             digest != history)
             throw std::runtime_error("Request, execution or history mismatch at replica " +
                                      std::to_string(from));
-        proposals += frame.u64();
+        auto total = frame.u64();
+        auto empty = frame.u64();
+        if (empty > total)
+            throw std::runtime_error("Invalid empty proposal count");
+        proposals += total;
+        emptyProposals += empty;
         early += frame.u64();
         delay.frames += frame.u64();
         delay.totalNs += frame.u64();
@@ -121,6 +126,11 @@ Client::tick()
 void
 Client::report() const
 {
+    // Count proposals at their sender, including retries and final drain blocks.
+    auto real = proposals - emptyProposals;
+    auto percent = [this](uint64_t count) {
+        return proposals ? std::to_string(100.0 * count / proposals) : std::string("null");
+    };
     auto pipeline = config.protocol != "shabdiz" ? "null" : config.pipeline ? "true" : "false";
     auto catchUp = config.protocol != "shabdiz" ? "null" : config.catchUp ? "true" : "false";
     auto pbftTimeout = config.pbft() ? std::to_string(config.pbftTimeoutMs) : "null";
@@ -154,6 +164,7 @@ Client::report() const
               << ",\"mean_injected_us\":" << (delay.frames ? delay.totalNs / (1000.0 * delay.frames) : 0)
               << ",\"replicas\":" << config.count()
               << ",\"batch_size\":" << config.batchSize
+              << ",\"input_window_batches\":" << config.inputWindowBatches
               << ",\"in_flight\":" << config.inFlight
               << ",\"client_threads\":" << config.clientThreads
               << ",\"in_flight_per_thread\":" << config.inFlight / config.clientThreads
@@ -168,6 +179,10 @@ Client::report() const
               << ",\"mean_latency_ms\":" << trial.meanMs()
               << ",\"executed_batches\":" << trial.writesApplied() / config.batchSize
               << ",\"proposals\":" << proposals
+              << ",\"real_proposals\":" << real
+              << ",\"empty_proposals\":" << emptyProposals
+              << ",\"empty_proposal_pct\":" << percent(emptyProposals)
+              << ",\"pipeline_utilization_pct\":" << percent(real)
               << ",\"early_proposal_pct\":" << (proposals ? 100.0 * early / proposals : 0.0)
               << ",\"verified_ids\":\"" << verified << "\""
               << ",\"verified_replicas\":" << results.size() << "}\n";

@@ -47,6 +47,8 @@ jupyter lab
 | Google Cloud | Client load, single- and two-region scaling, crashes, reads, collection, memory | [RunGCP.ipynb](RunGCP.ipynb) | [PostProcessGCP.ipynb](PostProcessGCP.ipynb) |
 
 Each experiment is one self-contained cell. Review `OPTIONS` and run that cell.
+Every protocol defaults to `input_window_batches=8` per replica. The client
+load independently sets the number of outstanding requests.
 To reproduce the **pipelining comparison**, run section 5 of `RunLocal.ipynb`.
 It compares pipelining on and off with 0, 5, and 10 ms of added one-way delay
 between replicas.
@@ -61,7 +63,7 @@ Preview the plan before setting `EXECUTE=True`, which creates billable VMs.
 ## Results
 
 Results are grouped by study, protocol and workload. For example, a client
-load run can write to `results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/repeat-01/`.
+load run can write to `results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c_iw8/repeat-01/`.
 
 **Rerunning a combination replaces its previous repetitions.** To resume
 a GCP experiment, keep the same `OPTIONS`, set `RESUME=True` and preview

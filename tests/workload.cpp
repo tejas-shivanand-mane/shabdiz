@@ -10,7 +10,7 @@ using namespace workload;
 int
 main()
 {
-    ClientOpWindow window(2);
+    ClientOpWindow window(2, 2);
     TransactionBatch batch;
     auto submit = [&](unsigned id) {
         std::string txn = std::to_string(id) + ":UPDATE user1 val" +
@@ -47,7 +47,17 @@ main()
     assert(window.finish(1).size() == 2);
     assert(!window.take(batch));
 
-    ClientOpWindow fallback(2);
+    // A ninth buffered group becomes eligible only when the first executes.
+    ClientOpWindow wide(1, 8, 1);
+    for (unsigned i = 0; i < 9; ++i)
+        assert(wide.insert({i, "UPDATE k v", 10, "c"}, {}, false) == Admission::Ready);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(wide.take(batch) && batch.transactions.front().txnId == i);
+    assert(!wide.take(batch));
+    wide.finish(0);
+    assert(wide.take(batch) && batch.transactions.front().txnId == 8);
+
+    ClientOpWindow fallback(2, 2);
     assert(fallback.insert({0, "UPDATE k v", 10, "c"}, {1, {}}, false) == Admission::Buffered);
     assert(!fallback.subscribe(0, {1, {}}));
     auto outstanding = fallback.finish(0);

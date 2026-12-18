@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -248,6 +249,12 @@ def check_size_sweep(state, analysis):
     assert [t["in_flight"] for t in separate[:4]] == [400, 300, 100, 400]
     if study == "size_two_regions":
         assert trials[0]["replica_zones"] == (["us-east1-b", "europe-west3-c"] * 25)[:49]
+        sweep = dict(protocols=["shabdiz", "forget_it", "tetrabft"], protocol_loads={},
+                     loads=[(2, 2, 75), (2, 2, 100), (2, 2, 150), (2, 2, 200)])
+        matched = state["plan"]({**state["OPTIONS"], **sweep})
+        assert matched == plan(study, "gcp", **sweep) and len(matched) == 60
+        assert all(t["input_window_batches"] == 8 for t in matched)
+        assert len(set(map(case_path, matched))) == 60
 
     for cls in (state["Fleet"], Fleet):
         with tempfile.TemporaryDirectory() as tmp, patch("shutil.which", return_value="gcloud"), \
@@ -461,7 +468,9 @@ def check_load_overview(analysis):
                      warmup_seconds=0, seconds=2, cooldown_seconds=0, acked_ops=2*rate,
                      executed_ops=2*rate, executed_batches=2*rate//100, client_frames_per_replica=2*rate,
                      reads_acked_total=0, partial_ops=0, client_start_ms=1, start_skew_ms=0,
-                     proposals=1, throughput_ops_sec=rate, mean_latency_ms=1))
+                     input_window_batches=t["input_window_batches"], proposals=2*rate//100,
+                     real_proposals=2*rate//100, empty_proposals=0, empty_proposal_pct=0,
+                     pipeline_utilization_pct=100, throughput_ops_sec=rate, mean_latency_ms=1))
                 (folder / "client.log").write_text("".join(
                     f"[CLIENT_START] index={i} unix_ms=1\n" +
                     "".join(f"[CLIENT_SEC] index={i} sec={s} requests={rate//n} latency_sum_us={1000*rate//n}\n"
@@ -536,6 +545,32 @@ def check_load_overview(analysis):
         assert len(summary) == 41 and "comparison_group" not in summary
         assert len(shown[0].axes[0].lines) == 7
         assert len(pd.read_csv(out / "paired.csv")) == 35
+        # A saved two-batch case from before the counters were introduced must
+        # remain readable and cannot contribute to a new eight-batch curve.
+        case = next((root/"shabdiz").glob("n16_load100*_iw8"))
+        legacy = case.with_name(case.name.removesuffix("_iw8"))
+        shutil.copytree(case, legacy)
+        manifest = json.loads((legacy/"manifest.json").read_text())
+        old = manifest["trials"][0]
+        del old["input_window_batches"]
+        save(legacy/"manifest.json", manifest)
+        save(legacy/"repeat-01/plan.json", old)
+        client = legacy/"repeat-01/client.json"
+        raw = json.loads(client.read_text())
+        for key in ("input_window_batches", "real_proposals", "empty_proposals",
+                    "empty_proposal_pct", "pipeline_utilization_pct"):
+            del raw[key]
+        save(client, raw)
+        shown.clear()
+        with patch.dict(analysis, FORMATS=(), display=shown.append, PROTOCOLS=["shabdiz"], PLOT_UTILIZATION=True):
+            mixed = analysis["analyze"](root)
+        assert set(mixed.input_window_batches) == {2, 8}
+        assert mixed[mixed.input_window_batches == 2].real_proposals.isna().all()
+        assert mixed[mixed.input_window_batches == 8].pipeline_utilization_pct.eq(100).all()
+        assert sorted(len(line.get_xdata()) for line in shown[0].axes[0].lines) == [1, 6]
+        assert len(shown) == 4 and len(shown[2].axes[0].lines) == 1
+        assert list(shown[2].axes[0].lines[0].get_ydata()) == [100] * 6
+        assert len(pd.read_csv(out/"group-01/paired.csv")) == 35
 
 
 def check_pipeline_math(trials, analysis):
@@ -574,6 +609,15 @@ def check_plot_protocols(analysis, trials):
     import pandas as pd
 
     assert set(analysis["PROTOCOLS"]) == set(analysis["NAMES"])
+    counts = dict(input_window_batches=8, proposals=4, empty_proposals=3, real_proposals=1,
+                  empty_proposal_pct=75, pipeline_utilization_pct=25)
+    analysis["verify_proposals"](counts, trials[0])
+    for mismatch in (dict(empty_proposals=1), dict(input_window_batches=2), dict(pipeline_utilization_pct=50)):
+        try:
+            analysis["verify_proposals"]({**counts, **mismatch}, trials[0])
+        except ValueError:
+            continue
+        raise AssertionError("Invalid proposal diagnostic accepted")
     data = pd.DataFrame(trials)
     with patch.dict(analysis, PROTOCOLS=[]):
         assert analysis["plot_rows"](data).empty
@@ -603,6 +647,16 @@ def check(platform, studies):
         state = offline(run.replace("EXECUTE = True", "EXECUTE = False", 1))
         expected = plan(study, platform)
         assert state["trials"] == expected, study
+        assert all(t["input_window_batches"] == 8 for t in expected)
+        assert state["plan"](dict(state["OPTIONS"], input_window_batches=2)) == plan(
+            study, platform, input_window_batches=2)
+        for invalid in (0, -1, 1.5, True, 1000001):
+            try:
+                state["plan"](dict(state["OPTIONS"], input_window_batches=invalid))
+            except ValueError as exc:
+                assert "input_window_batches" in str(exc)
+            else:
+                raise AssertionError("Invalid replica input window accepted")
         assert len(state["result"]) == len(expected)
         count += len(expected)
         for trial in expected:

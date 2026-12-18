@@ -118,6 +118,7 @@ def main():
     parser.add_argument("--pipeline", choices=["on", "off"])
     parser.add_argument("--catch-up", choices=["on", "off"])
     parser.add_argument("--in-flight", type=int)
+    parser.add_argument("--input-window-batches", type=int, help="Active write batches per replica (default 8)")
     parser.add_argument("--crash", action="append", metavar="ID@SECOND", default=[],
                         help="Stop a local replica after a client second. Repeat up to f times.")
     args = parser.parse_args()
@@ -126,6 +127,7 @@ def main():
     ids = replica_ids(args.config)
     overrides = {"protocol": args.protocol, "pipeline": args.pipeline,
                  "catch_up": args.catch_up, "in_flight": args.in_flight,
+                 "input_window_batches": args.input_window_batches,
                  "skip_failed_leaders": args.skip_failed_leaders, "delta_ms": args.delta_ms,
                  "pbft_timeout_ms": args.pbft_timeout_ms}
     lines = []

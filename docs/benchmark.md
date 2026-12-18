@@ -22,7 +22,7 @@ The protocol paths and their limitations are described below.
 Use `n = 3f + 1` across protocols. The target failure model is crash-stop
 with a live client, connected survivors and gaps within retained history.
 All protocols use authenticated TLS channels. Hashes, compact value
-references, a single ACK source per worker, and the two-group input window
+references, a single ACK source per worker, and the replica input window
 are implementation choices. These trials cannot establish information-
 theoretic security, Byzantine client guarantees or restart safety.
 
@@ -162,6 +162,20 @@ Set `protocol_loads={}` to use a common load or sweep several common loads.
 Keep the total at least one batch and the batch divisible by the number
 of clients. Forget-IT requires n = 3f + 1.
 
+For a matched comparison across both regions, section 3 of `RunGCP.ipynb`
+includes this optional override. With the five default sizes and one
+repetition, previewing it should show 60 trials.
+
+```python
+OPTIONS.update(protocols=["shabdiz", "forget_it", "tetrabft"], protocol_loads={},
+               loads=[(2, 2, 75), (2, 2, 100), (2, 2, 150), (2, 2, 200)])
+```
+
+Keep `input_window_batches=8` for every protocol. With batches of 100,
+the clients can have three, four, six or eight batches outstanding.
+The replica window bounds how many consecutive write batches can be
+staged before execution frees space. It does not increase the client load.
+
 Each sweep builds one fleet at the largest size. It finishes every
 selected protocol, load and repetition before moving to the next smaller
 size. With 49 → 31 → 16 → 7 → 4, it deletes 18, 15, 9 and 3 replica VMs
@@ -204,11 +218,16 @@ OPTIONS.update(protocols=["pbft_fixed"], sizes=[16], loads=[(2, 2, 75)])
 ```
 
 With `zone="us-central1-c"`, the selected folder is
-`results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/`.
+`results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c_iw8/`.
 Here `2x2x75` means two client VMs, two threads per VM and 75 outstanding
 requests per thread. Preview with `EXECUTE=False` to see `new`, `replace`
 or `retry`. By default every selected combination runs. You can narrow
 the protocol and settings lists to choose exactly which cases to replace.
+
+The `_iw8` suffix records the replica input window. Reruns with another
+window use their own folder. Older version 9 folders without a suffix
+remain readable as two-batch runs. Their missing proposal diagnostics
+are left blank. Comparisons and curves keep different windows separate.
 
 To continue **any GCP study** after an interruption, leave `OPTIONS`
 unchanged and set `RESUME=True`. Preview with `EXECUTE=False` and then
@@ -577,9 +596,12 @@ leaders in replica ID order and allow overlapping rounds.
   idle timeouts. The paper proposes an empty value on entry when idle.
 
 Both retain recent rounds for late messages and limit lookahead to 64
-rounds. They use the same individual client requests and two-group input
-window as Shabdiz. This window can limit the number of real batches in
-TetraBFT’s chain even at high client concurrency.
+rounds. All protocols share the same individual client requests and
+configurable replica input window. With the previous two-batch limit,
+TetraBFT could need empty descendants even under high client concurrency.
+The default of eight allows a chain of four data blocks to form while
+additional batches wait for proposal. Empty descendants still permit
+progress when clients supply too few writes to fill the chain.
 
 ## Configure a trial
 
@@ -601,6 +623,7 @@ Connections fail at startup if the file contents differ.
 | `catch_up on` | Enable the paper’s Algorithm 2 for Shabdiz (default). Set `off` for Algorithm 1 alone. Independent of pipelining. |
 | `replica_delay_us 0` | Added one-way consensus delivery delay in whole microseconds, from 0 to 1,000,000. Omit for normal delivery. |
 | `batch_size 100` | Writes grouped by each replica. The serialized group must fit in 90,000 bytes. |
+| `input_window_batches 8` | Maximum active write batches per replica, from 1 to 1,000,000. Use `--input-window-batches 2` with `scripts/local.py` to reproduce the earlier limit. |
 | `in_flight 400` | Total window across all workers. Use at least one batch, up to 1,000,000 writes. |
 | `client_threads 2` | Worker count, from 1 to 256. The total window must divide evenly across these workers. |
 | `warmup_seconds 2` | Time to run before counting ACKs. Zero skips warmup. |
@@ -756,7 +779,7 @@ zero inter-request delay and a per-worker window. With two workers and
 1. Each worker sends one length-prefixed `requestId|transaction` frame per
    request to every replica over a separate TCP connection. A request ID
    identifies its ACK. A write ID determines its group and position.
-2. Each replica uses a two-group window to order writes by ID
+2. Each replica uses a configurable input window to order writes by ID
    across connections. Leaders propose complete serialized groups. Replicas
    apply the parsed writes to a string key/value map.
 3. Replica 1 returns individual 64-bit request IDs to the issuing sockets
@@ -783,6 +806,18 @@ of linearizable reads.
   Mean latency uses each request's own send and ACK timestamps. Per-second
   `[CLIENT_SEC]` logs also report latency percentiles. The aggregate uses
   unrounded samples.
+- `real_proposals` counts proposals carrying a write batch and
+  `empty_proposals` counts those without one. Their sum is `proposals`.
+  `pipeline_utilization_pct` and `empty_proposal_pct` give their respective
+  shares of all proposals. Both are null if no proposals were sent, as in
+  an all-read run. Utilization describes the fraction of proposals with
+  writes. It does not measure time spent busy or simultaneous proposals.
+  The counts include retries, warmup and drain, and cover only replicas
+  that returned a final report. Changing the ACK analysis window leaves
+  them unchanged. See `client.json` and `trials.csv` for each trial and
+  `summary.csv` for means and sample deviations over repetitions.
+  In the GCP load, size and read-fraction postprocessing cells, set
+  `PLOT_UTILIZATION=True` to graph the percentage of proposals with writes.
 - `early_proposal_pct` covers the whole trial, including warmup and drain.
   It counts Shabdiz fast proposals sent before the leader committed the
   parent locally. The other protocols report null for `pipeline` and `catch_up`.

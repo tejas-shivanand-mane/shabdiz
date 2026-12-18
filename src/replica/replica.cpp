@@ -91,6 +91,7 @@ Replica::reportIfFinished()
     result.u64(applied);
     result.string(executed ? history : digest(""));
     result.u64(proposals);
+    result.u64(emptyProposals);
     result.u64(early);
     auto delay = network.delayStats();
     result.u64(delay.frames);

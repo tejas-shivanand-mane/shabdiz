@@ -163,6 +163,7 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
                         s.data = std::move(*data);
                     s.hash = hash(current, parent, s.data);
                     ++node.proposals;
+                    node.emptyProposals += s.data.empty();
                     send(Proposal, current, s);
                     notify(current, s);
                 }

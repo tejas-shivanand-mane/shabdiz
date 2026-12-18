@@ -18,7 +18,7 @@ AXES = {"load":("in_flight","Outstanding requests"), "size":("replicas","Replica
         "size_two_regions":("replicas","Replicas"),
         "pipeline":("delay_ms","One-way replica delay (ms)"),
         "delay":("delay_ms","One-way replica delay (ms)"), "reads":("read_percent","Reads (%)")}
-FACTORS = ["replicas", "active_clients", "threads_per_client", "in_flight", "delay_ms", "read_percent",
+FACTORS = ["replicas", "input_window_batches", "active_clients", "threads_per_client", "in_flight", "delay_ms", "read_percent",
            "collection_rounds", "remote", "memory_scenario"]
 
 
@@ -116,6 +116,11 @@ def collect(root, manifest, window):
     if problems:
         raise ValueError(f"Incomplete session {root}. No trials were silently dropped.\n"+"\n".join(problems))
     trials = pd.DataFrame(rows)
+    # Keep numeric columns comparable even if one run has only nulls.
+    for key in ("delta_ms", "pbft_timeout_ms", "pipeline_utilization_pct",
+                "empty_proposal_pct", "early_proposal_pct"):
+        if key in trials:
+            trials[key] = pd.to_numeric(trials[key])
     for cols in ([*FACTORS,"mode","repeat"], ["trace","repeat"]):
         require(not trials.duplicated(cols).any(), "Ambiguous trial or plot labels. Separate load layouts.")
     return trials, pd.concat(times), (pd.concat(memory) if memory else None), (pd.concat(events) if events else None)
@@ -139,11 +144,13 @@ def paired(trials):
 
 
 def summarize(trials):
-    metrics = [*METRICS, "early_proposal_pct","post_crash_ops_sec","observed_rounds",
+    # Proposal diagnostics cover the whole trial, including warmup and drain.
+    metrics = [*METRICS, "proposals", "real_proposals", "empty_proposals",
+               "empty_proposal_pct", "pipeline_utilization_pct", "early_proposal_pct","post_crash_ops_sec","observed_rounds",
                "peak_rss_mib","peak_retained_ballots"]
     stats = {"repeats":("repeat","size")}
     for k in metrics:
-        if k in trials and trials[k].notna().any():
+        if k in trials and (k in ("pipeline_utilization_pct", "empty_proposal_pct") or trials[k].notna().any()):
             stats[k] = (k,"mean")
             stats[k+"_sd"] = (k,"std")
     groups = ["mode", "series", *FACTORS]
@@ -321,9 +328,15 @@ def combined_report(reports):
     combined["summary"] = summary.sort_values(["mode", "replicas", "in_flight", "read_percent"],
                                               ignore_index=True)
     trials = combined["trials"]
+    # Never join old two-batch results to a curve from a wider replica window.
+    mixed_windows = trials.input_window_batches.nunique() > 1
+    if mixed_windows:
+        for data, column in ((combined["summary"], "series"), (trials, "trace")):
+            data[column] += " · window=" + data.input_window_batches.astype(str) + " batches"
     duplicate = trials.duplicated(["trace", "repeat"], keep=False)
     if duplicate.any():
         trials.loc[duplicate, "trace"] += " · trial " + trials.loc[duplicate, "trial"].astype(str)
+    if mixed_windows or duplicate.any():
         labels = trials.set_index("trial").trace
         for data in combined.values():
             if "trace" in data:
@@ -385,6 +398,6 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
 
 
 def compact_summary(summary):
-    compact = ["mode","replicas","in_flight","repeats","throughput_ops_sec","mean_latency_ms"]
+    compact = ["mode","replicas","input_window_batches","in_flight","repeats","throughput_ops_sec","mean_latency_ms"]
     return summary[[k for k in summary if k in compact or (k not in ("series", "replica_layout") and
             (k not in FACTORS and summary[k].notna().any() or summary[k].nunique()>1))]]

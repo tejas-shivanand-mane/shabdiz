@@ -35,6 +35,9 @@ def case_path(t):
         if (len(set(zones)) > 1 and not t["remote"]) or t["client_zones"] != [zones[0]] * clients:
             layout = json.dumps([zones, t["client_zones"]])
             name += "_layout" + hashlib.sha256(layout.encode()).hexdigest()[:16]
+    # Keep the original unsuffixed folders readable without replacing them.
+    if "input_window_batches" in t:
+        name += f"_iw{t['input_window_batches']}"
     require(re.fullmatch(r"[a-z][a-z0-9_]*", mode) and re.fullmatch(r"[a-zA-Z0-9_-]+", name),
             "Invalid result folder name")
     return Path(mode) / name
@@ -164,7 +167,7 @@ def comparison_key(manifest, t, *, include_source=True):
     source = [manifest["revision"], manifest["source_sha256"]] if include_source else []
     return json.dumps([*source, manifest["modified"],
                        manifest.get("environment"), manifest.get("deltas"), zones, clients,
-                       [t[k] for k in controls]], sort_keys=True)
+                       t.get("input_window_batches"), [t[k] for k in controls]], sort_keys=True)
 
 
 def result_groups(root, platform, study):

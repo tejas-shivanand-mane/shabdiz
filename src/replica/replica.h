@@ -13,6 +13,7 @@ struct Replica : Network::Handler
     Network& network;
     uint64_t executed = 0;
     uint64_t proposals = 0;
+    uint64_t emptyProposals = 0;
     uint64_t early = 0;
 
     Replica(Config const& config, unsigned id, Network& network, std::string const& keyDir);

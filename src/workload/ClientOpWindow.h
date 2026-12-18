@@ -55,7 +55,7 @@ class ClientOpWindow
     };
     bool mStopped = false;
     uint64_t mLimit = UINT64_MAX;
-    size_t const mSize, mBufferGroups;
+    size_t const mSize, mActiveGroups, mBufferGroups;
     uint64_t mFirst = 0;
     std::map<uint64_t, Group> mGroups;
     std::set<uint64_t> mFinished;
@@ -63,10 +63,10 @@ class ClientOpWindow
     std::condition_variable mSpace;
 
   public:
-    // Extra mixed-client input can be buffered behind the two active
-    // groups so final READs are never blocked by a partial write group.
-    explicit ClientOpWindow(size_t size, size_t buffered = 2)
-        : mSize(size), mBufferGroups(buffered) {}
+    // Extra buffering lets final READs drain behind a partial write group.
+    // Only the active groups are eligible for proposals.
+    ClientOpWindow(size_t size, size_t active, size_t extra = 0)
+        : mSize(size), mActiveGroups(active), mBufferGroups(active + extra) {}
     // Unblock readers before the standalone server joins them on shutdown.
     void stop()
     {
@@ -132,7 +132,7 @@ class ClientOpWindow
     take(TransactionBatch& batch, std::chrono::steady_clock::time_point* filledAt = nullptr)
     {
         std::lock_guard lock(mMutex);
-        for (uint64_t index = mFirst; index - mFirst < 2; ++index)
+        for (uint64_t index = mFirst; index - mFirst < mActiveGroups; ++index)
         {
             if (mFinished.count(index))
                 continue;

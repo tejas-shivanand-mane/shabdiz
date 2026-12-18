@@ -20,6 +20,7 @@ struct Config
     unsigned deltaMs = 1000;
     unsigned pbftTimeoutMs = 2000;
     unsigned batchSize = 100;
+    unsigned inputWindowBatches = 8;
     unsigned inFlight = 400;
     unsigned clientThreads = 2;
     unsigned warmup = 2;

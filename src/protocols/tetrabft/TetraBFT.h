@@ -276,6 +276,7 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
         }
         round.proposal = std::move(b);
         ++node.proposals;
+        node.emptyProposals += round.proposal.data.empty();
         send(s.view ? Retry : Proposal, r, s.view, round.proposal);
     }
 

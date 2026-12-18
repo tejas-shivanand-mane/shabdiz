@@ -6,7 +6,7 @@
 #include <thread>
 
 // The experiment uses one TCP connection per worker per replica. Each
-// reader fills the original thread-safe two-group window and wakes consensus.
+// reader fills the shared write window and wakes consensus.
 class Ingress
 {
     using Stream = workload::ClientAckStream;

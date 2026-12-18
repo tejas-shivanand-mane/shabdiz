@@ -21,7 +21,7 @@ struct Node
 {
     unsigned self;
     Config config;
-    uint64_t proposals = 0, executed = 0, available = 0;
+    uint64_t proposals = 0, emptyProposals = 0, executed = 0, available = 0;
     struct Outbox
     {
         std::vector<std::string> frames;
@@ -39,11 +39,11 @@ struct Node
             protocol = std::make_unique<consensus::SimpleIT<Node, FakeClock>>(*this);
     }
 
-    // Stand in for the two-group window, with one number per real batch.
+    // Stand in for the configured input window, with one number per real batch.
     std::optional<std::string> input(uint64_t seq)
     {
         assert(seq > executed);
-        if (seq <= available && seq <= executed + 2)
+        if (seq <= available && seq <= executed + config.inputWindowBatches)
             return std::to_string(seq);
         return {};
     }

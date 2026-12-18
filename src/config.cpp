@@ -24,7 +24,8 @@ Config::load(std::string const& path)
     std::ostringstream contents;
     contents << file.rdbuf();
     Config config;
-    config.fingerprint = digest("bench-v9\n" + contents.str());
+    // Reject peers with the older result frame, even if the config omits defaults.
+    config.fingerprint = digest("bench-v9-proposal-counts\n" + contents.str());
     std::istringstream lines(contents.str());
     std::set<std::string> settings;
     std::set<std::pair<std::string, unsigned>> endpoints;
@@ -139,6 +140,8 @@ Config::load(std::string const& path)
             row >> config.windowLength;
         else if (key == "batch_size")
             row >> config.batchSize;
+        else if (key == "input_window_batches")
+            row >> config.inputWindowBatches;
         else if (key == "in_flight")
             row >> config.inFlight;
         else if (key == "client_threads")
@@ -162,6 +165,8 @@ Config::load(std::string const& path)
     if (config.count() < 4 || config.count() > 256 ||
         (config.protocol == "forget_it" && config.count() % 3 != 1))
         throw std::runtime_error("Use 4..256 replicas, with n=3f+1 for Forget-IT");
+    if (!config.inputWindowBatches || config.inputWindowBatches > 1000000)
+        throw std::runtime_error("Use 1..1000000 input_window_batches");
     if (!config.batchSize || config.inFlight < config.batchSize ||
         config.inFlight > 1000000 || !config.clientThreads || config.clientThreads > 256 ||
         config.inFlight % config.clientThreads)

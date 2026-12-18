@@ -18,7 +18,7 @@ class Client final : public Network::Handler
     void startIfReady();
     void finishIfVerified();
     Network::DelayStats delay;
-    uint64_t proposals = 0, early = 0;
+    uint64_t proposals = 0, emptyProposals = 0, early = 0;
     void report() const;
 
   public:

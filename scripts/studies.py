@@ -67,7 +67,7 @@ def settings(study, platform):
         raise ValueError("Choose local or gcp")
     slow = study.startswith("collection_") or study == "memory"
     defaults = dict(sizes=[10 if cloud else 4], protocols=["shabdiz"], loads=[ONE],
-                    duration=210 if cloud else 6, repeats=1, batch=100, delta_ms=1000,
+                    duration=210 if cloud else 6, repeats=1, batch=100, input_window_batches=8, delta_ms=1000,
                     iths_delta_ms=1000, iths_rotate=False, pbft_timeout_ms=2000,
                     catch_up=True, hints=True, start=150 if cloud and not slow else 0,
                     lead=45 if cloud and not slow else 0, zone=CENTRAL if cloud else "local")
@@ -101,6 +101,9 @@ def plan(study, platform, **overrides):
     allowed = set(cfg) | {"end", "client_zones", "replica_zones", "protocol_loads", "crashes"}
     require(not (overrides.keys() - allowed), f"Unknown settings {overrides.keys() - allowed}")
     cfg.update(overrides)
+    window_batches = cfg.get("input_window_batches", 8)
+    require(type(window_batches) is int and 1 <= window_batches <= 1000000,
+            "Use 1..1000000 input_window_batches")
     start, duration = cfg["start"], cfg["duration"]
     end = cfg.get("end", duration)
     require(all(type(v) is int and v > 0 for v in (cfg["repeats"], cfg["batch"], duration)),
@@ -183,6 +186,7 @@ def plan(study, platform, **overrides):
                     mode=mode, protocol="shabdiz" if mode == "shabdiz_off" else mode,
                     pipeline=mode != "shabdiz_off", catch_up=cfg["catch_up"], hints=cfg["hints"],
                     iths_rotate=cfg["iths_rotate"], replicas=n, batch_size=cfg["batch"],
+                    input_window_batches=window_batches,
                     active_clients=clients, threads_per_client=threads, in_flight=limit,
                     client_threads=clients*threads, read_percent=ratio, replica_delay_us=round(delay*1000),
                     duration=duration, start=start, end=end, lead=max(cfg["lead"], int(clients>1)),
@@ -205,7 +209,8 @@ def config(t, replica_ips, extra_ips, peer_port=9100, client_port=12000, load_po
             "Incomplete host map")
     for addr in [*replica_ips, *extra_ips]:
         ipaddress.IPv4Address(addr)
-    keys = ("protocol", "batch_size", "in_flight", "client_threads", "read_percent", "delta_ms",
+    keys = ("protocol", "batch_size", "input_window_batches", "in_flight", "client_threads",
+            "read_percent", "delta_ms",
             "pbft_timeout_ms", "replica_delay_us", "collect_after_seconds", "collection_rounds",
             "memory_scenario", "measured_replica", "window_start", "window_period", "window_length")
     lines = [f"{k} {t[k]}" for k in keys]

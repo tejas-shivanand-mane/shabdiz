@@ -46,7 +46,7 @@ def size_preview(df):
     print("One fleet. Extra client VMs stay idle and billable between uses. "
           "All remaining VMs are deleted at the end.")
     return df[["trial","action", "replicas", "placement", "delete_before", "repeat", "mode", "client_pool",
-               "active_clients", "threads_per_client", "per_thread", "in_flight", "duration", "start", "end"]]
+               "active_clients", "threads_per_client", "per_thread", "in_flight", "input_window_batches", "duration", "start", "end"]]
 
 
 def preview(trials, results=None):
@@ -62,7 +62,7 @@ def preview(trials, results=None):
         if "client_pool_zones" in df:
             return size_preview(df)
     return df[["trial","action","repeat","mode","replicas","active_clients","threads_per_client","in_flight",
-               "duration","start","end","read_percent","replica_delay_us","remote","events",
+               "input_window_batches", "duration","start","end","read_percent","replica_delay_us","remote","events",
                "collection_rounds","memory_scenario"]]
 
 

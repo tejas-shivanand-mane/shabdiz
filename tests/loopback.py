@@ -79,6 +79,11 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
     assert 0 <= result["partial_ops"] < 100
     assert result["mean_latency_ms"] > 0
     assert result["proposals"] > 0
+    assert result["input_window_batches"] == 8
+    assert result["real_proposals"] + result["empty_proposals"] == result["proposals"]
+    for metric, count in (("pipeline_utilization_pct", "real_proposals"),
+                          ("empty_proposal_pct", "empty_proposals")):
+        assert abs(result[metric] - 100 * result[count] / result["proposals"]) < 1e-6
     if protocol == "shabdiz":
         assert result["catch_up"] == (catch_up == "on")
         assert result["pipeline"] == (pipeline == "on")
@@ -90,10 +95,12 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
         assert result["recovery"] == "suffix_view_change"
     # Proposal totals omit leaders killed before the final report.
     if not crashes and protocol == "tetrabft":
+        assert result["real_proposals"] == result["executed_batches"]
         # One batch in flight forces three empty descendants per real block.
         assert result["proposals"] >= result["executed_batches"] + 3
         if in_flight == 100:
             assert result["proposals"] == 4 * result["executed_batches"]
+            assert result["pipeline_utilization_pct"] == 25
     if not crashes and protocol.startswith("simple_it"):
         assert result["proposals"] == result["executed_batches"]
     print(f"Verified {result['verified_replicas']}/{replicas} replicas, catch_up={result['catch_up']}, {protocol}, pipeline={result['pipeline']}, "
@@ -107,6 +114,7 @@ with tempfile.TemporaryDirectory() as directory:
     run(path, 7, "shabdiz", "on", 100)
     run(path, 4, "forget_it", "off", 400)
     run(path, 4, "shabdiz", "on", 150)
+    run(path, 4, "tetrabft", "on", 800, delay_us=5000)
 
     run(path, 4, "shabdiz", "on", 400, "off", (1,))
     run(path, 7, "shabdiz", "off", 400, "on", (1, 2))
@@ -125,6 +133,11 @@ with tempfile.TemporaryDirectory() as directory:
     for protocol in ("shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha"):
         run(path, 4, protocol, "on", 400, "off", delay_us=5000)
     valid = path.read_text()
+    for bad_window in (0, -1, 1000001):
+        path.write_text(valid + f"input_window_batches {bad_window}\n")
+        rejected = subprocess.run([ROOT / "build/bench", path, "client"], text=True,
+                                  capture_output=True, timeout=3)
+        assert rejected.returncode != 0 and "input_window_batches" in rejected.stderr
     for bad_timeout in (0, 600001):
         path.write_text(valid.replace("protocol shabdiz", "protocol pbft_fixed") +
                         f"pbft_timeout_ms {bad_timeout}\n")
