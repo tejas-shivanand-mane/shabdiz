@@ -36,7 +36,7 @@ GCP = {
                    loads=[(1, 2, 150)], duration=360, window=(30000, 10000, 3000)),
 }
 
-# RunLocal has five four-replica studies. The first two share the same workload.
+# The first five RunLocal cells use four replicas. Section 6 combines two delay plans below.
 LOCAL = {
     "throughput": dict(protocols=BASELINES, loads=[(1, 2, 200)], start=2, duration=23),
     "failure": dict(protocols=BASELINES, loads=[(1, 2, 200)], start=2, duration=23,

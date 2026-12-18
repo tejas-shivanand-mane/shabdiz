@@ -76,10 +76,10 @@ default notebook plans and configurations with the command-line code.
 ### Local experiments
 
 [RunLocal.ipynb](../RunLocal.ipynb) and [PostProcessLocal.ipynb](../PostProcessLocal.ipynb)
-have the same five cells in the same order. Each defaults to four replicas.
+have the same six studies in the same order. The first five default to four replicas.
 The run cells build, execute, verify and plot. Set `EXECUTE=False` to
-inspect a plan. All five cells together schedule 43 trials and 671 seconds
-of workload, plus build, setup, drain and plotting time.
+inspect a plan. All six cells together schedule 133 trials and 1,031 seconds
+of workload, plus 36 seconds of launch lead, build, setup, drain and plotting time.
 
 | Cell | Default run | Main outputs |
 | --- | --- | --- |
@@ -88,6 +88,7 @@ of workload, plus build, setup, drain and plotting time.
 | 3. Collection | Shabdiz, 300 outstanding, force 0, 5, 50, 100 or 300 rounds after 5 s | Throughput, latency and collection events |
 | 4. Memory | Shabdiz, 200 outstanding, sample replica 2 in four pruning and vote scenarios | Resident memory and retained ballots by elapsed time and view |
 | 5. Pipelining | Shabdiz on and off, 400 outstanding, 0, 5 and 10 ms added one-way delay, three repetitions | Throughput, latency and paired gains by delay in `pipeline_summary.csv` |
+| 6. One-way delay | Shabdiz, TetraBFT and Forget-IT at 4 and 16 replicas, three repetitions | Throughput, mean ACK latency, observed delay and empty proposals in `summary.csv` |
 
 The first two cells cover Shabdiz, IT-HS, both PBFT primary policies,
 TetraBFT, both Simple-IT variants and Forget-IT. They exclude the first
@@ -95,11 +96,21 @@ two seconds from the summary and show the entire timeline. The failure
 table compares [2, 12) with [13, 23), excluding the second containing the
 crash. Each surviving replica must verify the same history.
 
-The last cell alternates the first mode and reverses the delay order on
+Cell 5 alternates the first mode and reverses the delay order on
 even repetitions. It matches on and off trials within each repetition.
 It computes throughput gain as `100 × (on / off − 1)` and latency reduction
 as `100 × (1 − on / off)`. The plots show sample standard deviations.
 The comparison uses the configured delay on remote consensus traffic only.
+
+Cell 6 runs 90 trials. The four-replica sweep uses load `(1, 2, 200)` at
+0, 0.5, 1, 5, 10 and 25 ms. The 16-replica sweep uses `(2, 2, 125)` at
+0, 5, 10 and 15 ms. Edit or remove entries in `OPTIONS["sweeps"]`.
+Each trial warms up for one second and measures three seconds. The cell
+rotates the protocol order and reverses the delay order on even repetitions.
+Only [remote consensus frames](#injected-network-delay) receive added delay.
+The figures under `results/local/delay/analysis/` show means and full ranges
+across repetitions. Check `observed_delay_ms` against the target `delay_ms`
+in `summary.csv`. Scheduling can increase the actual delay on a busy host.
 
 For a quick smoke test, add the following after `OPTIONS` in the first cell.
 

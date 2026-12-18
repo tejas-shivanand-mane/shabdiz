@@ -61,6 +61,9 @@ def check_local_study(study, state, analysis):
             assert state["benchmark_source"]() == ROOT
 
     trials = state["trials"]
+    if study == "delay":
+        check_delay(state, analysis)
+        return
     assert all(t["replicas"] == 4 for t in trials)
     assert state["TIMELINE"] == analysis["TIMELINE"]
     if study in ("throughput", "failure"):
@@ -340,7 +343,9 @@ def check_results(state, analysis):
             assert set(state["preview"](trials).action) == {"replace"}
             saved = analysis["result_groups"](root, platform, study)
             assert saved == result_groups(root, platform, study)
-            assert len(saved) == 1 and len(saved[0]["trials"]) == len(trials)
+            # Multi-client delay sweeps have a different launch lead from single-client sweeps.
+            assert len(saved) == (2 if study == "delay" else 1)
+            assert sum(len(g["trials"]) for g in saved) == len(trials)
             if platform == "gcp":
                 check_resume(state, root, trials)
             # A resumed plan can start at a previously later protocol/load.
@@ -348,7 +353,7 @@ def check_results(state, analysis):
             case = root / case_path(last)
             marker = case / "old.txt"
             marker.touch()
-            untouched = [f for f in saved[0]["folders"] if f.parent != case]
+            untouched = [f for g in saved for f in g["folders"] if f.parent != case]
             # Changing the input window must replace only the selected case.
             changed = dict(last, input_window_batches=2)
             assert root / case_path(changed) == case
@@ -367,14 +372,14 @@ def check_results(state, analysis):
             assert not (new / "failed.json").exists()
             (new / "verified.json").write_text("{}")
             groups = analysis["result_groups"](root, platform, study)
-            assert set(groups[0]["folders"]) == {*untouched, new}
+            assert {f for g in groups for f in g["folders"]} == {*untouched, new}
             assert all((f / "verified.json").read_text() == "{}" for f in untouched)
             if untouched:
                 # Changing the checkout on a later invocation must never relabel older data.
                 path = case / "manifest.json"
                 meta = json.loads(path.read_text())
                 path.write_text(json.dumps(dict(meta, revision="another-build")))
-                assert len(analysis["result_groups"](root, platform, study)) == 2
+                assert len(analysis["result_groups"](root, platform, study)) == len(saved) + 1
         assert all(p.exists() for p in keep)
 
 
@@ -621,6 +626,53 @@ def check_load_overview(analysis):
         assert list(previous.input_window_batches) == [2]
 
 
+def expected_plan(study, platform, **overrides):
+    if study != "delay":
+        return plan(study, platform, **overrides)
+    # Section 6 joins two CLI plans without crossing each size with the other size's load.
+    modes = ["shabdiz", "tetrabft", "forget_it"]
+    trials = plan("delay", "local", protocols=modes, **overrides)
+    trials += plan("delay", "local", protocols=modes, sizes=[16], loads=[(2, 2, 125)],
+                   delays=[0, 5, 10, 15], **overrides)
+    return [dict(t, trial=i) for i, t in enumerate(trials, 1)]
+
+
+def check_delay(state, analysis):
+    import pandas as pd
+
+    assert not state["TIMELINE"] and not analysis["TIMELINE"]
+    assert analysis["PROTOCOLS"] == state["OPTIONS"]["protocols"] == ["shabdiz", "tetrabft", "forget_it"]
+    assert len(state["trials"]) == 90
+    case = dict(replicas=7, load=(2, 2, 100), delays=[0, 0.5])
+    options = dict(state["OPTIONS"], sweeps=[case], protocols=["forget_it", "tetrabft"])
+    assert state["plan"](options) == plan("delay", "local", protocols=options["protocols"],
+                                          sizes=[7], loads=[case["load"]], delays=case["delays"])
+    for sweeps in ([], [case, case], [dict(case, replicas=8)], [dict(case, delays=[0.5, 0.5001])],
+                   [dict(case, delays=[-1])], [dict(case, load=(1, 1, 10))]):
+        try:
+            state["plan"](dict(options, sweeps=sweeps))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Invalid delay sweep accepted {sweeps}")
+
+    rows = [dict(t, delay_ms=t["replica_delay_us"] / 1000, observed_delay_ms=t["replica_delay_us"] / 1000,
+                 throughput_ops_sec=100 * t["repeat"], mean_latency_ms=5, proposals=10, real_proposals=8,
+                 empty_proposals=2, empty_proposal_pct=20, pipeline_utilization_pct=80, early_proposal_pct=None)
+            for t in state["trials"]]
+    stats = analysis["summarize"](pd.DataFrame(rows)).assign(comparison_group=1, revision="test")
+    assert len(stats) == 30 and stats.repeats.eq(3).all()
+    assert stats.throughput_ops_sec.eq(200).all()
+    assert stats.throughput_ops_sec_min.eq(100).all() and stats.throughput_ops_sec_max.eq(300).all()
+    shown = []
+    with patch.dict(analysis, PROTOCOLS=["tetrabft", "shabdiz"], FORMATS=(), display=shown.append):
+        analysis["curves"](analysis["plot_rows"](stats), None, True)
+    assert len(shown) == 1 and len(shown[0].axes) == 4
+    for i, ax in enumerate(shown[0].axes):
+        assert ax.get_legend_handles_labels()[1] == ["TetraBFT", "Shabdiz"]
+        assert list(ax.get_xticks()) == ([0, .5, 1, 5, 10, 25] if i % 2 == 0 else [0, 5, 10, 15])
+
+
 def check_pipeline_math(trials, analysis):
     import pandas as pd
 
@@ -656,7 +708,10 @@ def check_pipeline_math(trials, analysis):
 def check_plot_protocols(analysis, trials):
     import pandas as pd
 
-    assert set(analysis["PROTOCOLS"]) == set(analysis["NAMES"])
+    if analysis["STUDY"] == "delay":
+        assert set(analysis["PROTOCOLS"]) <= set(analysis["NAMES"])
+    else:
+        assert set(analysis["PROTOCOLS"]) == set(analysis["NAMES"])
     counts = dict(input_window_batches=8, proposals=4, empty_proposals=3, real_proposals=1,
                   empty_proposal_pct=75, pipeline_utilization_pct=25)
     analysis["verify_proposals"](counts, trials[0])
@@ -693,10 +748,10 @@ def check(platform, studies):
         if platform == "gcp":
             assert "EXECUTE = False" in run
         state = offline(run.replace("EXECUTE = True", "EXECUTE = False", 1))
-        expected = plan(study, platform)
+        expected = expected_plan(study, platform)
         assert state["trials"] == expected, study
         assert all(t["input_window_batches"] == 8 for t in expected)
-        assert state["plan"](dict(state["OPTIONS"], input_window_batches=2)) == plan(
+        assert state["plan"](dict(state["OPTIONS"], input_window_batches=2)) == expected_plan(
             study, platform, input_window_batches=2)
         for invalid in (0, -1, 1.5, True, 1000001):
             try:
@@ -741,7 +796,7 @@ if __name__ == "__main__":
         try:
             os.chdir(tmp)
             assert list(LOCAL) == ["throughput", "failure", "collection_rounds", "memory", "pipeline"]
-            check("local", LOCAL)
+            check("local", [*LOCAL, "delay"])
             check_gcp_commands(Fleet)
             check("gcp", GCP)
             assert not list(Path(tmp).iterdir())

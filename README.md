@@ -43,7 +43,7 @@ jupyter lab
 
 | Environment | Experiments | Run | Regenerate figures |
 | --- | --- | --- | --- |
-| Local | Throughput, crash recovery, collection, memory, pipelining | [RunLocal.ipynb](RunLocal.ipynb) | [PostProcessLocal.ipynb](PostProcessLocal.ipynb) |
+| Local | Throughput, crash recovery, collection, memory, pipelining, one-way delay | [RunLocal.ipynb](RunLocal.ipynb) | [PostProcessLocal.ipynb](PostProcessLocal.ipynb) |
 | Google Cloud | Client load, single- and two-region scaling, crashes, reads, collection, memory | [RunGCP.ipynb](RunGCP.ipynb) | [PostProcessGCP.ipynb](PostProcessGCP.ipynb) |
 
 Each experiment is one self-contained cell. Review `OPTIONS` and run that cell.
@@ -55,7 +55,8 @@ Rerun calibration and comparisons after upgrading from fixed client groups.
 
 To reproduce the **pipelining comparison**, run section 5 of `RunLocal.ipynb`.
 It compares pipelining on and off with 0, 5, and 10 ms of added one-way delay
-between replicas.
+between replicas. Section 6 compares Shabdiz, TetraBFT and Forget-IT at
+4 and 16 replicas. Edit `OPTIONS["sweeps"]` to choose sizes, loads and delays.
 
 Local runs build the current checkout. GCP runs fetch `main` once per study
 and build in the VM image's existing checkout. Set `CLOUD["repo_dir"]`
