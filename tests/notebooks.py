@@ -328,6 +328,8 @@ def check_results(state, analysis):
 
         with patch.dict(state, RESULTS=base, archive_main=archive):
             trials = state["plan"](dict(state["OPTIONS"], repeats=2))
+            assert {t["workload_seed"] for t in trials} == {1, 2}
+            assert all(t["workload_seed"] == t["repeat"] for t in trials)
             assert set(state["preview"](trials).action) == {"new"}
             root = begin(trials)
             for t in trials:
@@ -342,7 +344,7 @@ def check_results(state, analysis):
             if platform == "gcp":
                 check_resume(state, root, trials)
             # A resumed plan can start at a previously later protocol/load.
-            last = dict(trials[-1], trial=1, repeat=1)
+            last = dict(trials[-1], trial=1, repeat=1, workload_seed=1)
             case = root / case_path(last)
             marker = case / "old.txt"
             marker.touch()
@@ -398,7 +400,8 @@ def check_resume(state, root, trials):
     if "client_pool_zones" in retry[0]:
         assert retry[0]["client_pool_zones"] == retry[0]["client_zones"]
     failed.unlink()
-    for change in (dict(duration=trials[0]["duration"] + 1), dict(input_window_batches=2)):
+    for change in (dict(duration=trials[0]["duration"] + 1), dict(input_window_batches=2),
+                   dict(workload_seed=42)):
         try:
             resume(root, [dict(trials[0], **change)], verify)
         except ValueError as exc:
@@ -447,7 +450,7 @@ def check_load_overview(analysis):
             trials = plan("load", "gcp", sizes=[16], protocols=modes, loads=selection,
                           start=0, end=2, duration=2)
             work = prepare_run(root, trials)
-            save(work / "manifest.json", dict(platform="gcp", study="load", benchmark_version=9,
+            save(work / "manifest.json", dict(platform="gcp", study="load", benchmark_version=10,
                  trials=trials, revision=build*40, source_sha256=build*64, modified=False,
                  environment={"image": "image-" + build, "machine": "e2-standard-4"},
                  created_utc="2026-01-01T00:00:00Z"))
@@ -462,7 +465,8 @@ def check_load_overview(analysis):
                 pbft = mode.startswith("pbft")
                 fields = {k: t[k] for k in ("protocol", "replicas", "in_flight", "active_clients",
                           "client_threads", "replica_delay_us", "batch_size", "read_percent")}
-                save(folder / "client.json", dict(**fields, benchmark_version=9, verified_replicas=16,
+                save(folder / "client.json", dict(**fields, benchmark_version=10, verified_replicas=16,
+                     workload_seed=t["repeat"], zipfian_n=1000000, zipfian_alpha=0.99,
                      verified_ids=",".join(map(str, range(1, 17))), skip_failed_leaders=t["hints"],
                      pipeline=t["pipeline"] if mode=="shabdiz" else None,
                      catch_up=t["catch_up"] if mode=="shabdiz" else None,
@@ -550,32 +554,58 @@ def check_load_overview(analysis):
         assert len(summary) == 41 and "comparison_group" not in summary
         assert len(shown[0].axes[0].lines) == 7
         assert len(pd.read_csv(out / "paired.csv")) == 35
-        # A saved two-batch case from before the counters were introduced must
-        # remain readable and cannot contribute to a new eight-batch curve.
+        # A two-batch case must not contribute to the eight-batch curve.
         legacy = root/"shabdiz/n16_load100_1x1x100_us-central1-c"
         # A leftover suffixed copy should neither be loaded nor break verification.
         shutil.copytree(legacy, legacy.with_name(legacy.name + "_iw8"))
         manifest = json.loads((legacy/"manifest.json").read_text())
         old = manifest["trials"][0]
-        del old["input_window_batches"]
+        old["input_window_batches"] = 2
         save(legacy/"manifest.json", manifest)
         save(legacy/"repeat-01/plan.json", old)
         client = legacy/"repeat-01/client.json"
         raw = json.loads(client.read_text())
-        for key in ("input_window_batches", "real_proposals", "empty_proposals",
-                    "empty_proposal_pct", "pipeline_utilization_pct"):
-            del raw[key]
+        raw["input_window_batches"] = 2
         save(client, raw)
         shown.clear()
         with patch.dict(analysis, FORMATS=(), display=shown.append, PROTOCOLS=["shabdiz"], PLOT_UTILIZATION=True):
             mixed = analysis["analyze"](root)
         assert set(mixed.input_window_batches) == {2, 8}
-        assert mixed[mixed.input_window_batches == 2].real_proposals.isna().all()
+        assert mixed[mixed.input_window_batches == 2].real_proposals.notna().all()
         assert mixed[mixed.input_window_batches == 8].pipeline_utilization_pct.eq(100).all()
         assert sorted(len(line.get_xdata()) for line in shown[0].axes[0].lines) == [1, 5]
-        assert len(shown) == 4 and len(shown[2].axes[0].lines) == 1
-        assert list(shown[2].axes[0].lines[0].get_ydata()) == [100] * 5
+        assert len(shown) == 4
+        utilization = shown[2].axes[0].lines
+        assert sorted(len(line.get_ydata()) for line in utilization) == [1, 5]
+        assert all(value == 100 for line in utilization for value in line.get_ydata())
         assert len(pd.read_csv(out/"group-01/paired.csv")) == 29
+
+        for wrong in [dict(workload_seed=2), dict(zipfian_n=3), dict(zipfian_alpha=1), dict(benchmark_version=9)]:
+            save(client, {**raw, **wrong})
+            try:
+                analysis["verify"](client.parent, old)
+            except ValueError:
+                continue
+            raise AssertionError(f"Accepted inconsistent workload {wrong}")
+        # Version 9 can be inspected on its own. A new study must never
+        # connect a three-key result to a corrected Zipf curve.
+        manifest["benchmark_version"] = raw["benchmark_version"] = 9
+        del old["workload_seed"]
+        for key in ("workload_seed", "zipfian_n", "zipfian_alpha", "input_window_batches",
+                    "real_proposals", "empty_proposals", "empty_proposal_pct", "pipeline_utilization_pct"):
+            del raw[key]
+        del old["input_window_batches"]
+        save(legacy/"manifest.json", manifest)
+        save(legacy/"repeat-01/plan.json", old)
+        save(client, raw)
+        groups = analysis["result_groups"](root, "gcp", "load")
+        assert sum(len(g["trials"]) for g in groups) == 40
+        assert all(g["benchmark_version"] == 10 for g in groups)
+        archive = Path(tmp)/"old"
+        shutil.copytree(legacy, archive/"shabdiz"/legacy.name)
+        with patch.dict(analysis, FORMATS=(), display=shown.append):
+            previous = analysis["analyze"](archive)
+        assert list(previous.input_window_batches) == [2]
 
 
 def check_pipeline_math(trials, analysis):

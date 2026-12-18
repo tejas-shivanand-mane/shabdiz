@@ -1,4 +1,5 @@
 #include "client.h"
+#include "workload/WorkloadConfig.h"
 #include <iomanip>
 #include <iostream>
 
@@ -146,7 +147,10 @@ Client::report() const
               << "{\"protocol\":\"" << config.protocol << "\""
               << ",\"pipeline\":" << pipeline
               << ",\"catch_up\":" << catchUp
-              << ",\"benchmark_version\":9"
+              << ",\"benchmark_version\":10"
+              << ",\"workload_seed\":" << config.workloadSeed
+              << ",\"zipfian_n\":" << workload::zipfian_n
+              << ",\"zipfian_alpha\":" << workload::zipfian_alpha
               << ",\"iths_rotate\":" << (config.protocol != "iths" ? "null" : config.rotateITHS ? "true" : "false")
               << ",\"active_clients\":" << config.clients()
               << ",\"client_start_ms\":" << trial.startMs

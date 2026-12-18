@@ -44,7 +44,9 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
         if 1 in crashes:
             assert "switched ACKs" in completed.stderr
     result = json.loads(completed.stdout)
-    assert result["benchmark_version"] == 9
+    assert result["benchmark_version"] == 10
+    assert result["workload_seed"] == 1
+    assert result["zipfian_n"] == 1000000 and result["zipfian_alpha"] == 0.99
     assert result["protocol"] == ("pbft_fixed" if protocol == "pbft" else protocol)
     if pbft:
         assert result["pbft_timeout_ms"] == (180 if crashes and not skip else 2000)
@@ -133,6 +135,11 @@ with tempfile.TemporaryDirectory() as directory:
     for protocol in ("shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha"):
         run(path, 4, protocol, "on", 400, "off", delay_us=5000)
     valid = path.read_text()
+    for bad_seed in (-1, 2**32, "invalid"):
+        path.write_text(valid + f"workload_seed {bad_seed}\n")
+        rejected = subprocess.run([ROOT / "build/bench", path, "client"], text=True,
+                                  capture_output=True, timeout=3)
+        assert rejected.returncode != 0 and "workload_seed" in rejected.stderr
     for bad_window in (0, -1, 1000001):
         path.write_text(valid + f"input_window_batches {bad_window}\n")
         rejected = subprocess.run([ROOT / "build/bench", path, "client"], text=True,

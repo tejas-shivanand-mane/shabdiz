@@ -162,7 +162,7 @@ def comparison_key(manifest, t, *, include_source=True):
     if len(set(clients)) == 1:
         clients = clients[:1]
     source = [manifest["revision"], manifest["source_sha256"]] if include_source else []
-    return json.dumps([*source, manifest["modified"],
+    return json.dumps([*source, manifest["benchmark_version"], manifest["modified"],
                        manifest.get("environment"), manifest.get("deltas"), zones, clients,
                        t.get("input_window_batches"), [t[k] for k in controls]], sort_keys=True)
 
@@ -172,10 +172,12 @@ def result_groups(root, platform, study):
     paths = sorted(root.glob("*/*/manifest.json"))
     if not paths and not (root / "_run").exists():
         # Archived version 9 sweeps used one manifest with numbered trial folders.
+        print("Warning: archived version 9 results used the legacy three-key workload.")
         return [json.loads((root / "manifest.json").read_text())]
     groups = {}
     saved = []
     layouts = {}
+    versions = set()
     for path in paths:
         case = path.parent
         # Skip obsolete window-suffixed folders so a rerun cannot count twice.
@@ -183,7 +185,11 @@ def result_groups(root, platform, study):
             continue
         data = json.loads(path.read_text())
         require(data["platform"] == platform and data["study"] == study and
-                data["benchmark_version"] == 9 and data["trials"], f"Unexpected manifest at {case}")
+                data["benchmark_version"] in (9, 10) and data["trials"], f"Unexpected manifest at {case}")
+        version = data["benchmark_version"]
+        versions.add(version)
+        require(all(("workload_seed" in t) == (version == 10) for t in data["trials"]),
+                f"Workload version differs from plan at {case}")
         for rep, t in enumerate(data["trials"], 1):
             require(case == root / case_path(t) and t["repeat"] == rep, f"Plan differs at {case}")
             folder = case / f"repeat-{rep:02d}"
@@ -194,7 +200,12 @@ def result_groups(root, platform, study):
             layout = (t["active_clients"], t["threads_per_client"])
             layouts.setdefault((key, t["in_flight"]), set()).add(layout)
             saved.append((key, layout, data, t, folder))
+    if versions == {9}:
+        print("Warning: version 9 results used the legacy three-key workload. Rerun before comparing.")
     for key, layout, data, t, folder in saved:
+        if 10 in versions and data["benchmark_version"] == 9:
+            print("Excluded legacy three-key workload", folder)
+            continue
         # Size plots already label layouts. Other plots need one point per total load.
         if study not in ("size", "size_two_regions") and len(layouts[key, t["in_flight"]]) > 1:
             key = (key, layout)

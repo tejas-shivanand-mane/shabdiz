@@ -24,8 +24,8 @@ Config::load(std::string const& path)
     std::ostringstream contents;
     contents << file.rdbuf();
     Config config;
-    // Reject peers with the older result frame, even if the config omits defaults.
-    config.fingerprint = digest("bench-v9-proposal-counts\n" + contents.str());
+    // Reject peers with a different workload generator, even if the config omits defaults.
+    config.fingerprint = digest("bench-v10-discrete-zipf\n" + contents.str());
     std::istringstream lines(contents.str());
     std::set<std::string> settings;
     std::set<std::pair<std::string, unsigned>> endpoints;
@@ -140,6 +140,13 @@ Config::load(std::string const& path)
             row >> config.windowLength;
         else if (key == "batch_size")
             row >> config.batchSize;
+        else if (key == "workload_seed")
+        {
+            int64_t seed;
+            if (!(row >> seed) || seed < 0 || seed > UINT32_MAX)
+                invalid();
+            config.workloadSeed = static_cast<uint32_t>(seed);
+        }
         else if (key == "input_window_batches")
             row >> config.inputWindowBatches;
         else if (key == "in_flight")

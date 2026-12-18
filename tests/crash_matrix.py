@@ -43,7 +43,7 @@ def check(prefix, protocol, pipeline, hints):
     if code:
         raise RuntimeError(f"runner exited with code {code}")
     r = json.loads(result.read_text())
-    expected = dict(benchmark_version=9, protocol=protocol, skip_failed_leaders=hints == "on",
+    expected = dict(benchmark_version=10, protocol=protocol, skip_failed_leaders=hints == "on",
                     pipeline=pipeline == "on" if protocol == "shabdiz" else None,
                     catch_up=True if protocol == "shabdiz" else None, replica_delay_us=2000,
                     verified_ids="3,4,5,6,7", crashes="1@1,2@2", post_crash_seconds=6)

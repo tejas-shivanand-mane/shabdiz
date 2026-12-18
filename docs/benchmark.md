@@ -12,12 +12,12 @@ The protocol paths and their limitations are described below.
 
 | Series | Protocol reference | Scope of this implementation |
 | --- | --- | --- |
-| Shabdiz on / off | Algorithms 1 and 2, §10.2 | On allows proposing over the prepared parent. Off gates the fast proposal on local parent commit, while retaining early view advancement. Catch-up reports are independently configurable. |
+| Shabdiz on / off | Algorithms 1 and 2, `10.2 | On allows proposing over the prepared parent. Off gates the fast proposal on local parent commit, while retaining early view advancement. Catch-up reports are independently configurable. |
 | IT-HS | [Blog Part One](https://decentralizedthoughts.github.io/2021-09-20-information-theoretic-hotstuff-it-hs-part-one/) | One agreement per batch, full values, synchronized views, fixed initial leader by default. |
 | Forget-IT | [Algorithm 1](https://eprint.iacr.org/2026/355) | Repeated agreement instances with rotating initial leaders, ordered connections and in-memory retention. |
-| TetraBFT | [§§3.2 and 6.2](https://arxiv.org/pdf/2405.02615) | Multi-shot path with bounded suffix recovery, one coordinator per retry view and combined evidence. |
+| TetraBFT | [``3.2 and 6.2](https://arxiv.org/pdf/2405.02615) | Multi-shot path with bounded suffix recovery, one coordinator per retry view and combined evidence. |
 | Simple-IT (Opt-RBC / Bracha) | [Figures 2 and 4](https://arxiv.org/abs/2606.14404) and [Opt-RBC Figure 1](https://arxiv.org/pdf/2505.02761#page=4) | Non-speculative, input-driven, with digest broadcasts and proposal retrieval. |
-| PBFT fixed / rotating | [Castro and Liskov, §§4–5](https://pdos.csail.mit.edu/archive/6.824-2007/papers/castro-practicalbft.pdf) | Signed, one active slot. Fixed retains the primary. Rotating adds a scheduled certified handoff after every batch. |
+| PBFT fixed / rotating | [Castro and Liskov, ``4–5](https://pdos.csail.mit.edu/archive/6.824-2007/papers/castro-practicalbft.pdf) | Signed, one active slot. Fixed retains the primary. Rotating adds a scheduled certified handoff after every batch. |
 
 Use `n = 3f + 1` across protocols. The target failure model is crash-stop
 with a live client, connected survivors and gaps within retained history.
@@ -26,10 +26,12 @@ references, a single ACK source per worker, and the replica input window
 are implementation choices. These trials cannot establish information-
 theoretic security, Byzantine client guarantees or restart safety.
 
-Benchmark version 9 retains the shared batch validator and adds IT-HS,
-multiple load generators, read ACKs and intervention logging. Keep versions
-separate. Use the [previous notebook](https://github.com/tejas-shivanand-mane/shabdiz/blob/71f64ae3f5b9dfcf3b6adacd4cc414d3768e37f6/RunLocal.ipynb)
-for legacy data.
+**Benchmark version 10** samples keys from a finite Zipf distribution.
+Version 9's generator produced only three keys. Repeat both load selection
+and performance measurements with version 10. Keep prior results separate.
+The notebooks warn when a study contains only legacy results and exclude
+them when version 10 cases are present. Set `RESUME=False` to replace a
+selected older case. The protocol and workload folder names are unchanged.
 
 ## Experiment notebooks
 
@@ -135,6 +137,24 @@ relative to each replica's startup. Their windows can intersect different
 views. The event logs and graphs distinguish requested and observed counts.
 Memory perturbations start at view 30,000, repeat every 10,000 views and
 last 3,000 views. Shorten this schedule for a small smoke test.
+
+#### Selecting client concurrency
+
+Use the client-load study to calibrate each protocol at a stated reference
+size, placement and request mix. Keep the client VM count and thread count
+constant across the sweep. For example, `(2, 2, 75)` and `(2, 2, 150)` keep
+the same four workers and change the outstanding limit from 300 to 600.
+Repeat the sweep and extend it if throughput is still rising at the last
+point. Predefine a selection rule, such as the smallest concurrency within
+5% of the highest median throughput subject to a specified latency limit.
+Confirm the choice with fresh runs.
+
+Freeze the selected tuples to measure how that tuning transfers to new
+scenarios. Report the tuples on the figures. A change in replica count,
+network delay, read mix or failures can move the throughput plateau.
+Include a matched-concurrency control and check representative settings
+with a wider sweep before claiming peak capacity. Always match loads
+and client placement for the Shabdiz pipeline on/off comparison.
 
 #### System size with per-protocol loads
 
@@ -615,6 +635,7 @@ Connections fail at startup if the file contents differ.
 | `skip_failed_leaders on` | Allow disconnect hints to expedite consensus recovery. Set `off` for the timer-only control. |
 | `delta_ms 1000` | Delay bound Δ in milliseconds for IT-HS, Forget-IT, TetraBFT and Simple-IT, from 1 to 600,000. This setting does not inject delay. |
 | `iths_rotate off` | Rotate the first leader for each IT-HS instance when enabled. |
+| `workload_seed 1` | Unsigned 32-bit seed. Experiment plans use the repetition number, starting at 1. |
 | `read_percent 0` | Integer read percentage from 0 to 100. Reads receive an immediate ACK. |
 | `cooldown_seconds 0` | Continue traffic after the measurement interval. |
 | `client_lead_seconds 0` | Scheduled lead time after readiness. Multiple generators require a positive value. |
@@ -771,6 +792,18 @@ prefers all replicas. All modes permit startup with a quorum after a
 two-second grace period at each readiness stage.
 
 ## Read the results
+
+[The generator](../src/workload/YCSB.h) draws `user1` through `user1000000`
+with probability proportional to rank raised to −0.99. It builds the
+cumulative distribution once per client process before the workload clock
+starts. The upper 32 bits of the `mt19937_64` seed hold `workload_seed`
+and the lower 32 bits hold the zero-based client index. Each request
+consumes a key draw, a read/write draw and a candidate 31-bit value, even
+for reads. Given the same client layout and repetition, each protocol gets
+the same per-client payload stream. Run lengths and timestamps can differ.
+The client report and `trials.csv` record `workload_seed`, `zipfian_n` and
+`zipfian_alpha`. Use `make build/test_ycsb && build/test_ycsb` to check
+the distribution and reproducibility on one million writes.
 
 Each client process runs [workers](../src/client/worker.cpp) with `WORKLOAD_W` by default,
 zero inter-request delay and a per-worker window. With two workers and

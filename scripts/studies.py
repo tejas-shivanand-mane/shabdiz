@@ -186,7 +186,7 @@ def plan(study, platform, **overrides):
                     mode=mode, protocol="shabdiz" if mode == "shabdiz_off" else mode,
                     pipeline=mode != "shabdiz_off", catch_up=cfg["catch_up"], hints=cfg["hints"],
                     iths_rotate=cfg["iths_rotate"], replicas=n, batch_size=cfg["batch"],
-                    input_window_batches=window_batches,
+                    input_window_batches=window_batches, workload_seed=rep,
                     active_clients=clients, threads_per_client=threads, in_flight=limit,
                     client_threads=clients*threads, read_percent=ratio, replica_delay_us=round(delay*1000),
                     duration=duration, start=start, end=end, lead=max(cfg["lead"], int(clients>1)),
@@ -209,7 +209,7 @@ def config(t, replica_ips, extra_ips, peer_port=9100, client_port=12000, load_po
             "Incomplete host map")
     for addr in [*replica_ips, *extra_ips]:
         ipaddress.IPv4Address(addr)
-    keys = ("protocol", "batch_size", "input_window_batches", "in_flight", "client_threads",
+    keys = ("protocol", "batch_size", "input_window_batches", "workload_seed", "in_flight", "client_threads",
             "read_percent", "delta_ms",
             "pbft_timeout_ms", "replica_delay_us", "collect_after_seconds", "collection_rounds",
             "memory_scenario", "measured_replica", "window_start", "window_period", "window_length")

@@ -36,9 +36,7 @@ static int DURATION_SEC;
 static int SEND_INTERVAL_US = 0;
 static constexpr int TOTAL_REQUESTS = 0; // duration mode
 
-// If generateYCSBOp() uses shared/global RNG internally, protect it.
-// If you later confirm it is thread-safe and this becomes a bottleneck,
-// you can remove this mutex.
+// Keep payloads and write IDs in the same order regardless of worker scheduling.
 static std::mutex g_workloadMutex;
 // Each process owns one residue class of write IDs. READs do not create
 // gaps in the deterministic server-side batches. ACK IDs stay socket-local.
@@ -49,7 +47,8 @@ static unsigned g_readPercent = 0;
 
 // ---- Serialization ----
 static std::string
-serializeRequest(uint64_t requestId, int workerId, uint64_t& writeId)
+serializeRequest(workload::YCSBGenerator& generator, uint64_t requestId, int workerId,
+                 uint64_t& writeId)
 {
     uint64_t ts =
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -59,7 +58,7 @@ serializeRequest(uint64_t requestId, int workerId, uint64_t& writeId)
 
     {
         std::lock_guard<std::mutex> lock(g_workloadMutex);
-        txn.payload = workload::generateYCSBOp(g_readPercent);
+        txn.payload = generator.generateYCSBOp(g_readPercent);
         txn.txnId = txn.payload.compare(0, 5, "READ ") == 0
                         ? requestId
                         : g_nextWrite++ * g_clientCount + g_clientIndex;
@@ -199,6 +198,8 @@ struct Stats
 
 struct SharedState
 {
+    explicit SharedState(unsigned seed, unsigned index) : generator(seed, index) {}
+    workload::YCSBGenerator generator;
     std::vector<Endpoint> replicas;
     std::set<unsigned> ready;
     unsigned quorum = 0;
@@ -337,7 +338,7 @@ struct ClientWorker
     bool sendRequest(uint64_t requestId)
     {
         uint64_t writeId;
-        auto data = serializeRequest(requestId, workerId, writeId);
+        auto data = serializeRequest(shared->generator, requestId, workerId, writeId);
         uint32_t lenNet = htonl(data.size());
         data.insert(0, reinterpret_cast<char const*>(&lenNet), sizeof(lenNet));
 
@@ -538,7 +539,7 @@ runWorkload(Config const& config, std::set<unsigned> const& ready, unsigned inde
             uint64_t startMs, DrainTarget const& target)
 {
     using namespace std::chrono_literals;
-    SharedState shared;
+    SharedState shared(config.workloadSeed, index);
     shared.replicas = config.replicas;
     shared.ready = ready;
     shared.quorum = config.quorum();

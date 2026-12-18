@@ -21,6 +21,7 @@ struct Config
     unsigned pbftTimeoutMs = 2000;
     unsigned batchSize = 100;
     unsigned inputWindowBatches = 8;
+    uint32_t workloadSeed = 1;
     unsigned inFlight = 400;
     unsigned clientThreads = 2;
     unsigned warmup = 2;

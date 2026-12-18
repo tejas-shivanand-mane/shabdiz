@@ -56,7 +56,11 @@ def verify(folder, t):
               "replica_delay_us", "batch_size", "read_percent")
     fields = {k: t[k] for k in shared}
     shab, pbft = t["protocol"] == "shabdiz", t["protocol"].startswith("pbft")
-    fields.update(benchmark_version=9, verified_ids=ids, verified_replicas=len(expected),
+    version = 10 if "workload_seed" in t else 9
+    if version == 10:
+        require(t["workload_seed"] == t["repeat"], "Unexpected workload seed for repetition")
+        fields.update(workload_seed=t["workload_seed"], zipfian_n=1000000, zipfian_alpha=0.99)
+    fields.update(benchmark_version=version, verified_ids=ids, verified_replicas=len(expected),
                   pipeline=t["pipeline"] if shab else None, catch_up=t["catch_up"] if shab else None,
                   skip_failed_leaders=t["hints"], iths_rotate=t["iths_rotate"] if t["mode"]=="iths" else None,
                   warmup_seconds=t["start"], seconds=t["end"]-t["start"],

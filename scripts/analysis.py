@@ -359,7 +359,7 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
     overview = platform == "gcp" and len(groups) > 1
     reports, settings, tables = [], [], []
     for i, manifest in enumerate(groups, 1):
-        require(manifest["benchmark_version"] == 9 and manifest["study"] == study and
+        require(manifest["benchmark_version"] in (9, 10) and manifest["study"] == study and
                 manifest["platform"] == platform and manifest["trials"], "Wrong study, platform or version")
         trials, times, memory, events = collect(root, manifest, window)
         summary = summarize(trials)

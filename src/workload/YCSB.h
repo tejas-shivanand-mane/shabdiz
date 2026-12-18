@@ -2,120 +2,82 @@
 #pragma once
 
 #include "WorkloadConfig.h"
+#include <algorithm>
 #include <cmath>
-#include <cstdlib>
+#include <random>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 namespace workload
 {
-static uint64_t
-zipfianNext()
+// Each load process owns one stream. Construct it before the workload clock
+// starts and serialize draws with write ID assignment across local workers.
+class YCSBGenerator
 {
-    static double zeta2 = 0.0;
-    static double zetaN = 0.0;
-    static bool initialized = false;
+    std::mt19937_64 random;
+    std::vector<double> cdf;
 
-    if (!initialized)
+    double uniform()
     {
-        for (uint64_t i = 1; i <= zipfian_n; i++)
+        // The upper 53 bits give a reproducible double in [0, 1).
+        return static_cast<double>(random() >> 11) * 0x1.0p-53;
+    }
+
+    static constexpr unsigned defaultReads()
+    {
+        switch (currentWorkload)
         {
-            zetaN += 1.0 / std::pow(i, zipfian_alpha);
-        }
-
-        zeta2 = 1.0 + 1.0 / std::pow(2, zipfian_alpha);
-        initialized = true;
-    }
-
-    double u = static_cast<double>(std::rand()) / RAND_MAX;
-    double uz = u * zetaN;
-
-    if (uz < 1.0)
-    {
-        return 1;
-    }
-
-    if (uz < 1.0 + std::pow(0.5, zipfian_alpha))
-    {
-        return 2;
-    }
-
-    return static_cast<uint64_t>(
-        zipfian_n *
-        std::pow(zeta2 / zetaN * u, 1.0 / (1.0 - zipfian_alpha)));
-}
-
-static std::string
-generateReadUpdateOp(std::string const& key, double r, double readRatio)
-{
-    if (r < readRatio)
-    {
-        return "READ " + key;
-    }
-
-    return "UPDATE " + key + " val" + std::to_string(std::rand());
-}
-
-static std::string
-generateYCSBOp(unsigned readPercent = 0)
-{
-    std::string key = "user" + std::to_string(zipfianNext());
-    double r = static_cast<double>(std::rand()) / RAND_MAX;
-
-    if (readPercent)
-        return generateReadUpdateOp(key, r, readPercent == 100 ? 2.0 : readPercent / 100.0);
-    switch (currentWorkload)
-    {
-        case WORKLOAD_A:
-            return (r < 0.5) ? "READ " + key
-                            : "UPDATE " + key + " val" + std::to_string(std::rand());
-
-        case WORKLOAD_B:
-            return (r < 0.95) ? "READ " + key
-                            : "UPDATE " + key + " val" + std::to_string(std::rand());
-
-        case WORKLOAD_F:
-            return (r < 0.5) ? "READ " + key
-                            : "RMW " + key + " val" + std::to_string(std::rand());
-
         case WORKLOAD_W:
-            return "UPDATE " + key + " val" + std::to_string(std::rand());
-
-        // New read-ratio workloads
-        case WORKLOAD_R0:
-            return generateReadUpdateOp(key, r, 0.00);
-
-        case WORKLOAD_R10:
-            return generateReadUpdateOp(key, r, 0.10);
-
-        case WORKLOAD_R25:
-            return generateReadUpdateOp(key, r, 0.25);
-
-        case WORKLOAD_R20:
-            return generateReadUpdateOp(key, r, 0.20);
-
-
-        case WORKLOAD_R40:
-            return generateReadUpdateOp(key, r, 0.40);
-
-        case WORKLOAD_R60:
-            return generateReadUpdateOp(key, r, 0.60);
-
-
-        case WORKLOAD_R80:
-            return generateReadUpdateOp(key, r, 0.80);
-
-        case WORKLOAD_R50:
-            return generateReadUpdateOp(key, r, 0.50);
-
-        case WORKLOAD_R75:
-            return generateReadUpdateOp(key, r, 0.75);
-
-        case WORKLOAD_R100:
-            return generateReadUpdateOp(key, r, 1.00);
-
+        case WORKLOAD_R0: return 0;
+        case WORKLOAD_R10: return 10;
+        case WORKLOAD_R20: return 20;
+        case WORKLOAD_R25: return 25;
+        case WORKLOAD_R40: return 40;
+        case WORKLOAD_A:
+        case WORKLOAD_F:
+        case WORKLOAD_R50: return 50;
+        case WORKLOAD_R60: return 60;
+        case WORKLOAD_R75: return 75;
+        case WORKLOAD_R80: return 80;
+        case WORKLOAD_B: return 95;
+        case WORKLOAD_R100: return 100;
+        }
+        return 0;
     }
 
-    return "READ " + key;
-}
+  public:
+    YCSBGenerator(uint32_t seed, uint32_t clientIndex)
+        : random((uint64_t{seed} << 32) | clientIndex), cdf(zipfian_n)
+    {
+        // Finite discrete Zipf. Rank k has mass k^(-alpha) / sum_j j^(-alpha).
+        double total = 0;
+        for (size_t i = 0; i < cdf.size(); ++i)
+        {
+            total += std::pow(static_cast<double>(i + 1), -zipfian_alpha);
+            cdf[i] = total;
+        }
+        for (double& probability : cdf)
+            probability /= total;
+    }
+
+    uint64_t zipfianNext()
+    {
+        auto it = std::upper_bound(cdf.begin(), cdf.end(), uniform());
+        return 1 + (it - cdf.begin());
+    }
+
+    std::string generateYCSBOp(unsigned readPercent = 0)
+    {
+        // Always consume three draws so changing the read mix preserves the
+        // key and candidate value at every position in this client's stream.
+        auto key = "user" + std::to_string(zipfianNext());
+        auto reads = readPercent ? readPercent : defaultReads();
+        bool read = uniform() < reads / 100.0;
+        auto value = random() >> 33; // Preserve the original 31-bit value range.
+        if (read)
+            return "READ " + key;
+        auto op = !readPercent && currentWorkload == WORKLOAD_F ? "RMW " : "UPDATE ";
+        return op + key + " val" + std::to_string(value);
+    }
+};
 } // namespace workload

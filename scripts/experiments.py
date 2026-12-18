@@ -114,7 +114,7 @@ def run(study, platform="local", *, execute=False, resume=False, cloud=None, res
         modified = False
     save(work/"manifest.json", dict(study=study, platform=platform, trials=trials,
         created_utc=datetime.now(timezone.utc).isoformat(), revision=revision,
-        modified=modified, source_sha256=source_hash, benchmark_version=9,
+        modified=modified, source_sha256=source_hash, benchmark_version=10,
         deltas=[options.get("delta_ms", 1000), options.get("iths_delta_ms", 1000)]))
     with runner as launch:
         for t in trials:
