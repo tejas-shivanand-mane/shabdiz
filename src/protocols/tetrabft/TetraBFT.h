@@ -225,12 +225,22 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
         change(first, target);
     }
 
+    // The immediate parent may only have been voted for. Across an empty
+    // descendant the last data block has already been notarized.
+    std::string const& priorData(Block const& parent, Slot const& prev) const
+    {
+        if (!parent.data.empty() || !prev.lastReal)
+            return parent.data;
+        return slots.at(prev.lastReal).notarizedBlock.data;
+    }
+
     bool extends(Block const& b, Block const& parent, Slot const& prev, uint64_t r)
     {
         if (b.parent != parent.hash)
             return false;
         return b.data.empty() ? prev.lastReal && r - prev.lastReal <= 3
-                              : node.sequence(b.data) == prev.batches + 1;
+                              : node.sequence(b.data) == prev.batches + 1 &&
+                                    node.follows(b.data, priorData(parent, prev));
     }
 
     void propose(uint64_t r, Slot& s, Round& round, Block const& parent)
@@ -263,7 +273,7 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
                 b = best->block;
             else
             {
-                auto data = node.input(prev.batches + 1);
+                auto data = node.input(prev.batches + 1, priorData(parent, prev));
                 if (!data && (!prev.lastReal || r - prev.lastReal > 3))
                     return;
                 b.parent = parent.hash;

@@ -47,7 +47,7 @@ def plans():
     assert all(plan(key,"local") for key in LOCAL)
     expect_rejection(lambda:plan("failure","gcp",sizes=[7]))
     expect_rejection(lambda:plan("size","local",sizes=[8]))
-    expect_rejection(lambda:plan("load","local",loads=[(3,1,100)]))
+    assert plan("load","local",loads=[(3,1,100)])[0]["active_clients"] == 3
     expect_rejection(lambda:plan("reads","gcp",ratios=[101]))
     print(f"Verified {sum(map(len,cloud.values()))} GCP trial definitions and all local plans")
 
@@ -119,6 +119,14 @@ def process_checks():
         assert result["proposals"] == result["real_proposals"] == result["empty_proposals"] == 0
         assert result["empty_proposal_pct"] is None and result["pipeline_utilization_pct"] is None
         assert len(analyze("reads",session=path,window=(1,3),show=False))==2
+
+        # Three clients cannot contribute identical shares of 100. Exercise
+        # pipelining and ACK resubscription with a single global drain target.
+        path = run("failure", execute=True, results=tmp, protocols=["tetrabft"], sizes=[4],
+                   crashes=[(1,1)], duration=4, start=0, loads=[(3,1,167)])
+        report = json.loads(next((path/"tetrabft").glob("*/repeat-01/client.json")).read_text())
+        assert report["verified_ids"] == "2,3,4" and report["batching"] == "leader_fifo"
+        assert 0 <= report["partial_ops"] < 100 and report["post_crash_ops_sec"] > 0
 
 
 if __name__=="__main__":

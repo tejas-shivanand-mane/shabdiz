@@ -147,7 +147,8 @@ Client::report() const
               << "{\"protocol\":\"" << config.protocol << "\""
               << ",\"pipeline\":" << pipeline
               << ",\"catch_up\":" << catchUp
-              << ",\"benchmark_version\":10"
+              << ",\"benchmark_version\":11"
+              << ",\"batching\":\"leader_fifo\""
               << ",\"workload_seed\":" << config.workloadSeed
               << ",\"zipfian_n\":" << workload::zipfian_n
               << ",\"zipfian_alpha\":" << workload::zipfian_alpha

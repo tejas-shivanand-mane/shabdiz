@@ -137,7 +137,7 @@ class Shabdiz final : public Protocol
         auto it = blocks.find(parent);
         if (it == blocks.end())
             return {};
-        return node.input(node.sequence(it->second.data) + 1);
+        return node.input(node.sequence(it->second.data) + 1, it->second.data);
     }
 
     void flush()
@@ -202,13 +202,13 @@ class Shabdiz final : public Protocol
                  [this](auto const& data) { return node.valid(data); },
                  node.config.memory == "never_pruned", false, node.config.pipeline, node.config.catchUp,
                  [this](Block const& parent, Block const& child) {
-                     // The benchmark only admits consecutive client groups.
+                     // Each branch must extend the exact sender counts of its parent.
                      // Check the edge before voting and during catch-up.
                      if (Engine::isLeaderPoolBlock(child.data) ||
                          Engine::isLeaderPoolBlock(parent.data))
                          return false;
-                     auto prior = parent.view ? node.sequence(parent.data) : 0;
-                     return node.sequence(child.data) == prior + 1;
+                     return parent.view ? node.follows(child.data, parent.data)
+                                        : node.sequence(child.data) == 1;
                  }) {}
 
     void start() override

@@ -450,7 +450,7 @@ def check_load_overview(analysis):
             trials = plan("load", "gcp", sizes=[16], protocols=modes, loads=selection,
                           start=0, end=2, duration=2)
             work = prepare_run(root, trials)
-            save(work / "manifest.json", dict(platform="gcp", study="load", benchmark_version=10,
+            save(work / "manifest.json", dict(platform="gcp", study="load", benchmark_version=11,
                  trials=trials, revision=build*40, source_sha256=build*64, modified=False,
                  environment={"image": "image-" + build, "machine": "e2-standard-4"},
                  created_utc="2026-01-01T00:00:00Z"))
@@ -465,7 +465,7 @@ def check_load_overview(analysis):
                 pbft = mode.startswith("pbft")
                 fields = {k: t[k] for k in ("protocol", "replicas", "in_flight", "active_clients",
                           "client_threads", "replica_delay_us", "batch_size", "read_percent")}
-                save(folder / "client.json", dict(**fields, benchmark_version=10, verified_replicas=16,
+                save(folder / "client.json", dict(**fields, benchmark_version=11, batching="leader_fifo", verified_replicas=16,
                      workload_seed=t["repeat"], zipfian_n=1000000, zipfian_alpha=0.99,
                      verified_ids=",".join(map(str, range(1, 17))), skip_failed_leaders=t["hints"],
                      pipeline=t["pipeline"] if mode=="shabdiz" else None,
@@ -580,13 +580,26 @@ def check_load_overview(analysis):
         assert all(value == 100 for line in utilization for value in line.get_ydata())
         assert len(pd.read_csv(out/"group-01/paired.csv")) == 29
 
-        for wrong in [dict(workload_seed=2), dict(zipfian_n=3), dict(zipfian_alpha=1), dict(benchmark_version=9)]:
+        for wrong in [dict(workload_seed=2), dict(zipfian_n=3), dict(zipfian_alpha=1),
+                      dict(batching="fixed"), dict(partial_ops=100), dict(benchmark_version=9)]:
             save(client, {**raw, **wrong})
             try:
                 analysis["verify"](client.parent, old)
             except ValueError:
                 continue
             raise AssertionError(f"Accepted inconsistent workload {wrong}")
+        # A fixed-group result is readable separately but cannot enter
+        # the leader-selected calibration, even on the same workload seed.
+        manifest["benchmark_version"] = raw["benchmark_version"] = 10
+        del old["batching"], raw["batching"]
+        save(legacy/"manifest.json", manifest)
+        save(legacy/"repeat-01/plan.json", old)
+        save(client, raw)
+        analysis["verify"](client.parent, old)
+        for group_results in (result_groups, analysis["result_groups"]):
+            groups = group_results(root, "gcp", "load")
+            assert sum(len(g["trials"]) for g in groups) == 40
+            assert all(g["benchmark_version"] == 11 for g in groups)
         # Version 9 can be inspected on its own. A new study must never
         # connect a three-key result to a corrected Zipf curve.
         manifest["benchmark_version"] = raw["benchmark_version"] = 9
@@ -600,7 +613,7 @@ def check_load_overview(analysis):
         save(client, raw)
         groups = analysis["result_groups"](root, "gcp", "load")
         assert sum(len(g["trials"]) for g in groups) == 40
-        assert all(g["benchmark_version"] == 10 for g in groups)
+        assert all(g["benchmark_version"] == 11 for g in groups)
         archive = Path(tmp)/"old"
         shutil.copytree(legacy, archive/"shabdiz"/legacy.name)
         with patch.dict(analysis, FORMATS=(), display=shown.append):

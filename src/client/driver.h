@@ -11,9 +11,9 @@ struct Trial
     double meanMs() const { return double(latencyUs) / measured / 1000.0; }
 };
 
-// Callback returns this client's share of writes in complete global batches.
-using DrainTarget = std::function<uint64_t(uint64_t)>;
+// After all senders stop, poll the global count of complete batches and READs.
+using Drained = std::function<bool(uint64_t sent, uint64_t reads, uint64_t acked)>;
 Trial runWorkload(Config const&, std::set<unsigned> const&, unsigned index,
-                  uint64_t startMs, DrainTarget const&);
+                  uint64_t startMs, Drained const&);
 Trial runClients(Config const&, std::set<unsigned> const&, std::string const& keys);
 void serveLoad(Config const&, unsigned index, std::string const& keys);

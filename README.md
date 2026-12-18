@@ -48,10 +48,10 @@ jupyter lab
 
 Each experiment is one self-contained cell. Review `OPTIONS` and run that cell.
 Every protocol defaults to `input_window_batches=8` per replica. The client
-load independently sets the number of outstanding requests. Benchmark 10
-samples one million keys with a discrete Zipf distribution (exponent 0.99).
-Rerun calibration and comparisons after upgrading from version 9, whose
-generator produced only three keys.
+load sets a separate limit on outstanding requests. In benchmark 11, leaders
+fill each [batch](docs/benchmark.md#read-the-results) with eligible writes
+in arrival order. Each client can contribute any number of writes.
+Rerun calibration and comparisons after upgrading from fixed client groups.
 
 To reproduce the **pipelining comparison**, run section 5 of `RunLocal.ipynb`.
 It compares pipelining on and off with 0, 5, and 10 ms of added one-way delay

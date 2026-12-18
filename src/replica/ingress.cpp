@@ -10,8 +10,7 @@ Ingress::Ingress(Config const& config, unsigned id, Network& transport,
                  std::function<void()> callback)
     : network(transport), initialReply(id == 1), allowReads(config.readPercent != 0), maxPending(config.inFlight / config.clientThreads),
       onReady(std::move(callback)),
-      window(config.batchSize, config.inputWindowBatches,
-             config.clients() > 1 && config.readPercent ? config.inFlight / config.batchSize : 0)
+      window(config.batchSize, config.clientThreads, config.inFlight)
 {
 }
 

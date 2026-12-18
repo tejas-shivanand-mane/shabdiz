@@ -10,60 +10,86 @@ using namespace workload;
 int
 main()
 {
-    ClientOpWindow window(2, 2);
-    TransactionBatch batch;
-    auto submit = [&](unsigned id) {
-        std::string txn = std::to_string(id) + ":UPDATE user1 val" +
-                          std::to_string(id) + ":12345:client-0";
-        return window.insert(Transaction::deserialize(txn), {100 + id, {}}, true);
-    };
-    // Workers may interleave. Groups and the operation order remain deterministic.
     using Admission = ClientOpWindow::Admission;
-    assert(submit(1) == Admission::Buffered);
-    assert(submit(3) == Admission::Buffered);
-    assert(submit(2) == Admission::Ready);
-    assert(!window.take(batch));
-    assert(submit(0) == Admission::Ready);
-    assert(window.take(batch));
-    auto data = batch.serialize();
-    assert(clientOpGroup(data, 2) == 0);
-    assert(data == "0:UPDATE user1 val0:12345:client-0|1:UPDATE user1 val1:12345:client-0");
-    workload::BatchCache cache(2);
-    auto parsed = cache.get(data);
-    assert(parsed && parsed->size() == 2);
+    ClientOpWindow leader(4, 2, 12), backup(4, 2, 12);
+    auto submit = [](ClientOpWindow& pool, unsigned id, bool reply = true) {
+        Transaction txn{id, "UPDATE user1 val" + std::to_string(id), 12345, "client"};
+        return pool.insert(std::move(txn), {100 + id, {}}, reply);
+    };
+    // No fixed split. One sender alone can fill the first proposal.
+    for (auto id : {0, 2, 4})
+        assert(submit(leader, id) == Admission::Buffered);
+    assert(submit(leader, 6) == Admission::Ready);
+    for (auto id : {1, 3, 5, 8})
+        submit(leader, id);
+    // Another leader sees the same traffic in a different order.
+    for (auto id : {1, 0, 3, 5, 2, 4, 6, 8})
+        submit(backup, id);
+    auto propose = [](ClientOpWindow& pool, unsigned seq, Frontier const& start) {
+        TransactionBatch batch;
+        assert(pool.select(start, batch));
+        return batchHeader(seq, start) + batch.serialize();
+    };
+    Frontier initial{0, 0};
+    BatchCache cache(4, 2);
+    auto first = cache.get(propose(leader, 1, initial));
+    auto fork = cache.get(propose(backup, 1, initial));
+    assert(first && fork && first->after == Frontier({4, 0}) && fork->after == Frontier({1, 3}));
+    // Exclude the actual parent's writes. A discarded branch reserves nothing.
+    auto second = cache.get(propose(backup, 2, first->after));
+    auto alternate = cache.get(propose(leader, 2, fork->after));
+    assert(second && alternate && second->after == Frontier({5, 3}));
+    assert(second->ops.front().id == 1 && alternate->ops.front().id == 2);
+    TransactionBatch none;
+    assert(!leader.select(second->after, none));
+    assert(!backup.select(alternate->after, none));
+    for (auto pool : {&leader, &backup})
+    {
+        auto acks = pool->finish(*first);
+        assert(acks.size() == 4 && acks[1].batchId == 102 && acks[3].batchId == 106);
+        assert(submit(*pool, 4) == Admission::Committed);
+        try
+        {
+            pool->finish(*alternate);
+            assert(false);
+        }
+        catch (std::runtime_error const&) {}
+        assert(pool->finish(*second).size() == 4);
+    }
     std::unordered_map<std::string, std::string> state;
-    workload::applyBatch(*parsed, state);
-    assert(state.at("user1") == "val1");
-    assert(!cache.get("0:UPDATE k v:1:c|0:UPDATE k v:1:c"));
-    assert(!cache.get("1:UPDATE k v:1:c|2:UPDATE k v:1:c")); // unaligned group
-    assert(!cache.get("0:UPDATE k:1:c|1:UPDATE k v:1:c"));   // missing value
-    assert(!cache.get("0:DELETE k:1:c|1:UPDATE k v:1:c"));   // unknown operation
-    assert(!cache.get("0:UPDATE k v:1:c|1:UPDATE k v:1:c|"));
-    assert(cache.get("2:READ k:1:c|3:RMW k v:1:c"));
-    auto acks = window.finish(0);
-    assert(acks.size() == 2 && acks[0].batchId == 101 && acks[1].batchId == 100);
-    assert(submit(0) == Admission::Committed);
-    assert(window.take(batch) && clientOpGroup(batch.serialize(), 2) == 1);
-    assert(window.finish(1).size() == 2);
-    assert(!window.take(batch));
+    applyBatch(*first, state);
+    applyBatch(*second, state);
+    assert(state.at("user1") == "val8");
 
-    // A ninth buffered group becomes eligible only when the first executes.
-    ClientOpWindow wide(1, 8, 1);
-    for (unsigned i = 0; i < 9; ++i)
-        assert(wide.insert({i, "UPDATE k v", 10, "c"}, {}, false) == Admission::Ready);
-    for (unsigned i = 0; i < 8; ++i)
-        assert(wide.take(batch) && batch.transactions.front().txnId == i);
-    assert(!wide.take(batch));
-    wide.finish(0);
-    assert(wide.take(batch) && batch.transactions.front().txnId == 8);
+    BatchCache small(2, 2);
+    assert(small.get("1#0,0,0:UPDATE k v:1:c|2:UPDATE k v:1:c"));
+    assert(!small.get("1#0,0,0:UPDATE k v:1:c|0:UPDATE k v:1:c")); // duplicate
+    assert(!small.get("1#0,0,0:UPDATE k v:1:c|4:UPDATE k v:1:c")); // skipped write
+    assert(!small.get("2#0,0,0:UPDATE k v:1:c|2:UPDATE k v:1:c")); // wrong offset
+    assert(!small.get("2#1,1,0:UPDATE k v:1:c|3:UPDATE k v:1:c")); // replay
+    assert(!small.get("1#0,0,0:UPDATE k:1:c|1:UPDATE k v:1:c"));
+    assert(!small.get("1#0,0,0:DELETE k:1:c|1:UPDATE k v:1:c"));
+    assert(!small.get("1#0,0,0:UPDATE k v:1:c|1:UPDATE k v:1:c|"));
+    assert(!small.get("0:READ k:1:c|1:RMW k v:1:c")); // legacy encoding
 
-    ClientOpWindow fallback(2, 2);
-    assert(fallback.insert({0, "UPDATE k v", 10, "c"}, {1, {}}, false) == Admission::Buffered);
-    assert(!fallback.subscribe(0, {1, {}}));
-    auto outstanding = fallback.finish(0);
-    assert(outstanding.size() == 1 && outstanding[0].batchId == 1);
-    assert(fallback.subscribe(0, {1, {}})); // already executed at failover
-    assert(fallback.finish(0).empty());
+    ClientOpWindow fallback(4, 2, 8);
+    submit(fallback, 0, false);
+    assert(!fallback.subscribe(0, {101, {}}));
+    auto outstanding = fallback.finish(*first);
+    assert(outstanding.size() == 1 && outstanding[0].batchId == 101);
+    assert(fallback.subscribe(0, {1, {}}));
+    assert(submit(fallback, 2) == Admission::Committed); // frame after proposal
+    assert(submit(fallback, 1) == Admission::Buffered);  // other stream still pending
+    assert(!fallback.drained());
+    try
+    {
+        fallback.insert({4, "UPDATE wrong key", 0, "client"}, {}, false);
+        assert(false);
+    }
+    catch (std::runtime_error const&) {}
+    assert(submit(fallback, 4) == Admission::Committed);
+    assert(submit(fallback, 6) == Admission::Committed);
+    assert(fallback.drained());
 
     Writer frame;
     frame.u32(0x12345678);
@@ -80,5 +106,5 @@ main()
         assert(false);
     }
     catch (std::runtime_error const&) {}
-    std::cout << "Individual writes, group ordering, ACK IDs and wire checks passed\n";
+    std::cout << "Leader selection, fork recovery, ACK IDs and wire checks passed\n";
 }

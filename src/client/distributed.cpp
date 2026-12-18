@@ -89,16 +89,19 @@ Trial runClients(Config const& c, std::set<unsigned> const& ready, std::string c
     uint64_t start = c.startMs ? c.startMs : c.clientLead ? unixMs() + c.clientLead * 1000 : 0;
     for (auto& peer : peers)
         put(*peer, start);
-    auto result = runWorkload(c, ready, 0, start, [&](uint64_t writes) {
-        // Client i owns write IDs i, i+k, ... . Every group needs the
-        // same share from each client. Never pad or count a partial tail.
-        auto share = c.batchSize / c.clients();
+    // The final partial batch can belong to any combination of clients.
+    // Keep every ACK stream open until the global target has drained.
+    auto result = runWorkload(c, ready, 0, start, [&](uint64_t sent, uint64_t reads, uint64_t acked) {
         for (auto& peer : peers)
-            writes = std::min(writes, get(*peer));
-        auto target = writes / share * share;
+        {
+            sent += get(*peer);
+            reads += get(*peer);
+            acked += get(*peer);
+        }
+        bool complete = acked == sent - (sent - reads) % c.batchSize;
         for (auto& peer : peers)
-            put(*peer, target);
-        return target;
+            put(*peer, complete);
+        return complete;
     });
     auto first = result.startMs, last = first;
     for (auto& peer : peers)
@@ -129,9 +132,11 @@ void serveLoad(Config const& c, unsigned index, std::string const& keys)
     listener.accept(peer.next_layer());
     authenticate(peer, 0, c);
     auto ids = c.members();
-    auto trial = runWorkload(c, {ids.begin(), ids.end()}, index, get(peer), [&](uint64_t writes) {
-        put(peer, writes);
-        return get(peer);
+    auto trial = runWorkload(c, {ids.begin(), ids.end()}, index, get(peer), [&](uint64_t sent, uint64_t reads, uint64_t acked) {
+        put(peer, sent);
+        put(peer, reads);
+        put(peer, acked);
+        return get(peer) != 0;
     });
     for (auto n : {trial.sent, trial.acked, trial.measured, trial.reads, trial.latencyUs, trial.startMs})
         put(peer, n);

@@ -19,7 +19,7 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
     {
         RBC rbc;
         std::string hash, data;
-        uint64_t parent = 0, batches = 0;
+        uint64_t parent = 0, batches = 0, lastReal = 0;
         bool direct = false, fetched = false, safe = false;
         std::set<unsigned> replied;
         bool timedOut = false, disabled = false;
@@ -109,6 +109,13 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
             slots.erase(slots.begin());
     }
 
+    std::string const& priorData(uint64_t parent) const
+    {
+        auto last = slots.at(parent).lastReal;
+        static const std::string empty;
+        return last > finalized ? slots.at(last).data : empty;
+    }
+
     void advance(uint64_t r, Slot& s)
     {
         if (s.hash.empty() || (s.rbc.delivered() && s.hash != s.rbc.digest()))
@@ -119,9 +126,11 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
         if (eligible)
         {
             auto previous = slots.at(s.parent).batches;
-            if (!s.data.empty() && node.sequence(s.data) != previous + 1)
+            if (!s.data.empty() && (node.sequence(s.data) != previous + 1 ||
+                                    !node.follows(s.data, priorData(s.parent))))
                 return;
             s.batches = previous + !s.data.empty();
+            s.lastReal = s.data.empty() ? slots.at(s.parent).lastReal : r;
         }
         progressRBC(r, s, s.hash, eligible && current == r && !s.timedOut);
         if (eligible && s.rbc.delivered())
@@ -148,7 +157,7 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
                 while (parent > finalized && !slots.at(parent).safe)
                     --parent;
                 auto batches = slots.at(parent).batches;
-                auto data = node.input(batches + 1);
+                auto data = node.input(batches + 1, priorData(parent));
                 // An empty child can finish a safe parent that did not get
                 // enough commits. Avoid generating empty blocks while idle.
                 auto const& tip = slots.at(parent);

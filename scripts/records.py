@@ -56,8 +56,12 @@ def verify(folder, t):
               "replica_delay_us", "batch_size", "read_percent")
     fields = {k: t[k] for k in shared}
     shab, pbft = t["protocol"] == "shabdiz", t["protocol"].startswith("pbft")
-    version = 10 if "workload_seed" in t else 9
-    if version == 10:
+    version = 11 if "batching" in t else 10 if "workload_seed" in t else 9
+    if version == 11:
+        require(t["batching"] == "leader_fifo" and 0 <= r["partial_ops"] < t["batch_size"],
+                "Expected leader-selected batches and at most one incomplete tail")
+        fields["batching"] = t["batching"]
+    if version >= 10:
         require(t["workload_seed"] == t["repeat"], "Unexpected workload seed for repetition")
         fields.update(workload_seed=t["workload_seed"], zipfian_n=1000000, zipfian_alpha=0.99)
     fields.update(benchmark_version=version, verified_ids=ids, verified_replicas=len(expected),

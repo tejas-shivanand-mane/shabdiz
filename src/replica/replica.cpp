@@ -2,9 +2,8 @@
 
 Replica::Replica(Config const& cfg, unsigned id, Network& transport, std::string const& keyDir)
     : config(cfg), self(id), network(transport),
-      cache(cfg.batchSize),
+      committed(cfg.clientThreads), cache(cfg.batchSize, cfg.clientThreads),
       ingress(cfg, id, transport, [this] {
-          stage();
           protocol->inputAvailable();
       })
 {
@@ -22,59 +21,64 @@ Replica::ready()
 uint64_t
 Replica::sequence(std::string const& batch) const
 {
-    return std::stoull(batch) / config.batchSize + 1;
+    return std::stoull(batch);
 }
 
 bool
 Replica::valid(std::string const& batch)
 {
-    // All modes use the same single-pass parser, including the
-    // consecutive write ID and batch alignment checks.
-    return batch.size() <= 90000 && cache.get(batch);
+    auto data = cache.get(batch);
+    return data && (data->sequence != executed + 1 || data->before == committed);
 }
 
-void
-Replica::stage()
+bool
+Replica::follows(std::string const& child, std::string const& parent)
 {
-    workload::TransactionBatch input;
-    while (ingress.window.take(input))
-    {
-        auto seq = input.transactions.front().txnId / config.batchSize + 1;
-        auto data = input.serialize();
-        if (data.size() > 90000)
-            throw std::runtime_error("Batch exceeds 90000 bytes. Reduce batch_size.");
-        if (!valid(data))
-            throw std::runtime_error("Invalid local client group");
-        pending.emplace(seq, std::move(data));
-    }
+    if (parent.empty())
+        return sequence(child) == executed + 1 && valid(child);
+    auto prior = cache.get(parent);
+    if (!prior)
+        return false;
+    auto expected = prior->after;
+    auto data = cache.get(child);
+    return data && data->sequence == sequence(parent) + 1 && data->before == expected;
 }
 
 std::optional<std::string>
-Replica::input(uint64_t seq)
+Replica::input(uint64_t seq, std::string const& parent)
 {
-    // A vote can make the leader eligible before the ready callback runs.
-    if (!pending.count(seq))
-        stage();
-    auto it = pending.find(seq);
-    if (it == pending.end())
+    // The window bounds speculative depth, independently of client concurrency.
+    if (seq <= executed || seq - executed > config.inputWindowBatches)
         return {};
-    return it->second;
+    auto next = committed;
+    if (seq != executed + 1)
+    {
+        auto prior = cache.get(parent);
+        if (!prior || prior->sequence != seq - 1)
+            return {};
+        next = prior->after;
+    }
+    workload::TransactionBatch batch;
+    if (!ingress.window.select(next, batch))
+        return {};
+    auto data = workload::batchHeader(seq, next) + batch.serialize();
+    if (!valid(data))
+        throw std::runtime_error("Invalid leader batch or batch exceeds 90000 bytes");
+    return data;
 }
 
 void
 Replica::commit(std::string const& batch)
 {
     auto data = cache.get(batch);
-    if (!data || sequence(batch) != executed + 1)
+    if (!data || data->sequence != executed + 1 || data->before != committed)
         throw std::runtime_error("Invalid or out-of-order decision");
-    auto local = pending.find(executed + 1);
-    if (local != pending.end() && local->second != batch)
-        throw std::runtime_error("Decision differs from client input");
     workload::applyBatch(*data, values);
-    applied += data->size();
+    applied += data->ops.size();
     history = digest(history + batch);
-    auto acks = ingress.window.finish(executed); // zero-based client group
-    pending.erase(++executed);
+    auto acks = ingress.window.finish(*data);
+    committed = data->after;
+    ++executed;
     if (!acks.empty() && workload::sendCommittedAcks(acks))
         throw std::runtime_error("Client ACK failed");
 }
@@ -85,6 +89,8 @@ Replica::reportIfFinished()
     if (!sent || resultSent || ingress.closed != config.clientThreads ||
         executed < *sent / config.batchSize)
         return;
+    if (!ingress.window.drained())
+        throw std::runtime_error("Missing client frames or undrained complete batch");
     Writer result(Tag::Result);
     result.u64(ingress.received);
     result.u64(executed);
@@ -110,10 +116,6 @@ Replica::receive(unsigned from, Tag tag, Reader& frame)
     {
         sent = frame.u64(); // committed writes only
         frame.finish();
-        // A faster load generator can leave more than two partial groups
-        // queued behind a slower one. All complete groups already have ACKs.
-        if (config.clients() > 1)
-            ingress.window.closeTail(*sent / config.batchSize);
         protocol->workloadFinished(*sent / config.batchSize);
     }
     else if (from == 0 && tag == Tag::Stop)

@@ -176,8 +176,7 @@ def plan(study, platform, **overrides):
                 clients, threads, window = cfg.get("protocol_loads", {}).get(mode, load)
                 limit = clients * threads * window
                 require(all(type(x) is int and x > 0 for x in (clients, threads, window)) and
-                        cfg["batch"] <= limit <= 1000000 and clients*threads <= 256 and
-                        cfg["batch"] % clients == 0, "Check load and batch size")
+                        cfg["batch"] <= limit <= 1000000 and clients*threads <= 256, "Check load and batch size")
                 require(0 <= delay <= 1000, "Invalid delay")
                 client_zones = cfg.get("client_zones", [cfg["zone"]] * clients)[:clients]
                 require(len(client_zones) == clients and all(re.fullmatch(r"[a-z][a-z0-9-]*", z)
@@ -186,7 +185,7 @@ def plan(study, platform, **overrides):
                     mode=mode, protocol="shabdiz" if mode == "shabdiz_off" else mode,
                     pipeline=mode != "shabdiz_off", catch_up=cfg["catch_up"], hints=cfg["hints"],
                     iths_rotate=cfg["iths_rotate"], replicas=n, batch_size=cfg["batch"],
-                    input_window_batches=window_batches, workload_seed=rep,
+                    input_window_batches=window_batches, workload_seed=rep, batching="leader_fifo",
                     active_clients=clients, threads_per_client=threads, in_flight=limit,
                     client_threads=clients*threads, read_percent=ratio, replica_delay_us=round(delay*1000),
                     duration=duration, start=start, end=end, lead=max(cfg["lead"], int(clients>1)),

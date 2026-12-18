@@ -15,15 +15,33 @@ namespace workload
 {
 struct Operation
 {
-    bool write;
+    uint64_t id;
+    std::string payload;
     std::string key, value;
 };
-using Batch = std::vector<Operation>;
+// Number of writes ordered from each sender, independent of read traffic.
+// A batch carries its starting counts. Its ending counts follow from the IDs.
+using Frontier = std::vector<uint64_t>;
+struct Batch
+{
+    uint64_t sequence;
+    Frontier before, after;
+    std::vector<Operation> ops;
+};
+
+inline std::string
+batchHeader(uint64_t sequence, Frontier const& before)
+{
+    std::string result = std::to_string(sequence) + "#";
+    for (auto count : before)
+        result += std::to_string(count) + ",";
+    return result;
+}
 
 // All protocols validate local and remote batches with the same single pass.
 // Retain parsed operations for execution.
 inline std::optional<Batch>
-parseBatch(std::string_view data, size_t batchSize)
+parseBatch(std::string_view data, size_t batchSize, size_t streams)
 {
     if (data.empty() || !batchSize || data.size() > 90000)
         return {};
@@ -47,8 +65,27 @@ parseBatch(std::string_view data, size_t batchSize)
         return word;
     };
     Batch result;
-    result.reserve(batchSize);
-    uint64_t firstId = 0;
+    auto sep = data.find('#');
+    if (!streams || sep == data.npos || !parseNumber(data.substr(0, sep), result.sequence) ||
+        !result.sequence || result.sequence > UINT64_MAX / batchSize)
+        return {};
+    data.remove_prefix(sep + 1);
+    uint64_t remaining = (result.sequence - 1) * batchSize;
+    for (size_t i = 0; i < streams; ++i)
+    {
+        uint64_t count;
+        auto comma = data.find(',');
+        if (comma == data.npos || !parseNumber(data.substr(0, comma), count) ||
+            count > remaining)
+            return {};
+        result.before.push_back(count);
+        remaining -= count;
+        data.remove_prefix(comma + 1);
+    }
+    if (remaining)
+        return {};
+    result.after = result.before;
+    result.ops.reserve(batchSize);
     while (!data.empty())
     {
         auto separator = data.find('|');
@@ -62,22 +99,15 @@ parseBatch(std::string_view data, size_t batchSize)
             !parseNumber(txn.substr(b + 1, c - b - 1), timestamp))
             return {};
         auto payload = txn.substr(a + 1, b - a - 1);
-        auto op = token(payload), key = token(payload);
-        bool write = op == "UPDATE" || op == "RMW";
-        auto value = write ? token(payload) : std::string_view{};
-        if (result.empty())
-        {
-            if (id % batchSize != 0)
-                return {};
-            firstId = id;
-        }
-        else if (id < firstId || id - firstId != result.size())
+        auto fields = payload;
+        auto op = token(fields), key = token(fields), value = token(fields);
+        auto& next = result.after[id % streams];
+        if (op != "UPDATE" || key.empty() || value.empty() || !token(fields).empty() ||
+            id == UINT64_MAX || id / streams != next)
             return {};
-        if ((!write && op != "READ") || key.empty() ||
-            (write && value.empty()) || !token(payload).empty())
-            return {};
-        result.push_back({write, std::string(key), std::string(value)});
-        if (result.size() > batchSize)
+        ++next;
+        result.ops.push_back({id, std::string(payload), std::string(key), std::string(value)});
+        if (result.ops.size() > batchSize)
             return {};
         if (separator == data.npos)
             break;
@@ -85,7 +115,7 @@ parseBatch(std::string_view data, size_t batchSize)
         if (data.empty())
             return {};
     }
-    if (result.size() != batchSize)
+    if (result.ops.size() != batchSize)
         return {};
     return result;
 }
@@ -94,24 +124,19 @@ template <class Store>
 void
 applyBatch(Batch const& batch, Store& store)
 {
-    for (auto const& op : batch)
-    {
-        if (op.write)
-            store[op.key] = op.value;
-        else
-            (void)store.find(op.key);
-    }
+    for (auto const& op : batch.ops)
+        store[op.key] = op.value;
 }
 
 // Validation and execution may see the same batch in overlapping rounds.
 // Cache entries match the exact serialized bytes.
 class BatchCache
 {
-    size_t mBatchSize;
+    size_t mBatchSize, mStreams;
     std::deque<std::pair<std::string, Batch>> mRecent;
 
   public:
-    explicit BatchCache(size_t batchSize) : mBatchSize(batchSize)
+    BatchCache(size_t batchSize, size_t streams) : mBatchSize(batchSize), mStreams(streams)
     {
     }
 
@@ -121,7 +146,7 @@ class BatchCache
         for (auto const& entry : mRecent)
             if (entry.first == data)
                 return &entry.second;
-        auto parsed = parseBatch(data, mBatchSize);
+        auto parsed = parseBatch(data, mBatchSize, mStreams);
         if (!parsed)
             return nullptr;
         mRecent.emplace_front(data, std::move(*parsed));

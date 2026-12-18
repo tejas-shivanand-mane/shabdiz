@@ -3,7 +3,6 @@
 #include "ingress.h"
 #include "protocols/protocol.h"
 #include "workload/Batch.h"
-#include <map>
 #include <unordered_map>
 
 struct Replica : Network::Handler
@@ -28,14 +27,15 @@ struct Replica : Network::Handler
     }
     void tick() override;
 
-    std::optional<std::string> input(uint64_t seq);
+    std::optional<std::string> input(uint64_t seq, std::string const& parent = {});
+    bool follows(std::string const& child, std::string const& parent);
     void commit(std::string const& batch);
     uint64_t sequence(std::string const& batch) const;
     bool valid(std::string const& batch);
 
   private:
     std::unique_ptr<Protocol> protocol;
-    std::map<uint64_t, std::string> pending;
+    workload::Frontier committed;
     std::unordered_map<std::string, std::string> values;
     workload::BatchCache cache;
     std::string history;
@@ -44,6 +44,5 @@ struct Replica : Network::Handler
     bool resultSent = false;
     Ingress ingress;
 
-    void stage();
     void reportIfFinished();
 };

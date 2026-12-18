@@ -1,192 +1,159 @@
 // Adapted for this benchmark. See NOTICE for attribution and changes.
-// Deterministic server-side grouping of writes delivered by the clients.
 #pragma once
+#include "Batch.h"
 #include "Transaction.h"
 #include "ClientAckStream.h"
-#include <charconv>
-#include <chrono>
+#include <algorithm>
 #include <condition_variable>
-#include <optional>
-#include <string_view>
-#include <map>
+#include <list>
 #include <mutex>
-#include <set>
+#include <stdexcept>
+#include <unordered_map>
 
 namespace workload
 {
-// All replicas use exactly the same operation groups even if different
-// client threads reach different replicas first.
-inline std::optional<uint64_t>
-clientOpGroup(std::string_view bytes, size_t size)
-{
-    if (!size)
-        return {};
-    uint64_t first = 0;
-    for (size_t i = 0; i < size; ++i)
-    {
-        auto colon = bytes.find(':');
-        auto next = bytes.find('|');
-        if (colon == bytes.npos || colon > next ||
-            (next == bytes.npos) != (i + 1 == size))
-            return {};
-        uint64_t id;
-        auto end = bytes.data() + colon;
-        auto result = std::from_chars(bytes.data(), end, id);
-        if (result.ec != std::errc{} || result.ptr != end)
-            return {};
-        if (i == 0)
-            first = id;
-        if (first % size || id < first || id - first != i)
-            return {};
-        if (next != bytes.npos)
-            bytes.remove_prefix(next + 1);
-    }
-    return first / size;
-}
-
+// One ordered TCP stream per sender. Arrival order can differ across replicas.
+// Only the proposal fixes a batch's order. Nothing leaves the pool until commit.
 class ClientOpWindow
 {
-    struct Group
+    struct Entry
     {
-        std::map<uint64_t, Transaction> ops;
+        Transaction txn;
         std::vector<ClientAck> acks;
-        bool taken = false;
-        std::chrono::steady_clock::time_point filledAt{};
     };
-    bool mStopped = false;
-    uint64_t mLimit = UINT64_MAX;
-    size_t const mSize, mActiveGroups, mBufferGroups;
-    uint64_t mFirst = 0;
-    std::map<uint64_t, Group> mGroups;
-    std::set<uint64_t> mFinished;
-    mutable std::mutex mMutex;
-    std::condition_variable mSpace;
+    using Queue = std::list<Entry>;
+    Queue queue;
+    std::unordered_map<uint64_t, Queue::iterator> pending;
+    // A proposal can reach a follower before the original socket frame.
+    // Compare those payloads too, even if the ACK source changes.
+    std::unordered_map<uint64_t, std::string> awaitingFrame;
+    Frontier executed;
+    size_t const batchSize, capacity;
+    size_t notifyAt;
+    std::mutex mutex;
+    std::condition_variable space;
+    bool stopped = false;
 
-  public:
-    // Extra buffering lets final READs drain behind a partial write group.
-    // Only the active groups are eligible for proposals.
-    ClientOpWindow(size_t size, size_t active, size_t extra = 0)
-        : mSize(size), mActiveGroups(active), mBufferGroups(active + extra) {}
-    // Unblock readers before the standalone server joins them on shutdown.
-    void stop()
+    bool committed(uint64_t id) const
     {
-        std::lock_guard lock(mMutex);
-        mStopped = true;
-        mSpace.notify_all();
+        return id / executed.size() < executed[id % executed.size()];
     }
 
-    // Once every generator has finished, discard only groups which cannot
-    // be completed. Still process delayed frames for every complete group.
-    void closeTail(uint64_t groups)
+  public:
+    ClientOpWindow(size_t size, size_t streams, size_t limit)
+        : executed(streams), batchSize(size), capacity(limit), notifyAt(size) {}
+
+    void stop()
     {
-        std::lock_guard lock(mMutex);
-        mLimit = groups;
-        mSpace.notify_all();
+        std::lock_guard lock(mutex);
+        stopped = true;
+        space.notify_all();
     }
 
     enum class Admission { Buffered, Ready, Committed };
 
-    Admission
-    insert(Transaction txn, ClientAck const& ack, bool reply)
+    Admission insert(Transaction txn, ClientAck const& ack, bool reply)
     {
-        auto group = txn.txnId / mSize;
-        std::unique_lock lock(mMutex);
-        mSpace.wait(lock, [&] { return mStopped || group >= mLimit || group < mFirst || group - mFirst < mBufferGroups; });
-        if (mStopped || group >= mLimit)
+        auto id = txn.txnId;
+        std::unique_lock lock(mutex);
+        space.wait(lock, [&] {
+            return stopped || queue.size() < capacity || committed(id) || pending.contains(id);
+        });
+        if (stopped)
             return Admission::Buffered;
-        if (group < mFirst || mFinished.count(group))
+        if (committed(id))
+        {
+            auto late = awaitingFrame.find(id);
+            if (late != awaitingFrame.end())
+            {
+                if (late->second != txn.payload)
+                    throw std::runtime_error("Decision differs from late client write");
+                awaitingFrame.erase(late);
+            }
             return Admission::Committed;
-        auto& g = mGroups[group];
+        }
+        auto [it, added] = pending.try_emplace(id);
+        if (added)
+            it->second = queue.insert(queue.end(), {std::move(txn), {}});
+        else if (it->second->txn.serialize() != txn.serialize())
+            throw std::runtime_error("Conflicting client write");
         if (reply)
-            g.acks.push_back(ack);
-        if (g.taken)
+            it->second->acks.push_back(ack);
+        if (!added || queue.size() < notifyAt)
             return Admission::Buffered;
-        g.ops.try_emplace(txn.txnId, std::move(txn));
-        if (g.ops.size() != mSize)
-            return Admission::Buffered;
-        if (g.filledAt == std::chrono::steady_clock::time_point{})
-            g.filledAt = std::chrono::steady_clock::now();
+        notifyAt = queue.size() + batchSize;
         return Admission::Ready;
     }
 
-    // Register an ACK on a replacement stream after the client's original
-    // response replica failed. TCP ordering guarantees the write arrived first.
-    // finish() and registration share the lock so execution cannot lose an ACK.
-    bool
-    subscribe(uint64_t writeId, ClientAck const& ack)
+    // A subscription follows the original write on this sender's socket.
+    bool subscribe(uint64_t id, ClientAck const& ack)
     {
-        auto group = writeId / mSize;
-        std::lock_guard lock(mMutex);
-        if (group < mFirst || mFinished.count(group))
+        std::lock_guard lock(mutex);
+        if (committed(id))
             return true;
-        auto it = mGroups.find(group);
-        if (it == mGroups.end())
+        auto it = pending.find(id);
+        if (it == pending.end())
             throw std::runtime_error("Missing write for ACK subscription");
-        it->second.acks.push_back(ack);
+        it->second->acks.push_back(ack);
         return false;
     }
 
-    // Write IDs are interleaved across client processes, independently of READs.
-    // Assemble the same bytes at every replica even if its sockets interleave.
-    bool
-    take(TransactionBatch& batch, std::chrono::steady_clock::time_point* filledAt = nullptr)
+    // The parent's counts include speculative writes. Rebuilding another
+    // branch automatically makes its abandoned suffix eligible again.
+    bool select(Frontier next, TransactionBatch& batch)
     {
-        std::lock_guard lock(mMutex);
-        for (uint64_t index = mFirst; index - mFirst < mActiveGroups; ++index)
+        std::lock_guard lock(mutex);
+        if (queue.size() < batchSize)
+            return false;
+        batch.transactions.clear();
+        batch.transactions.reserve(batchSize);
+        for (auto const& entry : queue)
         {
-            if (mFinished.count(index))
+            auto id = entry.txn.txnId;
+            auto& count = next[id % next.size()];
+            if (id / next.size() != count)
                 continue;
-            auto it = mGroups.find(index);
-            if (it == mGroups.end())
-                return false;
-            auto& g = it->second;
-            if (g.taken)
-                continue;
-            if (g.ops.size() != mSize)
-                return false;
-            batch.transactions.clear();
-            batch.transactions.reserve(mSize);
-            for (auto& item : g.ops)
-                batch.transactions.push_back(std::move(item.second));
-            if (filledAt)
-                *filledAt = g.filledAt;
-            g.ops.clear();
-            g.taken = true;
-            return true;
+            ++count;
+            batch.transactions.push_back(entry.txn);
+            if (batch.transactions.size() == batchSize)
+                return true;
         }
+        notifyAt = queue.size() + batchSize - batch.transactions.size();
         return false;
     }
 
-    bool
-    executed(uint64_t group) const
+    // After all sockets close, only a single incomplete tail may remain.
+    bool drained()
     {
-        std::lock_guard lock(mMutex);
-        return group < mFirst || mFinished.count(group);
+        std::lock_guard lock(mutex);
+        return awaitingFrame.empty() && queue.size() < batchSize;
     }
 
-    // Called after local execution. A replica may commit from a proposal
-    // before the matching client frames reach its socket reader.
-    std::vector<ClientAck>
-    finish(uint64_t group)
+    std::vector<ClientAck> finish(Batch const& batch)
     {
+        std::lock_guard lock(mutex);
+        if (batch.before != executed)
+            throw std::runtime_error("Replayed or skipped client write");
         std::vector<ClientAck> acks;
+        for (auto const& op : batch.ops)
         {
-            std::lock_guard lock(mMutex);
-            if (group < mFirst)
-                return acks;
-            auto it = mGroups.find(group);
-            if (it != mGroups.end())
+            auto it = pending.find(op.id);
+            if (it == pending.end())
             {
-                acks = std::move(it->second.acks);
-                mGroups.erase(it);
+                awaitingFrame.emplace(op.id, op.payload);
+                continue;
             }
-            mFinished.insert(group);
-            while (mFinished.erase(mFirst))
-                ++mFirst;
+            auto const& entry = *it->second;
+            if (entry.txn.payload != op.payload)
+                throw std::runtime_error("Decision differs from client write");
+            acks.insert(acks.end(), entry.acks.begin(), entry.acks.end());
+            queue.erase(it->second);
+            pending.erase(it);
         }
-        mSpace.notify_all();
+        executed = batch.after;
+        notifyAt = std::max(batchSize, queue.size() + 1);
+        space.notify_all();
         return acks;
     }
 };
-
 }

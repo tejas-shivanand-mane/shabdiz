@@ -40,15 +40,20 @@ struct Node
     }
 
     // Stand in for the configured input window, with one number per real batch.
-    std::optional<std::string> input(uint64_t seq)
+    std::optional<std::string> input(uint64_t seq, std::string const& parent = {})
     {
         assert(seq > executed);
+        assert(seq == executed + 1 || (!parent.empty() && sequence(parent) + 1 == seq));
         if (seq <= available && seq <= executed + config.inputWindowBatches)
             return std::to_string(seq);
         return {};
     }
     bool valid(std::string const& data) { return !data.empty() && data != "invalid"; }
     uint64_t sequence(std::string const& data) { return std::stoull(data); }
+    bool follows(std::string const& child, std::string const& parent)
+    {
+        return sequence(child) == (parent.empty() ? executed : sequence(parent)) + 1;
+    }
     void commit(std::string const& data)
     {
         assert(sequence(data) == executed + 1);

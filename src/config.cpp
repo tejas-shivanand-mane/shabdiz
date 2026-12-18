@@ -182,9 +182,9 @@ Config::load(std::string const& path)
     if (!config.seconds || config.seconds > 86400 || config.warmup > 86400)
         throw std::runtime_error("Use seconds 1..86400 and warmup_seconds 0..86400");
     if (config.readPercent > 100 || config.cooldown > 86400 || config.clientLead > 600 ||
-        config.clientThreads % config.clients() || config.batchSize % config.clients() ||
+        config.clientThreads % config.clients() ||
         (config.clients() > 1 && !config.clientLead))
-        throw std::runtime_error("Check read_percent, durations and equal client shares of threads and batch_size");
+        throw std::runtime_error("Check read_percent, durations and equal client shares of threads");
     static std::set<std::string> const scenarios{
         "none", "normal_pruning", "never_pruned", "drop_votes", "pause_pruning"};
     if (!scenarios.count(config.memory) || !config.measuredReplica || config.measuredReplica > config.count() ||

@@ -36,19 +36,16 @@ static int DURATION_SEC;
 static int SEND_INTERVAL_US = 0;
 static constexpr int TOTAL_REQUESTS = 0; // duration mode
 
-// Keep payloads and write IDs in the same order regardless of worker scheduling.
+// Each sender owns one ordered write stream. Reads consume no write IDs.
 static std::mutex g_workloadMutex;
-// Each process owns one residue class of write IDs. READs do not create
-// gaps in the deterministic server-side batches. ACK IDs stay socket-local.
-static uint64_t g_nextWrite = 0;
 static uint64_t g_clientIndex = 0;
-static uint64_t g_clientCount = 1;
+static uint64_t g_streams = 1;
 static unsigned g_readPercent = 0;
 
 // ---- Serialization ----
 static std::string
 serializeRequest(workload::YCSBGenerator& generator, uint64_t requestId, int workerId,
-                 uint64_t& writeId)
+                 uint64_t& nextWrite, uint64_t& writeId)
 {
     uint64_t ts =
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -61,7 +58,7 @@ serializeRequest(workload::YCSBGenerator& generator, uint64_t requestId, int wor
         txn.payload = generator.generateYCSBOp(g_readPercent);
         txn.txnId = txn.payload.compare(0, 5, "READ ") == 0
                         ? requestId
-                        : g_nextWrite++ * g_clientCount + g_clientIndex;
+                        : nextWrite++ * g_streams + workerId;
     }
 
     // Reserved only in the subscription metadata, never as a write ID.
@@ -237,6 +234,7 @@ struct SharedState
 struct ClientWorker
 {
     int workerId;
+    uint64_t nextWrite = 0;
     // Only the ACK reader switches the response socket. Keep descriptors
     // open until it joins, even if the writer observes a disconnect first.
     std::vector<int> sockets;
@@ -338,7 +336,7 @@ struct ClientWorker
     bool sendRequest(uint64_t requestId)
     {
         uint64_t writeId;
-        auto data = serializeRequest(shared->generator, requestId, workerId, writeId);
+        auto data = serializeRequest(shared->generator, requestId, workerId, nextWrite, writeId);
         uint32_t lenNet = htonl(data.size());
         data.insert(0, reinterpret_cast<char const*>(&lenNet), sizeof(lenNet));
 
@@ -536,7 +534,7 @@ struct ClientWorker
 // Surviving workers continue the same write sequence through replica loss.
 Trial
 runWorkload(Config const& config, std::set<unsigned> const& ready, unsigned index,
-            uint64_t startMs, DrainTarget const& target)
+            uint64_t startMs, Drained const& drained)
 {
     using namespace std::chrono_literals;
     SharedState shared(config.workloadSeed, index);
@@ -548,12 +546,12 @@ runWorkload(Config const& config, std::set<unsigned> const& ready, unsigned inde
     DURATION_SEC = config.warmup + config.seconds + config.cooldown;
     g_readPercent = config.readPercent;
     g_clientIndex = index;
-    g_clientCount = config.clients();
+    g_streams = config.clientThreads;
     std::vector<ClientWorker> workers(config.clientThreads / config.clients());
     std::vector<std::thread> threads;
     for (unsigned i = 0; i < workers.size(); ++i)
     {
-        workers[i].workerId = i;
+        workers[i].workerId = index * workers.size() + i;
         workers[i].shared = &shared;
         shared.waiters.emplace_back(&workers[i].mu, &workers[i].cv);
     }
@@ -574,7 +572,7 @@ runWorkload(Config const& config, std::set<unsigned> const& ready, unsigned inde
     // A timed run can end mid-group. Wait for every complete group, without
     // padding the last one or waiting for ACKs it cannot receive.
     int second = 1;
-    std::optional<uint64_t> expected;
+    bool complete = false;
     std::exception_ptr failure;
     // A silent IT-HS leader can cost a full 10-Delta view per group.
     // Draining does not extend the measurement interval.
@@ -593,20 +591,17 @@ runWorkload(Config const& config, std::set<unsigned> const& ready, unsigned inde
             shared.stats.reportSecondWindow(shared.startTime, second++);
         if (shared.sendersDone == workers.size())
         {
-            if (!expected)
+            try
             {
-                try
-                {
-                    expected = shared.reads + target(shared.totalSent - shared.reads);
-                }
-                catch (...)
-                {
-                    failure = std::current_exception();
+                complete = drained(shared.totalSent, shared.reads, shared.totalAcked);
+                if (complete)
                     break;
-                }
             }
-            if (shared.totalAcked == *expected)
+            catch (...)
+            {
+                failure = std::current_exception();
                 break;
+            }
         }
         std::this_thread::sleep_for(5ms);
     }
@@ -616,7 +611,7 @@ runWorkload(Config const& config, std::set<unsigned> const& ready, unsigned inde
 
     if (failure)
         std::rethrow_exception(failure);
-    if (shared.failed || !expected || shared.totalAcked != *expected)
+    if (shared.failed || !complete)
         throw std::runtime_error("Client failed or complete groups did not drain");
     while (second <= DURATION_SEC)
         shared.stats.reportSecondWindow(shared.startTime, second++);

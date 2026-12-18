@@ -44,7 +44,7 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
         if 1 in crashes:
             assert "switched ACKs" in completed.stderr
     result = json.loads(completed.stdout)
-    assert result["benchmark_version"] == 10
+    assert result["benchmark_version"] == 11
     assert result["workload_seed"] == 1
     assert result["zipfian_n"] == 1000000 and result["zipfian_alpha"] == 0.99
     assert result["protocol"] == ("pbft_fixed" if protocol == "pbft" else protocol)

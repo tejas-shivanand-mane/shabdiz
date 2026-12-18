@@ -95,7 +95,7 @@ def exercise(study_root, trials, revision):
     root = prepare_run(study_root, trials)
     current = make_source(root, revision)
     (root/"manifest.json").write_text(json.dumps(dict(
-        revision=current, benchmark_version=10, study=trials[0]["study"], platform="gcp",
+        revision=current, benchmark_version=11, study=trials[0]["study"], platform="gcp",
         source_sha256="test", created_utc="test", modified=False, trials=trials)))
     with patch("scripts.cloud.shutil.which", return_value="dummy"):
         runner = Loopback(root, project="mock", install_deps=False)

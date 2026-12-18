@@ -26,12 +26,17 @@ references, a single ACK source per worker, and the replica input window
 are implementation choices. These trials cannot establish information-
 theoretic security, Byzantine client guarantees or restart safety.
 
-**Benchmark version 10** samples keys from a finite Zipf distribution.
-Version 9's generator produced only three keys. Repeat both load selection
-and performance measurements with version 10. Keep prior results separate.
-The notebooks warn when a study contains only legacy results and exclude
-them when version 10 cases are present. Set `RESUME=False` to replace a
-selected older case. The protocol and workload folder names are unchanged.
+**Benchmark version 11** uses leader-selected batches for every protocol.
+Previously, each batch needed an equal contribution from every client.
+A slower client could delay a proposal even with hundreds of other writes
+available. The change affects workload scheduling and proposal contents.
+The voting, quorum and finalization rules are unchanged.
+
+Repeat load selection and comparisons with version 11. Each study's
+analysis uses only its newest benchmark version. The notebooks can still
+read older studies separately. Version 10 used fixed groups and version 9
+also sampled only three keys. Set `RESUME=False` to replace selected
+older cases. The protocol and workload folder names are unchanged.
 
 ## Experiment notebooks
 
@@ -179,8 +184,8 @@ OPTIONS.update(
 Modes without an override use `loads`, initially 200 outstanding. The
 provided overrides for IT-HS and TetraBFT give 100 and 600 if selected.
 Set `protocol_loads={}` to use a common load or sweep several common loads.
-Keep the total at least one batch and the batch divisible by the number
-of clients. Forget-IT requires n = 3f + 1.
+Keep the total at least one batch. Clients can contribute unequal numbers
+of writes. Forget-IT requires n = 3f + 1.
 
 For a matched comparison across both regions, section 3 of `RunGCP.ipynb`
 includes this optional override. With the five default sizes and one
@@ -193,8 +198,8 @@ OPTIONS.update(protocols=["shabdiz", "forget_it", "tetrabft"], protocol_loads={}
 
 Keep `input_window_batches=8` for every protocol. With batches of 100,
 the clients can have three, four, six or eight batches outstanding.
-The replica window bounds how many consecutive write batches can be
-staged before execution frees space. It does not increase the client load.
+The replica window bounds how many unexecuted write batches a leader
+can propose along one chain. It does not increase client load.
 
 Each sweep builds one fleet at the largest size. It finishes every
 selected protocol, load and repetition before moving to the next smaller
@@ -639,11 +644,11 @@ Connections fail at startup if the file contents differ.
 | `read_percent 0` | Integer read percentage from 0 to 100. Reads receive an immediate ACK. |
 | `cooldown_seconds 0` | Continue traffic after the measurement interval. |
 | `client_lead_seconds 0` | Scheduled lead time after readiness. Multiple generators require a positive value. |
-| `extra_client 10.0.0.9 12100` | Auxiliary generator listening address. Each generator gets an equal share of the worker count and of each batch. |
+| `extra_client 10.0.0.9 12100` | Auxiliary generator listening address. Each generator gets an equal share of the worker threads. |
 | `pipeline on` | Shabdiz can propose on a prepared parent. With `off` the leader waits for local parent commit. Only Shabdiz uses this setting. |
 | `catch_up on` | Enable the paper’s Algorithm 2 for Shabdiz (default). Set `off` for Algorithm 1 alone. Independent of pipelining. |
 | `replica_delay_us 0` | Added one-way consensus delivery delay in whole microseconds, from 0 to 1,000,000. Omit for normal delivery. |
-| `batch_size 100` | Writes grouped by each replica. The serialized group must fit in 90,000 bytes. |
+| `batch_size 100` | Eligible writes per proposal. The serialized batch including its header must fit in 90,000 bytes. |
 | `input_window_batches 8` | Maximum active write batches per replica, from 1 to 1,000,000. Use `--input-window-batches 2` with `scripts/local.py` to reproduce the earlier limit. |
 | `in_flight 400` | Total window across all workers. Use at least one batch, up to 1,000,000 writes. |
 | `client_threads 2` | Worker count, from 1 to 256. The total window must divide evenly across these workers. |
@@ -686,8 +691,8 @@ Each recipient counts distinct senders per view, phase and block in
 Algorithm 1, lines 35 and 39. A duplicate for the same block adds no
 weight. An equivocating sender can appear once in each conflicting
 block's separate count. Correct replicas still vote at most once per
-phase. The standalone application checks that a block's client group
-immediately follows its parent, including when recovering a chain.
+phase. The application verifies the batch sequence and each sender’s write
+position against the parent, including during chain recovery.
 
 ## Run on GCP
 
@@ -811,13 +816,20 @@ zero inter-request delay and a per-worker window. With two workers and
 
 1. Each worker sends one length-prefixed `requestId|transaction` frame per
    request to every replica over a separate TCP connection. A request ID
-   identifies its ACK. A write ID determines its group and position.
-2. Each replica uses a configurable input window to order writes by ID
-   across connections. Leaders propose complete serialized groups. Replicas
-   apply the parsed writes to a string key/value map.
+   identifies its ACK on that socket. With `k` sender threads across the
+   fleet, sender `i` numbers its writes `i, i+k, i+2k, ...`. Reads consume
+   no write IDs. Each write retains its ID across every replica.
+2. Replicas queue pending writes in local arrival order. A leader selects
+   the first eligible writes up to `batch_size`. A single sender can fill
+   the batch. The proposal includes the batch sequence, the starting count
+   for each sender and the ordered writes. Replicas check per-sender order,
+   reject replays and apply the decided order to their key/value maps.
+   A pipelined leader skips writes already on its chosen parent chain.
+   Speculation leaves the queue intact, so a different branch can reuse
+   abandoned writes. Only execution removes writes from the pool.
 3. Replica 1 returns individual 64-bit request IDs to the issuing sockets
    after execution. Multiple ACK IDs may share a socket write. An operation
-   arriving after its group committed is acknowledged on arrival.
+   arriving after its proposal executed is acknowledged on arrival.
    If the response replica crashes, each worker switches to the
    lowest live ID. It registers outstanding request and write IDs on the
    replacement connection so that executed requests can be acknowledged
@@ -826,11 +838,10 @@ zero inter-request delay and a per-worker window. With two workers and
    to handle silent endpoints. IT-HS keeps a live ACK stream through
    receive timeouts because legitimate timed views can be longer.
 
-With k load generators, generator i sends writes i, i+k, i+2k and so on.
-The coordinator synchronizes their start and computes the largest complete
-prefix at shutdown. A mixed-read multi-generator run allows extra input
-buffering behind the active groups so reads can drain behind an incomplete
-tail. Synthetic reads receive an immediate ACK
+The coordinator synchronizes generator start times. Once all senders stop,
+it waits for all reads and all complete write batches across the entire fleet.
+Only the last `total_writes % batch_size` writes remain unacknowledged.
+Synthetic reads receive an immediate ACK
 without consensus or a value lookup. These results do not measure the cost
 of linearizable reads.
 
@@ -860,7 +871,7 @@ of linearizable reads.
   `executed_ops + reads_acked_total + partial_ops`. Committed writes equal
   `executed_batches × batch_size`.
   Every verified replica must report the same digest of its ordered execution history.
-  The supervisor waits for complete groups and reports the uncommitted tail
+  The supervisor waits for complete batches and reports the uncommitted tail
   as `partial_ops`. It never adds padding requests.
 
 Check `catch_up` and `verified_replicas` in each trial. The client checks
@@ -904,7 +915,7 @@ across all protocols.
 | Directory | Responsibility |
 | --- | --- |
 | [client](../src/client) | Coordinate load generators, send individual requests, track ACKs and verify trials. |
-| [replica](../src/replica) | Accept client connections, stage batches and apply ordered decisions. |
+| [replica](../src/replica) | Accept client connections, select batches and apply ordered decisions. |
 | [workload](../src/workload) | Generate transactions, group and validate requests, apply batches and return ACKs. |
 | [transport](../src/transport) | Maintain TLS connections, encode frames and schedule delayed deliveries. |
 | [scripts](../scripts) | Optional command-line and Python tools for experiments and figures. |
