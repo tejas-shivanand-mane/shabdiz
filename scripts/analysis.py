@@ -34,7 +34,9 @@ def read(path):
 def size_fields(t):
     zones = t["replica_zones"]
     counts = [f"{zones.count(z)} in {z}" for z in dict.fromkeys(zones)]
-    return dict(placement=" + ".join(counts), replica_layout=",".join(zones),
+    # Baselines report null for Shabdiz-only options. Pair on the shared plan.
+    return dict(planned_catch_up=t["catch_up"],
+                placement=" + ".join(counts), replica_layout=",".join(zones),
                 client_placement=",".join(t["client_zones"]),
                 per_thread=t["in_flight"] // t["client_threads"])
 
@@ -49,6 +51,8 @@ def label(t, study, timeline):
     elif timeline or study != "load":
         parts.append(f"{t['in_flight']} outstanding")
     if timeline:
+        if study == "size_two_regions":
+            parts.append(t["placement_id"])
         if study in ("delay", "pipeline") or (study=="collection_latency" and not t["remote"]):
             parts.append(f"{t['delay_ms']:g} ms")
         if study=="reads":
@@ -60,6 +64,10 @@ def label(t, study, timeline):
         if study=="memory":
             parts.append(t["memory_scenario"].replace("_"," "))
     return " · ".join(parts)
+
+
+def factors(trials):
+    return [*FACTORS, "placement_id"] if "placement_id" in trials else FACTORS
 
 
 def collect(root, manifest, window):
@@ -83,8 +91,12 @@ def collect(root, manifest, window):
             total = int(a.acked_ops.sum())
             require(total>0,"Empty measurement window")
             row = {**t, **r}
-            if t["platform"] == "gcp" and t["study"] in ("size", "size_two_regions"):
+            if t["platform"] == "gcp" and t["study"] in ("size", "size_two_regions", "delay"):
                 row.update(size_fields(t))
+                if t["study"] == "size_two_regions":
+                    row.setdefault("placement_id", "legacy_alternating")
+                if t["study"] == "delay":
+                    row["observed_delay_ms"] = r["mean_injected_us"] / 1000
             row.update(trial=index, original_trial=t["trial"], result_folder=str(folder.relative_to(root)),
                        created_utc=manifest["run_dates"][index - 1] if "run_dates" in manifest else manifest.get("created_utc"))
             row.update(analysis_start=left, analysis_end=right, delay_ms=t["replica_delay_us"]/1000,
@@ -121,17 +133,17 @@ def collect(root, manifest, window):
                 "empty_proposal_pct", "early_proposal_pct"):
         if key in trials:
             trials[key] = pd.to_numeric(trials[key])
-    for cols in ([*FACTORS,"mode","repeat"], ["trace","repeat"]):
+    for cols in ([*factors(trials),"mode","repeat"], ["trace","repeat"]):
         require(not trials.duplicated(cols).any(), "Ambiguous trial or plot labels. Separate load layouts.")
     return trials, pd.concat(times), (pd.concat(memory) if memory else None), (pd.concat(events) if events else None)
 
 
 def paired(trials):
     """Pair on load layout, placement, delay, read mix and repetition."""
-    keys = [*FACTORS,"repeat"]
+    keys = [*factors(trials),"repeat"]
     if "replica_layout" in trials:
         keys += ["replica_layout", "client_placement", "batch_size", "duration",
-                 "analysis_start", "analysis_end", "lead", "hints", "catch_up"]
+                 "analysis_start", "analysis_end", "lead", "hints", "planned_catch_up"]
     shab = trials[trials["mode"]=="shabdiz"]
     other = trials[trials["mode"]!="shabdiz"]
     data = shab.merge(other, on=keys, suffixes=("_shabdiz","_baseline"), validate="one_to_many")
@@ -145,7 +157,7 @@ def paired(trials):
 
 def summarize(trials):
     # Proposal diagnostics cover the whole trial, including warmup and drain.
-    metrics = [*METRICS, "proposals", "real_proposals", "empty_proposals",
+    metrics = [*METRICS, "observed_delay_ms", "proposals", "real_proposals", "empty_proposals",
                "empty_proposal_pct", "pipeline_utilization_pct", "early_proposal_pct","post_crash_ops_sec","observed_rounds",
                "peak_rss_mib","peak_retained_ballots"]
     stats = {"repeats":("repeat","size")}
@@ -153,7 +165,7 @@ def summarize(trials):
         if k in trials and (k in ("pipeline_utilization_pct", "empty_proposal_pct") or trials[k].notna().any()):
             stats[k] = (k,"mean")
             stats[k+"_sd"] = (k,"std")
-    groups = ["mode", "series", *FACTORS]
+    groups = ["mode", "series", *factors(trials)]
     if "replica_layout" in trials:
         groups += ["per_thread", "placement", "replica_layout", "client_placement"]
     return trials.groupby(groups, sort=False, dropna=False).agg(**stats).reset_index()
@@ -196,6 +208,10 @@ def curve_segments(summary, x="in_flight"):
 
 def curves(study, summary, out, show):
     x,xlabel = AXES[study]
+    if "replica_layout" in summary:
+        zones = summary.replica_layout.map(lambda z: " / ".join(dict.fromkeys(z.split(","))))
+        if zones.nunique() > 1 or summary.groupby("series").client_placement.nunique().gt(1).any():
+            summary = summary.assign(series=summary.series + " · " + zones + " · clients " + summary.client_placement)
     segments = curve_segments(summary, x)
     for metric,ylabel in METRICS.items():
         fig,ax = plt.subplots(figsize=(7,3.6))
@@ -209,9 +225,10 @@ def curves(study, summary, out, show):
             ax.set_xscale("symlog",linthresh=1)
             ax.set_xticks(sorted(summary[x].unique()), [f"{n:g}" for n in sorted(summary[x].unique())])
         if "replica_layout" in summary:
-            zones = summary.replica_layout.map(lambda z: " / ".join(dict.fromkeys(z.split(","))))
             if zones.nunique() == 1:
                 ax.set_title(zones.iloc[0])
+            if "placement_id" in summary:
+                ax.set_title(f"{summary.placement_id.iloc[0]} · {ax.get_title()}".rstrip(" ·"))
         finish(fig,out,metric,show)
     if study=="load":
         fig,ax = plt.subplots(figsize=(7,3.6))
@@ -295,12 +312,17 @@ def write_report(study, out, frames, window, normalize, timeline, show, settings
         trials[["trial", "mode", "replicas", "in_flight", "repeat", "events", "verified_ids",
                 "post_crash_seconds", "post_crash_ops_sec", "post_crash_zero_seconds"]].to_csv(
                     out / "post_crash.csv", index=False)
-    if study in AXES:
-        curves(study, summary, out, show)
-    if timeline:
-        timelines(study, trials, times, out, show, None)
-    if normalize:
-        timelines(study, trials, times, out, show, normalize)
+    layouts = trials.groupby("placement_id", sort=False) if "placement_id" in trials else [(None, trials)]
+    for layout, subset in layouts:
+        dest = out / layout if layout else out
+        dest.mkdir(exist_ok=True)
+        if study in AXES:
+            points = summary[summary.placement_id == layout] if layout else summary
+            curves(study, points, dest, show)
+        if timeline:
+            timelines(study, subset, times, dest, show, None)
+        if normalize:
+            timelines(study, subset, times, dest, show, normalize)
     if frames.get("memory") is not None:
         memory_plots(frames["memory"], out, show)
     print("Saved", out)

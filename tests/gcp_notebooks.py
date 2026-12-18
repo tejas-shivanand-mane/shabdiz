@@ -18,7 +18,8 @@ from scripts.studies import GCP
 CASES = {
     "load": dict(protocols=["pbft_fixed"], loads=[(1, 2, 100), (2, 2, 100)]),
     "size": dict(protocols=["pbft_fixed"], sizes=[4, 7]),
-    "size_two_regions": dict(protocols=["tetrabft"], sizes=[4, 7]),
+    "size_two_regions": dict(protocols=["tetrabft"], sizes=[4, 7], placements=["contiguous"], repeats=1),
+    "delay": dict(protocols=["shabdiz"], delays=[0, 5], repeats=1),
     "failure": dict(protocols=["shabdiz", "pbft_fixed"], crashes=[(1, 1)], lead=4),
     "reads": dict(protocols=["pbft_rotating"], ratios=[40, 100]),
     "collection_rounds": dict(rounds=[0, 2], after=1),
@@ -95,13 +96,17 @@ def check_reports(root):
         if study == "size_two_regions":
             assert (trials.real_proposals == trials.executed_batches).all()
             assert (trials.empty_proposals >= 3).all()
+        if study == "delay":
+            assert set(data.delay_ms) == {0, 5}
+            assert (data.observed_delay_ms >= data.delay_ms).all()
+            assert (trials.delayed_frames > 0).equals(trials.delay_ms > 0)
         if study == "reads":
             assert data.loc[data.read_percent == 100, "pipeline_utilization_pct"].isna().all()
         seconds = pd.read_csv(folder / "analysis/seconds.csv")
         assert trials.trial.is_unique and set(seconds.trial) == set(trials.trial) == {1, 2}
         assert list(seconds.groupby("trial").size()) == [4, 4]
         assert len(figures) == {"memory": 6, "load": 3}.get(study, 2)
-        if study in ("load", "size", "size_two_regions", "reads"):
+        if study in ("load", "size", "size_two_regions", "reads", "delay"):
             assert all(len(fig.axes[0].lines) == 1 and len(fig.axes[0].lines[0].get_xdata()) == 2
                        for fig in figures)
         else:

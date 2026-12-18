@@ -50,6 +50,13 @@ def verify(folder, t):
     records = {}
     r = json.loads((folder / "client.json").read_text())
     verify_proposals(r, t)
+    if t["study"] == "delay" and t["platform"] == "gcp":
+        if t["replica_delay_us"]:
+            require(r["delayed_frames"] > 0 and r["mean_injected_us"] >= t["replica_delay_us"],
+                    "Did not observe the requested replica delay")
+        else:
+            require(r["delayed_frames"] == 0 and r["mean_injected_us"] == 0,
+                    "Unexpected delay in the zero-delay control")
     expected = {i for i in range(1, t["replicas"] + 1)} - {i for _, i in t["events"]}
     ids = ",".join(map(str, sorted(expected)))
     shared = ("protocol", "replicas", "in_flight", "active_clients", "client_threads",

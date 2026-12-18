@@ -213,7 +213,12 @@ make -B -j{self.jobs}"""
         self.retire(list(self.fleet))
 
     def placement(self, t):
-        zones = {str(i): z for i, z in enumerate(t["replica_zones"], 1)}
+        # Physical slots always alternate so any smaller balanced fleet is a prefix.
+        slots = t["replica_zones"]
+        if "placement_strategy" in t:
+            pair = (slots[0], t["remote"])
+            slots = [pair[i % 2] for i in range(t["replicas"])]
+        zones = {str(i): z for i, z in enumerate(slots, 1)}
         pool = t.get("client_pool_zones", t["client_zones"])
         clients = ["client"] + [f"load-{i}" for i in range(1, len(pool))]
         active = list(zones) + clients[:t["active_clients"]]
@@ -248,15 +253,32 @@ make -B -j{self.jobs}"""
             self.record()
         return active
 
-    def run_role(self, folder, role, command, timeout):
+    def trial_hosts(self, t, roles):
+        """Assign logical IDs to provisioned slots without moving or renaming VMs."""
+        hosts = {role: self.fleet[role] for role in roles}
+        if "placement_strategy" in t:
+            # Assign each region's IDs in order. Replica 1 always uses slot 1.
+            slots = {t["replica_zones"][0]: iter(range(1, t["replicas"] + 1, 2)),
+                     t["remote"]: iter(range(2, t["replicas"] + 1, 2))}
+            for role, zone in enumerate(t["replica_zones"], 1):
+                slot = next(slots[zone], None)
+                require(slot is not None, "Unbalanced two-region assignment")
+                vm = self.fleet[str(slot)]
+                require(vm["zone"] == zone, "Replica assigned to the wrong zone")
+                hosts[str(role)] = dict(vm, role=str(role), physical_slot=str(slot))
+        return hosts
+
+    def run_role(self, folder, role, command, timeout, vm=None):
+        if vm is None:
+            vm = self.fleet[role]
         path = folder / (role + ".log")
         try:
             with path.open("w") as log:
                 if role == "client":
                     with (folder / "client.json").open("w") as out:
-                        self.ssh(self.fleet[role], command, timeout=timeout, stdout=out, stderr=log)
+                        self.ssh(vm, command, timeout=timeout, stdout=out, stderr=log)
                 else:
-                    self.ssh(self.fleet[role], command, timeout=timeout, stdout=log, stderr=log)
+                    self.ssh(vm, command, timeout=timeout, stdout=log, stderr=log)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             # SSH redirects the actual benchmark error into the role log.
             details = [f"Remote role {role} failed in {folder}"]
@@ -269,10 +291,11 @@ make -B -j{self.jobs}"""
     def __call__(self, t, folder, roles=None):
         if roles is None:
             roles = self.placement(t)
-        save(folder/"hosts.json", {role: self.fleet[role] for role in roles})
+        hosts = self.trial_hosts(t, roles)
+        save(folder / "hosts.json", hosts)
         n, k = t["replicas"], t["active_clients"]
-        conf = config(t, [self.fleet[str(i)]["ip"] for i in range(1,n+1)],
-                      [self.fleet[f"load-{i}"]["ip"] for i in range(1,k)])
+        conf = config(t, [hosts[str(i)]["ip"] for i in range(1,n+1)],
+                      [hosts[f"load-{i}"]["ip"] for i in range(1,k)])
         path = folder/"run.conf"
         path.write_text(conf)
         with tempfile.TemporaryDirectory() as temp:
@@ -284,7 +307,7 @@ make -B -j{self.jobs}"""
                 with tarfile.open(bundle, "w:gz") as tar:
                     tar.add(path, "run.conf")
                     tar.add(keys/identity, "keys/"+identity)
-                self.upload(self.fleet[role], bundle)
+                self.upload(hosts[role], bundle)
             parallel(self.workers, stage, roles)
 
         start = time.time_ns()//1_000_000 + t["lead"]*1000 if t["events"] else 0
@@ -297,7 +320,7 @@ make -B -j{self.jobs}"""
             cmd = (f"set -eu; cd {self.repo_dir}; umask 077; "
                    f"tar xzf build/gcp/{role}.tgz -C build/gcp; rm build/gcp/{role}.tgz; "
                    f"exec python3 scripts/remote.py {role} {start} {kills.get(role,0)} {limit}")
-            self.run_role(folder, role, cmd, limit + 60)
+            self.run_role(folder, role, cmd, limit + 60, vm=hosts[role])
 
         # Start the coordinator last, after all listeners have launched. This
         # avoids treating slow SSH connections as replica failures.

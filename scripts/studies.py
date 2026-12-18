@@ -20,10 +20,10 @@ GCP = {
                                               (2, 2, 75), (2, 2, 100), (2, 2, 125)]),
     "size": dict(protocols=["forget_it", "shabdiz"], sizes=[49, 31, 16, 7, 4],
                  protocol_loads={"iths": (1, 1, 100), "tetrabft": (2, 2, 150)}),
-    "size_two_regions": dict(protocols=["forget_it", "shabdiz", "shabdiz_off"],
-                             sizes=[49, 31, 16, 7, 4], regions=("us-central1", "us-west1"),
-                             zone_suffixes=("c", "b"),
-                             protocol_loads={"iths": (1, 1, 100), "tetrabft": (2, 2, 150)}),
+    "size_two_regions": dict(protocols=["shabdiz", "tetrabft"], sizes=[16], loads=[(2, 2, 150)],
+                             regions=("us-central1", "us-west1"), zone_suffixes=("c", "b"),
+                             placements=["alternating", "contiguous"], placement_seed=42,
+                             duration=160, start=90, end=150, repeats=4, protocol_loads={}),
     "failure": dict(start=0, crashes=[(100, 5), (120, 6), (140, 7)]),
     "reads": dict(protocols=BASELINES, ratios=[10, 40], start=110, end=150,
                   loads=[(1, 2, 150)], zone="us-central1-a"),
@@ -34,6 +34,8 @@ GCP = {
     "collection_size": dict(rounds=[50], after=90, sizes=[24, 16, 8, 4], duration=180),
     "memory": dict(scenarios=SCENARIOS, sizes=[4], zone="us-central1-a", measured=2,
                    loads=[(1, 2, 150)], duration=360, window=(30000, 10000, 3000)),
+    "delay": dict(protocols=["shabdiz", "tetrabft"], sizes=[16], loads=[(2, 2, 150)],
+                  delays=[0, 5, 10, 15], duration=160, start=90, end=150, repeats=4, protocol_loads={}),
 }
 
 # The first five RunLocal cells use four replicas. Section 6 combines two delay plans below.
@@ -92,7 +94,34 @@ def split_zones(cfg):
             all(isinstance(s, str) and re.fullmatch(r"[a-z]", s) for s in suffixes),
             "Choose a zone suffix for each region")
     require("replica_zones" not in cfg, "Use regions and zone_suffixes for the two-region sweep")
+    layouts = cfg["placements"]
+    require(isinstance(layouts, (list, tuple)) and layouts and
+            all(p in ("alternating", "contiguous", "randomized") for p in layouts) and
+            len(set(layouts)) == len(layouts), "Choose distinct alternating, contiguous or randomized placements")
+    require(type(cfg["placement_seed"]) is int and 0 <= cfg["placement_seed"] < 2**64,
+            "Use a nonnegative 64-bit placement_seed")
     return [f"{r}-{s}" for r, s in zip(regions, suffixes)]
+
+
+def replica_layout(pair, n, strategy, seed):
+    # Keep replica 1 and the extra replica for odd n in the first zone.
+    if strategy == "alternating":
+        return [pair[i % 2] for i in range(n)]
+    rest = [pair[0]] * ((n - 1) // 2) + [pair[1]] * (n // 2)
+    if strategy == "randomized":
+        import random
+        random.Random(f"{seed}:{n}").shuffle(rest)
+    return [pair[0], *rest]
+
+
+def validate_delays(cfg):
+    delays = cfg["delays"]
+    require(isinstance(delays, (list, tuple)) and delays and
+            all(type(d) in (int, float) and 0 <= d <= 1000 and (d == 0 or round(d * 1000) > 0)
+                for d in delays), "Use delays from 0 to 1000 ms, with microsecond resolution")
+    require(len({round(d * 1000) for d in delays}) == len(delays), "Duplicate delay in microseconds")
+    for key in ("replica_zones", "client_zones"):
+        require(all(z == cfg["zone"] for z in cfg.get(key, [])), "Use one zone for the delay study")
 
 
 def plan(study, platform, **overrides):
@@ -126,7 +155,9 @@ def plan(study, platform, **overrides):
         require(modes == ["shabdiz"], "This intervention is specific to Shabdiz")
     require(set(cfg.get("scenarios", [])) <= set(SCENARIOS), "Invalid memory scenario")
     require(all(type(n) is int and 4 <= n <= 256 for n in cfg["sizes"]), "Use 4..256 replicas")
-    size_sweep = platform == "gcp" and study in ("size", "size_two_regions")
+    if platform == "gcp" and study == "delay":
+        validate_delays(cfg)
+    size_sweep = platform == "gcp" and study in ("size", "size_two_regions", "delay")
     if size_sweep:
         cfg["sizes"] = sorted(cfg["sizes"], reverse=True)
     if platform == "gcp":
@@ -159,8 +190,6 @@ def plan(study, platform, **overrides):
         require("forget_it" not in modes or n % 3 == 1, "Forget-IT requires n=3f+1")
         zones = cfg.get("replica_zones", [cfg["zone"]] * n)[:n]
         if study == "size_two_regions":
-            # Keeping each replica ID in its zone lets us shrink without moving any VM.
-            zones = [pair[i % 2] for i in range(n)]
             remote = pair[1]
         elif remote:
             require(n % 2 == 0 and "replica_zones" not in cfg, "Use an even, half-and-half placement")
@@ -169,10 +198,13 @@ def plan(study, platform, **overrides):
         for rep in range(1, cfg["repeats"] + 1):
             order = (rep - 1) % len(modes)
             delays = cfg.get("delays", [0])
-            for load, ratio, rounds, scenario, delay, mode in product(
+            layouts = cfg.get("placements", [None])
+            for load, ratio, rounds, scenario, delay, strategy, mode in product(
                     cfg["loads"], cfg.get("ratios", [0]), cfg.get("rounds", [0]),
                     cfg.get("scenarios", ["none"]), delays if rep % 2 else delays[::-1],
-                    modes[order:] + modes[:order]):
+                    layouts if rep % 2 else layouts[::-1], modes[order:] + modes[:order]):
+                if strategy:
+                    zones = replica_layout(pair, n, strategy, cfg["placement_seed"])
                 clients, threads, window = cfg.get("protocol_loads", {}).get(mode, load)
                 limit = clients * threads * window
                 require(all(type(x) is int and x > 0 for x in (clients, threads, window)) and
@@ -195,6 +227,10 @@ def plan(study, platform, **overrides):
                     collect_after_seconds=cfg.get("after", 0), memory_scenario=scenario,
                     measured_replica=cfg.get("measured", 2), window_start=a,
                     window_period=b, window_length=length))
+                if strategy:
+                    seed = cfg["placement_seed"] if strategy == "randomized" else None
+                    trials[-1].update(placement_strategy=strategy, placement_seed=seed,
+                                      placement_id=strategy if seed is None else f"randomized_seed{seed}")
     if size_sweep:
         # Reserve the largest selected client layout once. Only active clients send requests.
         pool = max((t["client_zones"] for t in trials), key=len)

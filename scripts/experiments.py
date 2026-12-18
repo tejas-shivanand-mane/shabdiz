@@ -40,12 +40,20 @@ def size_preview(df):
     df = df.copy()
     df["placement"] = df.replica_zones.map(
         lambda zs: " + ".join(f"{zs.count(z)} in {z}" for z in dict.fromkeys(zs)))
+    factors = []
+    if "placement_id" in df:
+        df["replica_ids"] = df.replica_zones.map(
+            lambda zones: "".join("A" if z == zones[0] else "B" for z in zones))
+        factors += ["placement_id", "replica_ids"]
+    if df.study.iloc[0] == "delay":
+        df["delay_ms"] = df.replica_delay_us / 1000
+        factors.append("delay_ms")
     df["delete_before"] = (-df.replicas.diff()).fillna(0).astype(int)
     df["client_pool"] = df.client_pool_zones.map(len)
     df["per_thread"] = df.in_flight // df.client_threads
     print("One fleet. Extra client VMs stay idle and billable between uses. "
           "All remaining VMs are deleted at the end.")
-    return df[["trial","action", "replicas", "placement", "delete_before", "repeat", "mode", "client_pool",
+    return df[["trial","action", "replicas", "placement", *factors, "delete_before", "repeat", "mode", "client_pool",
                "active_clients", "threads_per_client", "per_thread", "in_flight", "input_window_batches", "duration", "start", "end"]]
 
 

@@ -228,6 +228,70 @@ def check_gcp_commands(fleet_class):
         assert run.call_count == 2 and run.call_args.args[0][2:4] == ["instances", "describe"]
 
 
+def check_layouts(state, analysis):
+    """Change ID order on the same fleet and isolate layouts in the saved statistics."""
+    import pandas as pd
+
+    options = dict(sizes=[4, 49, 7, 31, 16], placements=["alternating", "contiguous", "randomized"],
+                   placement_seed=17, repeats=2)
+    trials = state["plan"]({**state["OPTIONS"], **options})
+    assert trials == plan("size_two_regions", "gcp", **options)
+    assert len(set(map(case_path, trials))) == 30
+    first = trials[0]
+    legacy = {k: v for k, v in first.items() if not k.startswith("placement_")}
+    assert case_path(legacy) != case_path(first)
+    randomized = next(t for t in trials if t["placement_strategy"] == "randomized")
+    different = state["plan"](dict(state["OPTIONS"], sizes=[49], placements=["randomized"], placement_seed=18))[0]
+    assert case_path(randomized) != case_path(different)
+    assert randomized["replica_zones"] != different["replica_zones"]
+    with redirect_stdout(StringIO()):
+        preview = state["preview"](trials)
+    assert list(preview.delete_before[preview.delete_before > 0]) == [18, 15, 9, 3]
+    assert list(preview.replica_ids[:3]) == ["AB" * 24 + "A"] * 2 + ["A" * 25 + "B" * 24]
+    for cls in (state["Fleet"], Fleet):
+        with tempfile.TemporaryDirectory() as tmp, patch("shutil.which", return_value="gcloud"), redirect_stdout(StringIO()):
+            fleet = cls(Path(tmp), project="mock")
+            fleet.image, fleet.revision = "mock", "a" * 40
+            fleet.provision = lambda vm: vm.update(state="built")
+            fleet.remove = lambda vm: vm.update(state="deleted")
+            assignments = {}
+            for t in trials:
+                n = t["replicas"]
+                hosts = fleet.trial_hosts(t, fleet.placement(t))
+                assert len(fleet.history) == 51 and len(fleet.fleet) == n + 2
+                assert len({vm["name"] for vm in hosts.values()}) == n + 2
+                assert hosts["1"]["name"] == fleet.history[0]["name"]
+                assert hosts["client"]["name"] == fleet.history[49]["name"]
+                ordered = [hosts[str(i)] for i in range(1, n + 1)]
+                assert [vm["zone"] for vm in ordered] == t["replica_zones"]
+                assert t["replica_zones"].count(t["remote"]) == n // 2
+                names = [vm["name"] for vm in ordered]
+                assert assignments.setdefault((n, t["placement_id"]), names) == names
+            fleet.__exit__(None, None, None)
+            assert all(vm["state"] == "deleted" for vm in fleet.history)
+
+    rows = []
+    for t in trials:
+        row = dict(t, **analysis["size_fields"](t), analysis_start=t["start"], analysis_end=t["end"],
+                   delay_ms=0, throughput_ops_sec=100, mean_latency_ms=2)
+        row["series"] = analysis["label"](row, False)
+        rows.append(row)
+    data = pd.DataFrame(rows)
+    summary = analysis["summarize"](data)
+    assert len(summary) == 30 and all(summary.repeats == 2)
+    data["catch_up"] = data.catch_up.astype(object)
+    data.loc[data["mode"] == "tetrabft", "catch_up"] = None  # Actual client.json for baselines.
+    assert len(analysis["paired"](data)) == 30
+    # Even a coincidentally identical mapping must not pair two different treatments.
+    data.loc[data["mode"] == "tetrabft", "placement_id"] += "_other"
+    assert analysis["paired"](data).empty
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(analysis, FORMATS=("png",)), redirect_stdout(StringIO()):
+        frames = dict(trials=pd.DataFrame(rows), summary=summary, seconds=pd.DataFrame())
+        analysis["write_report"](Path(tmp), frames, None, None, False, False, {})
+        for placement in ("alternating", "contiguous", "randomized_seed17"):
+            assert (Path(tmp) / placement / "throughput_ops_sec.png").exists()
+
+
 def check_size_sweep(state, analysis):
     import pandas as pd
 
@@ -236,7 +300,8 @@ def check_size_sweep(state, analysis):
              "shabdiz_off": (1, 2, 200), "tetrabft": (2, 2, 100)}
     options = dict(sizes=[4, 49, 7, 31, 16], protocols=list(loads), repeats=2, protocol_loads=loads)
     if study == "size_two_regions":
-        options.update(regions=["us-east1", "europe-west3"], zone_suffixes=["b", "c"],
+        check_layouts(state, analysis)
+        options.update(placements=["alternating"], regions=["us-east1", "europe-west3"], zone_suffixes=["b", "c"],
                        client_zones=["us-east1-b", "europe-west3-c"])
     trials = state["plan"]({**state["OPTIONS"], **options})
     assert trials == plan(study, "gcp", **options)
@@ -253,6 +318,7 @@ def check_size_sweep(state, analysis):
     if study == "size_two_regions":
         assert trials[0]["replica_zones"] == (["us-east1-b", "europe-west3-c"] * 25)[:49]
         sweep = dict(protocols=["shabdiz", "forget_it", "tetrabft"], protocol_loads={},
+                     sizes=[49, 31, 16, 7, 4], repeats=1, placements=["alternating"],
                      loads=[(2, 2, 75), (2, 2, 100), (2, 2, 150), (2, 2, 200)])
         matched = state["plan"]({**state["OPTIONS"], **sweep})
         assert matched == plan(study, "gcp", **sweep) and len(matched) == 60
@@ -344,7 +410,7 @@ def check_results(state, analysis):
             saved = analysis["result_groups"](root, platform, study)
             assert saved == result_groups(root, platform, study)
             # Multi-client delay sweeps have a different launch lead from single-client sweeps.
-            assert len(saved) == (2 if study == "delay" else 1)
+            assert len(saved) == (2 if study == "delay" and platform == "local" else 1)
             assert sum(len(g["trials"]) for g in saved) == len(trials)
             if platform == "gcp":
                 check_resume(state, root, trials)
@@ -627,7 +693,7 @@ def check_load_overview(analysis):
 
 
 def expected_plan(study, platform, **overrides):
-    if study != "delay":
+    if study != "delay" or platform == "gcp":
         return plan(study, platform, **overrides)
     # Section 6 joins two CLI plans without crossing each size with the other size's load.
     modes = ["shabdiz", "tetrabft", "forget_it"]

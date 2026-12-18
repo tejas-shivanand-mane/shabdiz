@@ -130,21 +130,23 @@ IT-HS delay bound, use long windows covering many batches for actual comparisons
 
 ### GCP study coverage
 
-[RunGCP.ipynb](../RunGCP.ipynb) defines nine studies. The defaults run 62
-trials with one repetition per configuration. Intervals use elapsed client seconds.
+[RunGCP.ipynb](../RunGCP.ipynb) defines ten studies. The defaults run 95
+trials. Sections 3 and 10 use four repetitions. Other sections use one.
+Intervals use elapsed client seconds.
 Collection and memory summaries use the full workload.
 
 | Study | Default plan | Duration and measurement | Trials |
 | --- | --- | --- | ---: |
 | Load | Shabdiz, n=10, 100 / 150 / 200 / 300 / 400 / 500 outstanding, two client VMs from 300 | 210 s, [150, 210) | 6 |
 | Size | Forget-IT and Shabdiz, n=49 / 31 / 16 / 7 / 4, 200 outstanding | 210 s, [150, 210) | 10 |
-| Size across two regions | Same sizes, Forget-IT and Shabdiz with pipelining on and off, 200 outstanding | 210 s, [150, 210) | 15 |
+| Size across two regions | Shabdiz and TetraBFT, n=16, 600 outstanding, alternating and contiguous replica IDs | 160 s, [90, 150) | 16 |
 | Crashes | Shabdiz, n=10, stop replicas 5, 6, 7 at 100, 120, 140 s | 210 s, [0, 210) | 1 |
 | Reads | Eight modes including IT-HS, n=10, 300 outstanding, 10% and 40% reads | 210 s, [110, 150) | 16 |
 | Collection rounds | n=10, force 50 views after 90 s | 180 s | 1 |
 | Collection by placement | n=10, five replicas and client in us-west1-b, five replicas in each selected zone, 5 views after 100 s | 210 s | 5 |
 | Collection by size | n=24 / 16 / 8 / 4, 50 views after 90 s | 180 s | 4 |
 | Memory | n=4, replica 2, no pruning / normal pruning / periodic vote loss / periodic pruning pauses, 300 outstanding | 360 s | 4 |
+| Uniform one-way delay | Shabdiz and TetraBFT, n=16, 600 outstanding, 0 / 5 / 10 / 15 ms added in one zone | 160 s, [90, 150) | 32 |
 
 The latency placements include europe-west3-c, northamerica-northeast2-b,
 asia-northeast1-b, asia-south1-c and a same-zone control in us-west1-b.
@@ -174,7 +176,7 @@ and client placement for the Shabdiz pipeline on/off comparison.
 
 #### System size with per-protocol loads
 
-In sections 2 and 3 of [RunGCP.ipynb](../RunGCP.ipynb), edit `protocols`
+In sections 2, 3 and 10 of [RunGCP.ipynb](../RunGCP.ipynb), edit `protocols`
 and `protocol_loads` in the cell you plan to run. Each tuple gives the
 client VM count, threads per VM and outstanding requests per thread.
 Their product is the total outstanding load. For example, these settings
@@ -192,18 +194,18 @@ OPTIONS.update(
 )
 ```
 
-Modes without an override use `loads`, initially 200 outstanding. The
-provided overrides for IT-HS and TetraBFT give 100 and 600 if selected.
+Modes without an override use `loads`. Section 2 defaults to 200 outstanding,
+with overrides of 100 for IT-HS and 600 for TetraBFT. Sections 3 and 10
+default to 600 outstanding for each protocol on two clients with two threads each.
 Set `protocol_loads={}` to use a common load or sweep several common loads.
 Keep the total at least one batch. Clients can contribute unequal numbers
 of writes. Forget-IT requires n = 3f + 1.
 
-For a matched comparison across both regions, section 3 of `RunGCP.ipynb`
-includes this optional override. With the five default sizes and one
-repetition, previewing it should show 60 trials.
+For a 60-trial matched comparison in section 3, add this after `OPTIONS`.
 
 ```python
 OPTIONS.update(protocols=["shabdiz", "forget_it", "tetrabft"], protocol_loads={},
+               sizes=[49, 31, 16, 7, 4], placements=["alternating"], repeats=1,
                loads=[(2, 2, 75), (2, 2, 100), (2, 2, 150), (2, 2, 200)])
 ```
 
@@ -213,7 +215,7 @@ The replica window bounds how many unexecuted write batches a leader
 can propose along one chain. It does not increase client load.
 
 Each sweep builds one fleet at the largest size. It finishes every
-selected protocol, load and repetition before moving to the next smaller
+selected protocol, load, layout, delay and repetition before moving to the next smaller
 size. With 49 → 31 → 16 → 7 → 4, it deletes 18, 15, 9 and 3 replica VMs
 respectively. Surviving VMs keep their binaries. Each measurement starts
 fresh processes with new keys and logs. The maximum client VM count among
@@ -221,21 +223,45 @@ selected modes stays provisioned. Idle clients remain billable and send
 no traffic. The preview shows the client pool, active clients, load and
 planned deletions. The runner deletes the remaining fleet on exit.
 
-Section 3 uses `regions=("us-central1", "us-west1")` and
-`zone_suffixes=("c", "b")` by default. Choose a valid zone letter for
-each region on the same VPC. Odd replica IDs stay in the first zone and
-even IDs in the second, giving splits of 25/24, 16/15, 8/8, 4/3 and 2/2.
-Client VMs are separate and default to the first zone. Set `client_zones`
-to a list of zones for the largest client pool to change this placement.
+#### Two-region placement and uniform delay
 
-Use the matching sections in [PostProcessGCP.ipynb](../PostProcessGCP.ipynb)
-for `results/gcp/size/` and `results/gcp/size_two_regions/`. Both plot every
-configured load and label each curve with its client layout. For an
-estimate of the pipeline effect, match `shabdiz` and `shabdiz_off` loads
-and inspect their same-repetition gains in `paired.csv`. Include both modes
-in section 2 as well to compare the effect across placements. Region choice
-changes both replica and client paths. The sweep adds no artificial delay
-and does not measure RTT.
+Sections 3 and 10 share the same default workload, timing and VM types.
+The first protocol rotates each repetition. Even repetitions reverse the
+order of the placements or delays. The workload seed is the repetition number.
+
+Section 3 uses `regions=("us-central1", "us-west1")` and
+`zone_suffixes=("c", "b")`. Choose a valid zone in each region on the
+same VPC. A is the first zone and B is the second. Select `placements`
+to change the region order seen by rotating leaders.
+
+| Placement | Replica IDs 1–7 | Assignment |
+| --- | --- | --- |
+| `alternating` | ABABABA | Odd IDs in A, even IDs in B |
+| `contiguous` | AAAABBB | First half in A, remaining IDs in B |
+| `randomized` | Depends on seed | Shuffle all IDs except 1 using `placement_seed` and system size |
+
+Replica 1, the initial ACK source, stays on the same VM in A. The extra
+replica at odd sizes also goes to A. Clients default to A. Use `client_zones`
+to change their placement. The preview shows one zone letter per replica
+ID. Each size and seed uses the same assignment across protocols, loads
+and repetitions. Physical VM slots alternate zones so changing ID order
+requires no VM moves. Each trial's `hosts.json` maps IDs to physical slots.
+
+Section 3 measures real network paths, including the client paths.
+It adds no delay. Under `results/gcp/size_two_regions/analysis/`, figures
+are separate for each placement and random seed. Earlier untagged runs
+appear as `legacy_alternating`. The tables record `placement_id`,
+`replica_layout` in ID order and `client_placement`. Only matched trials
+are paired. To isolate Shabdiz pipelining, include `shabdiz_off` at the
+same load and inspect `paired.csv`.
+
+Section 10 keeps all VMs in one zone and varies `delays` in milliseconds.
+It [delays remote consensus frames](#injected-network-delay) only.
+Use the 0 ms point as the same-zone control. Compare `observed_delay_ms`
+with the configured `delay_ms` in `results/gcp/delay/analysis/summary.csv`.
+The observed value includes scheduling overhead over the whole trial and
+excludes network transit. Report this experiment separately from real
+two-region measurements. Neither experiment measures RTT.
 
 ### Data and figures
 
@@ -298,8 +324,8 @@ with numbered trial folders, set `SESSION` to its original study folder.
 The new layout does not import numbered trials.
 
 For **all GCP studies**, the overview directly under `analysis/` covers
-verified cases across launches. Client load, both size studies and read
-fraction connect measured points in axis order for each series. Multiple
+verified cases across launches. Client load, both size studies, uniform delay and
+read fraction connect measured points in axis order for each series. Multiple
 measurements at the same coordinate appear as separate markers. Timelines
 and memory plots keep each trial's samples together and repetitions
 separate. Different crash schedules get separate plots.
@@ -328,7 +354,7 @@ The receiver timestamps each complete replica consensus frame after TLS.
 It schedules delivery for that timestamp plus the configured delay, keeps
 reading subsequent frames, and preserves order per connection. The delay
 applies once per remote message. Local votes, client writes, acknowledgments
-and trial controls bypass it. This local experiment isolates delivery delay.
+and trial controls bypass it. This mechanism isolates delivery delay in both environments.
 It does not emulate bandwidth, asymmetric paths, congestion or WAN TCP.
 
 ## Run from the command line
@@ -420,7 +446,7 @@ for timed views, up to 180 seconds. Drain ACKs stay outside the window.
 
 The hints save timeout waits. They do not eliminate recovery messages.
 Report these runs as **disconnect-assisted** and keep the timer-only
-results separate. The local delay injector delays consensus frames only.
+results separate. The delay injector delays consensus frames only.
 TCP disconnects can reach replicas sooner than a delayed message.
 
 The main throughput and latency plots cover the measurement window,
@@ -464,7 +490,7 @@ python3 tests/verification.py
 ```
 
 The cloud tests use local directories and loopback IPs with real role
-processes. The notebook test interrupts and resumes all nine GCP studies
+processes. The notebook test interrupts and resumes all ten GCP studies
 and checks their combined plots. These tests leave billing, IAM, SSH,
 firewall policy, VM dependencies, quotas and physical inter-region delay
 untested.
@@ -871,7 +897,7 @@ of linearizable reads.
   that returned a final report. Changing the ACK analysis window leaves
   them unchanged. See `client.json` and `trials.csv` for each trial and
   `summary.csv` for means and sample deviations over repetitions.
-  In the GCP load, size and read-fraction postprocessing cells, set
+  In the GCP load, size, delay and read-fraction postprocessing cells, set
   `PLOT_UTILIZATION=True` to graph the percentage of proposals with writes.
 - `early_proposal_pct` covers the whole trial, including warmup and drain.
   It counts Shabdiz fast proposals sent before the leader committed the

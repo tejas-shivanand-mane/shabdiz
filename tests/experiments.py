@@ -22,12 +22,27 @@ def expect_rejection(action):
 
 def plans():
     cloud = {s:plan(s,"gcp") for s in GCP}
-    assert {k:len(v) for k,v in cloud.items()} == dict(load=6,size=10,size_two_regions=15,failure=1,reads=16,
-        collection_rounds=1,collection_latency=5,collection_size=4,memory=4)
+    assert {k:len(v) for k,v in cloud.items()} == dict(load=6,size=10,size_two_regions=16,failure=1,reads=16,
+        collection_rounds=1,collection_latency=5,collection_size=4,memory=4,delay=32)
     assert [t["in_flight"] for t in cloud["load"]] == [100,150,200,300,400,500]
     assert [t["active_clients"] for t in cloud["load"]] == [1,1,1,2,2,2]
     assert [t["replicas"] for t in cloud["size"][::2]] == [49,31,16,7,4]
-    split = cloud["size_two_regions"]
+    pilot = cloud["size_two_regions"]
+    assert [(t["placement_id"], t["mode"]) for t in pilot[:4]] == [
+        (p, m) for p in ("alternating", "contiguous") for m in ("shabdiz", "tetrabft")]
+    assert [t["placement_id"] for t in pilot[4:8]] == ["contiguous"]*2 + ["alternating"]*2
+    assert [t["mode"] for t in pilot[4:6]] == ["tetrabft", "shabdiz"]
+    assert {t["repeat"] for t in pilot} == {1, 2, 3, 4}
+    for t in pilot + cloud["delay"]:
+        assert (t["replicas"], t["in_flight"], t["input_window_batches"]) == (16, 600, 8)
+        assert (t["start"], t["end"], t["duration"], t["lead"]) == (90, 150, 160, 45)
+        assert t["client_zones"] == ["us-central1-c"]*2
+    assert [t["replica_delay_us"] for t in cloud["delay"][:16:2]] == [0,5000,10000,15000,15000,10000,5000,0]
+    for invalid in [dict(delays=d) for d in ([], [0,0], [.5,.5001], [.0001], [-1], [True], [1001])] + [
+            dict(client_zones=["us-west1-b"]*2), dict(replica_zones=["us-west1-b"]*16)]:
+        expect_rejection(lambda: plan("delay", "gcp", **invalid))
+    split = plan("size_two_regions", "gcp", placements=["alternating"], sizes=[49,31,16,7,4],
+                 protocols=["forget_it","shabdiz","shabdiz_off"], loads=[(1,2,100)], repeats=1)
     assert [t["replicas"] for t in split[::3]] == [49,31,16,7,4]
     assert [t["mode"] for t in split[:3]] == ["forget_it","shabdiz","shabdiz_off"]
     for t in split:
@@ -36,7 +51,9 @@ def plans():
         assert t["in_flight"] == 200 and t["replica_delay_us"] == 0
     for invalid in [dict(regions=("us-west1","us-west1")), dict(regions=("us-west1-b","us-east1")),
                     dict(zone_suffixes=("a",)), dict(replica_zones=["us-central1-c"]*49),
-                    dict(protocol_loads={"typo": (1,2,100)}), dict(sizes=[49,31,31])]:
+                    dict(protocol_loads={"typo": (1,2,100)}), dict(sizes=[49,31,31]),
+                    dict(placements=[]), dict(placements=["typo"]), dict(placements=["contiguous"]*2),
+                    dict(placement_seed=-1), dict(placement_seed=True)]:
         expect_rejection(lambda:plan("size_two_regions","gcp",**invalid))
     assert [t["replicas"] for t in cloud["collection_size"]] == [24,16,8,4]
     assert cloud["failure"][0]["events"] == [(100,5),(120,6),(140,7)]

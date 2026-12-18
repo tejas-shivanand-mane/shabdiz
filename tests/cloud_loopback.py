@@ -107,6 +107,11 @@ def exercise(study_root, trials, revision):
             assert report["verified_replicas"] == t["replicas"]-len(t["events"])
             hosts = json.loads((folder/"hosts.json").read_text())
             assert len(hosts) == t["replicas"] + t["active_clients"]
+            assert len({vm["ip"] for vm in hosts.values()}) == len(hosts)
+            for i, zone in enumerate(t["replica_zones"], 1):
+                vm = hosts[str(i)]
+                assert vm["role"] == str(i) and vm["zone"] == zone
+                assert f"replica {i} {vm['ip']} " in (folder/"run.conf").read_text()
             for role, vm in launch.fleet.items():
                 checkout = root/vm["name"]/"shabdiz"
                 assert git(checkout, "rev-parse", "HEAD") == current == vm["revision"]
@@ -126,8 +131,10 @@ if __name__ == "__main__":
     revision = sys.argv[1] if len(sys.argv)>1 else None
     options = dict(sizes=[4], duration=4, start=0, lead=2, iths_delta_ms=30)
     for study, overrides in [
-        ("size_two_regions", dict(sizes=[4,7], duration=2, lead=1,
-                                  protocol_loads={"forget_it": (2,2,75)})),
+        ("size_two_regions", dict(sizes=[4,7], duration=2, end=2, lead=1, repeats=1,
+                                  placements=["alternating", "contiguous", "randomized"],
+                                  protocols=["tetrabft"], loads=[(2,2,75)])),
+        ("delay", dict(delays=[0, 5], duration=2, end=2, lead=1, repeats=1, protocols=["shabdiz"])),
         ("load", dict(loads=[(1,1,100),(2,2,75)], protocols=["shabdiz","iths"])),
         ("failure", dict(crashes=[(1,1)],lead=4)),
         ("reads", dict(ratios=[40,100], protocols=["pbft_fixed"], end=3)),

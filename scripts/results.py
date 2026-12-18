@@ -32,6 +32,8 @@ def case_path(t):
         name += "_" + zones[0]
         if t["remote"]:
             name += "_" + t["remote"]
+        if "placement_id" in t:
+            name += "_" + t["placement_id"]
         if (len(set(zones)) > 1 and not t["remote"]) or t["client_zones"] != [zones[0]] * clients:
             layout = json.dumps([zones, t["client_zones"]])
             name += "_layout" + hashlib.sha256(layout.encode()).hexdigest()[:16]
@@ -156,7 +158,7 @@ def comparison_key(manifest, t, *, include_source=True):
     if t["study"] == "collection_latency":
         zones = zones[:1]
     elif t["study"] == "size_two_regions":
-        zones = zones[:2]
+        zones = [zones[0], t["remote"]]  # A contiguous layout can start with two IDs in zone A.
     elif len(set(zones)) == 1:
         zones = zones[:1]
     if len(set(clients)) == 1:
