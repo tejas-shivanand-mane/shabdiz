@@ -347,9 +347,13 @@ def check_results(state, analysis):
             marker = case / "old.txt"
             marker.touch()
             untouched = [f for f in saved[0]["folders"] if f.parent != case]
-            begin([last])
+            # Changing the input window must replace only the selected case.
+            changed = dict(last, input_window_batches=2)
+            assert root / case_path(changed) == case
+            assert list(state["preview"]([changed]).action) == ["replace"]
+            begin([changed])
             assert marker.exists()  # Nothing selected is cleared until it actually starts.
-            new = state["start_trial"](root, last)
+            new = state["start_trial"](root, changed)
             assert not marker.exists() and not (case / "repeat-02").exists()
             assert not (new / "verified.json").exists()
             (new / "failed.json").touch()
@@ -394,12 +398,13 @@ def check_resume(state, root, trials):
     if "client_pool_zones" in retry[0]:
         assert retry[0]["client_pool_zones"] == retry[0]["client_zones"]
     failed.unlink()
-    try:
-        resume(root, [dict(trials[0], duration=trials[0]["duration"] + 1)], verify)
-    except ValueError as exc:
-        assert "Saved settings differ" in str(exc)
-    else:
-        raise AssertionError("Resumed a different measurement plan")
+    for change in (dict(duration=trials[0]["duration"] + 1), dict(input_window_batches=2)):
+        try:
+            resume(root, [dict(trials[0], **change)], verify)
+        except ValueError as exc:
+            assert "Saved settings differ" in str(exc)
+        else:
+            raise AssertionError("Resumed a different measurement plan")
 
     class BuildFailure:
         def __init__(self, *args, **kwargs):
@@ -547,9 +552,9 @@ def check_load_overview(analysis):
         assert len(pd.read_csv(out / "paired.csv")) == 35
         # A saved two-batch case from before the counters were introduced must
         # remain readable and cannot contribute to a new eight-batch curve.
-        case = next((root/"shabdiz").glob("n16_load100*_iw8"))
-        legacy = case.with_name(case.name.removesuffix("_iw8"))
-        shutil.copytree(case, legacy)
+        legacy = root/"shabdiz/n16_load100_1x1x100_us-central1-c"
+        # A leftover suffixed copy should neither be loaded nor break verification.
+        shutil.copytree(legacy, legacy.with_name(legacy.name + "_iw8"))
         manifest = json.loads((legacy/"manifest.json").read_text())
         old = manifest["trials"][0]
         del old["input_window_batches"]
@@ -567,10 +572,10 @@ def check_load_overview(analysis):
         assert set(mixed.input_window_batches) == {2, 8}
         assert mixed[mixed.input_window_batches == 2].real_proposals.isna().all()
         assert mixed[mixed.input_window_batches == 8].pipeline_utilization_pct.eq(100).all()
-        assert sorted(len(line.get_xdata()) for line in shown[0].axes[0].lines) == [1, 6]
+        assert sorted(len(line.get_xdata()) for line in shown[0].axes[0].lines) == [1, 5]
         assert len(shown) == 4 and len(shown[2].axes[0].lines) == 1
-        assert list(shown[2].axes[0].lines[0].get_ydata()) == [100] * 6
-        assert len(pd.read_csv(out/"group-01/paired.csv")) == 35
+        assert list(shown[2].axes[0].lines[0].get_ydata()) == [100] * 5
+        assert len(pd.read_csv(out/"group-01/paired.csv")) == 29
 
 
 def check_pipeline_math(trials, analysis):

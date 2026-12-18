@@ -35,9 +35,6 @@ def case_path(t):
         if (len(set(zones)) > 1 and not t["remote"]) or t["client_zones"] != [zones[0]] * clients:
             layout = json.dumps([zones, t["client_zones"]])
             name += "_layout" + hashlib.sha256(layout.encode()).hexdigest()[:16]
-    # Keep the original unsuffixed folders readable without replacing them.
-    if "input_window_batches" in t:
-        name += f"_iw{t['input_window_batches']}"
     require(re.fullmatch(r"[a-z][a-z0-9_]*", mode) and re.fullmatch(r"[a-zA-Z0-9_-]+", name),
             "Invalid result folder name")
     return Path(mode) / name
@@ -181,6 +178,9 @@ def result_groups(root, platform, study):
     layouts = {}
     for path in paths:
         case = path.parent
+        # Skip obsolete window-suffixed folders so a rerun cannot count twice.
+        if re.search(r"_iw[0-9]+$", case.name):
+            continue
         data = json.loads(path.read_text())
         require(data["platform"] == platform and data["study"] == study and
                 data["benchmark_version"] == 9 and data["trials"], f"Unexpected manifest at {case}")

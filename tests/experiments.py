@@ -60,7 +60,8 @@ def path_checks():
     other = case(protocols=["shabdiz"], loads=[(1, 2, 150)])
     assert old["in_flight"] == other["in_flight"] and case_path(old) != case_path(other)
     assert case_path(old) != case_path(dict(old, mode="shabdiz_off"))
-    assert case_path(old) != case_path(dict(old, input_window_batches=2))
+    assert case_path(old) == Path("shabdiz/n16_load300_2x2x75_us-central1-c")
+    assert case_path(old) == case_path(dict(old, input_window_batches=2))
     assert case_path(old) == case_path(dict(old, trial=42, repeat=2, duration=240))
     assert case_path(old) != case_path(dict(old, client_zones=["us-west1-a"] * 2))
     with tempfile.TemporaryDirectory() as tmp:
@@ -97,7 +98,7 @@ def process_checks():
         summary = analyze("failure",results=tmp,show=False)
         assert (summary.post_crash_ops_sec>0).all()
         assert (path/"analysis/post_crash.csv").exists() and (path/"analysis/paired.csv").exists()
-        folder = path/"iths"/"n4_load300_2x2x75_crash1at1_iw8"/"repeat-01"
+        folder = path/"iths"/"n4_load300_2x2x75_crash1at1"/"repeat-01"
         result = json.loads((folder/"verified.json").read_text())
         assert result["verified_ids"]=="2,3,4" and result["active_clients"]==2
         assert result["post_crash_ops_sec"]==json.loads((folder/"client.json").read_text())["post_crash_ops_sec"]
@@ -113,7 +114,7 @@ def process_checks():
         path = run("reads",execute=True,results=tmp,protocols=["shabdiz"],ratios=[40,100],
                    loads=[(2,2,75)],duration=3, start=0, end=2)
         assert path == results/"local/reads" and log.is_file()
-        result = json.loads((path/"shabdiz/n4_load300_2x2x75_reads100_iw8/repeat-01/verified.json").read_text())
+        result = json.loads((path/"shabdiz/n4_load300_2x2x75_reads100/repeat-01/verified.json").read_text())
         assert result["executed_ops"]==0 and result["reads_acked_total"]>0
         assert result["proposals"] == result["real_proposals"] == result["empty_proposals"] == 0
         assert result["empty_proposal_pct"] is None and result["pipeline_utilization_pct"] is None

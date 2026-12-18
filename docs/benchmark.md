@@ -218,16 +218,16 @@ OPTIONS.update(protocols=["pbft_fixed"], sizes=[16], loads=[(2, 2, 75)])
 ```
 
 With `zone="us-central1-c"`, the selected folder is
-`results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c_iw8/`.
+`results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/`.
 Here `2x2x75` means two client VMs, two threads per VM and 75 outstanding
 requests per thread. Preview with `EXECUTE=False` to see `new`, `replace`
 or `retry`. By default every selected combination runs. You can narrow
 the protocol and settings lists to choose exactly which cases to replace.
 
-The `_iw8` suffix records the replica input window. Reruns with another
-window use their own folder. Older version 9 folders without a suffix
-remain readable as two-batch runs. Their missing proposal diagnostics
-are left blank. Comparisons and curves keep different windows separate.
+The trial plan records the replica input window. Changing the window
+and rerunning the same case replaces its previous files. Analysis keeps
+different windows separate and skips folders from the old window-suffixed
+layout. Plans without a window setting use the earlier two-batch default.
 
 To continue **any GCP study** after an interruption, leave `OPTIONS`
 unchanged and set `RESUME=True`. Preview with `EXECUTE=False` and then

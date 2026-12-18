@@ -63,7 +63,7 @@ Preview the plan before setting `EXECUTE=True`, which creates billable VMs.
 ## Results
 
 Results are grouped by study, protocol and workload. For example, a client
-load run can write to `results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c_iw8/repeat-01/`.
+load run can write to `results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/repeat-01/`.
 
 **Rerunning a combination replaces its previous repetitions.** To resume
 a GCP experiment, keep the same `OPTIONS`, set `RESUME=True` and preview
