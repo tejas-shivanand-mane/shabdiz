@@ -13,7 +13,7 @@ from .studies import require
 NAMES = {"shabdiz": "Shabdiz", "shabdiz_off": "Shabdiz (pipeline off)", "iths": "IT-HS (Part One)",
          "forget_it": "Forget-IT", "simple_it": "Simple-IT", "simple_it_bracha": "Simple-IT (Bracha)",
          "pbft_fixed": "PBFT (fixed)", "pbft_rotating": "PBFT (rotating)", "tetrabft": "TetraBFT"}
-METRICS = {"throughput_ops_sec":"Throughput (ACK/s)", "mean_latency_ms":"Mean ACK latency (ms)"}
+METRICS = {"throughput_ops_sec":"Throughput (ops/s)", "mean_latency_ms":"Mean completion latency (ms)"}
 AXES = {"load":("in_flight","Outstanding requests"), "size":("replicas","Replicas"),
         "size_two_regions":("replicas","Replicas"),
         "size_four_regions":("replicas","Replicas"),
@@ -278,7 +278,7 @@ def curves(study, summary, out, show):
             for r in g.itertuples():
                 ax.annotate(str(r.in_flight),(r.throughput_ops_sec,r.mean_latency_ms),
                             textcoords="offset points",xytext=(3,5),fontsize=7)
-        ax.set(xlabel="Throughput (ACK/s)",ylabel="Mean ACK latency (ms)")
+        ax.set(xlabel="Throughput (ops/s)",ylabel="Mean completion latency (ms)")
         finish(fig,out,"throughput_vs_latency",show)
 
 
@@ -421,7 +421,7 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
     overview = platform == "gcp" and len(groups) > 1
     reports, settings, tables = [], [], []
     for i, manifest in enumerate(groups, 1):
-        require(manifest["benchmark_version"] in (9, 10, 11) and manifest["study"] == study and
+        require(manifest["benchmark_version"] in (9, 10, 11, 12) and manifest["study"] == study and
                 manifest["platform"] == platform and manifest["trials"], "Wrong study, platform or version")
         trials, times, memory, events = collect(root, manifest, window)
         summary = summarize(trials)

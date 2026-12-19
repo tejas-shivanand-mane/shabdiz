@@ -12,7 +12,7 @@
 
 namespace workload
 {
-// One ordered TCP stream per sender. Arrival order can differ across replicas.
+// One ordered TCP stream per client process. Arrival order can differ across replicas.
 // Only the proposal fixes a batch's order. Nothing leaves the pool until commit.
 class ClientOpWindow
 {
@@ -25,7 +25,7 @@ class ClientOpWindow
     Queue queue;
     std::unordered_map<uint64_t, Queue::iterator> pending;
     // A proposal can reach a follower before the original socket frame.
-    // Compare those payloads too, even if the ACK source changes.
+    // Compare those payloads before confirming late arrivals.
     std::unordered_map<uint64_t, std::string> awaitingFrame;
     Frontier executed;
     size_t const batchSize, capacity;
@@ -52,7 +52,7 @@ class ClientOpWindow
 
     enum class Admission { Buffered, Ready, Committed };
 
-    Admission insert(Transaction txn, ClientAck const& ack, bool reply)
+    Admission insert(Transaction txn, ClientAck const& ack)
     {
         auto id = txn.txnId;
         std::unique_lock lock(mutex);
@@ -77,25 +77,11 @@ class ClientOpWindow
             it->second = queue.insert(queue.end(), {std::move(txn), {}});
         else if (it->second->txn.serialize() != txn.serialize())
             throw std::runtime_error("Conflicting client write");
-        if (reply)
-            it->second->acks.push_back(ack);
+        it->second->acks.push_back(ack);
         if (!added || queue.size() < notifyAt)
             return Admission::Buffered;
         notifyAt = queue.size() + batchSize;
         return Admission::Ready;
-    }
-
-    // A subscription follows the original write on this sender's socket.
-    bool subscribe(uint64_t id, ClientAck const& ack)
-    {
-        std::lock_guard lock(mutex);
-        if (committed(id))
-            return true;
-        auto it = pending.find(id);
-        if (it == pending.end())
-            throw std::runtime_error("Missing write for ACK subscription");
-        it->second->acks.push_back(ack);
-        return false;
     }
 
     // The parent's counts include speculative writes. Rebuilding another

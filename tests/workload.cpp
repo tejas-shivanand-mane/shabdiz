@@ -12,9 +12,9 @@ main()
 {
     using Admission = ClientOpWindow::Admission;
     ClientOpWindow leader(4, 2, 12), backup(4, 2, 12);
-    auto submit = [](ClientOpWindow& pool, unsigned id, bool reply = true) {
+    auto submit = [](ClientOpWindow& pool, unsigned id) {
         Transaction txn{id, "UPDATE user1 val" + std::to_string(id), 12345, "client"};
-        return pool.insert(std::move(txn), {100 + id, {}}, reply);
+        return pool.insert(std::move(txn), {100 + id, {}});
     };
     // No fixed split. One sender alone can fill the first proposal.
     for (auto id : {0, 2, 4})
@@ -73,23 +73,36 @@ main()
     assert(!small.get("0:READ k:1:c|1:RMW k v:1:c")); // legacy encoding
 
     ClientOpWindow fallback(4, 2, 8);
-    submit(fallback, 0, false);
-    assert(!fallback.subscribe(0, {101, {}}));
+    submit(fallback, 0);
     auto outstanding = fallback.finish(*first);
-    assert(outstanding.size() == 1 && outstanding[0].batchId == 101);
-    assert(fallback.subscribe(0, {1, {}}));
+    assert(outstanding.size() == 1 && outstanding[0].batchId == 100);
+    assert(submit(fallback, 0) == Admission::Committed);
     assert(submit(fallback, 2) == Admission::Committed); // frame after proposal
     assert(submit(fallback, 1) == Admission::Buffered);  // other stream still pending
     assert(!fallback.drained());
     try
     {
-        fallback.insert({4, "UPDATE wrong key", 0, "client"}, {}, false);
+        fallback.insert({4, "UPDATE wrong key", 0, "client"}, {});
         assert(false);
     }
     catch (std::runtime_error const&) {}
     assert(submit(fallback, 4) == Admission::Committed);
     assert(submit(fallback, 6) == Admission::Committed);
     assert(fallback.drained());
+
+    // A slow replica may still have requests to drain after the client
+    // reaches its threshold elsewhere and closes the reply connection.
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    auto stream = std::make_shared<ClientAckStream>(pair[0]);
+    assert(!stream->inputClosed());
+    assert(send(pair[1], "tail", 4, MSG_NOSIGNAL) == 4);
+    close(pair[1]);
+    assert(stream->inputClosed());
+    assert(sendCommittedAcks({{42, stream}}) == 0);
+    char tail[4];
+    assert(recv(stream->fd(), tail, sizeof(tail), MSG_WAITALL) == 4);
+    assert(std::string(tail, 4) == "tail");
 
     Writer frame;
     frame.u32(0x12345678);

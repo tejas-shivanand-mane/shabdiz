@@ -48,10 +48,11 @@ jupyter lab
 
 Each experiment is one self-contained cell. Review `OPTIONS` and run that cell.
 Every protocol defaults to `input_window_batches=8` per replica. The client
-load sets a separate limit on outstanding requests. In benchmark 11, leaders
-fill each [batch](docs/benchmark.md#read-the-results) with eligible writes
-in arrival order. Each client can contribute any number of writes.
-Rerun calibration and comparisons after upgrading from fixed client groups.
+load sets a separate limit on outstanding requests. Each client broadcasts
+individual YCSB operations over persistent replica connections. Benchmark 12
+[counts a completion](docs/benchmark.md#read-the-results) after replies from
+`f + 1` distinct replicas (6 at 16 replicas). Rerun load calibration after
+upgrading. Postprocessing keeps older single-reply measurements separate.
 
 To reproduce the **pipelining comparison**, run section 5 of `RunLocal.ipynb`.
 It compares pipelining on and off with 0, 5, and 10 ms of added one-way delay

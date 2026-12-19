@@ -16,7 +16,7 @@ This includes src/workload/ClientAckStream.h.
 Copyright 2026 Stellar Development Foundation and contributors.
 Changes include local include paths, the write-only configuration subset,
 portable network-order ACKs for Linux, standalone event loop and shutdown
-integration, deadline wakeups, ACK failover after replica loss, and per-trial
+integration, deadline wakeups, asynchronous broadcast and reply tracking, and per-trial
 reporting and verification.
 
 The adapters in src/protocols/tetrabft/ and src/protocols/simple_it/,

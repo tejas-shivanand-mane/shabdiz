@@ -41,10 +41,11 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
         # ACKs must resume after the last crash. A pre-crash aggregate is insufficient.
         samples = re.findall(r"CLIENT_SEC\] sec=(\d+) requests=(\d+)", completed.stderr)
         assert any(int(t) > len(crashes) + 1 and int(n) > 0 for t, n in samples), completed.stderr
-        if 1 in crashes:
-            assert "switched ACKs" in completed.stderr
     result = json.loads(completed.stdout)
-    assert result["benchmark_version"] == 11
+    assert result["benchmark_version"] == 12
+    assert result["client_delivery"] == "broadcast_f_plus_one"
+    assert result["confirmations_required"] == (replicas - 1) // 3 + 1
+    assert result["max_async_per_client"] == in_flight
     assert result["workload_seed"] == 1
     assert result["zipfian_n"] == 1000000 and result["zipfian_alpha"] == 0.99
     assert result["protocol"] == ("pbft_fixed" if protocol == "pbft" else protocol)

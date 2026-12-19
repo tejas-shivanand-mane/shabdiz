@@ -19,9 +19,11 @@ build/%.o: src/%.cpp Makefile
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
+build/test_client: build/client/worker.o
+
 build/test_%: tests/%.cpp Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -MMD -MP $< $(LDLIBS) -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -MMD -MP $< $(filter %.o,$^) $(LDLIBS) -o $@
 
 test: build/bench $(TESTS)
 	@set -e; for check in $(TESTS); do echo "$$check"; "$$check"; done

@@ -26,14 +26,11 @@ def run(config, ids, keys, crashes, warmup, duration):
             processes[role] = subprocess.Popen([BINARY, config, str(role), keys])
         for i in range(1, extra_clients(config) + 1):
             role = f"load-{i}"
-            if schedule:
-                # The coordinator clock triggers kills. Collect auxiliary ACK
-                # buckets after exit without ever blocking a second pipe.
-                aux_logs.append(keys.parent / (role + ".log"))
-                with aux_logs[-1].open("w") as log:
-                    processes[role] = subprocess.Popen([BINARY, config, role, keys], stderr=log)
-            else:
-                processes[role] = subprocess.Popen([BINARY, config, role, keys])
+            # Isolate concurrent writers. A shared stderr can splice two
+            # CLIENT_SEC records together even in a failure-free trial.
+            aux_logs.append(keys.parent / (role + ".log"))
+            with aux_logs[-1].open("w") as log:
+                processes[role] = subprocess.Popen([BINARY, config, role, keys], stderr=log)
         client = processes["client"] = subprocess.Popen(
             [BINARY, config, "client", keys], stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if crashes else None, text=True)
@@ -84,7 +81,6 @@ def run(config, ids, keys, crashes, warmup, duration):
         if schedule:
             for path in aux_logs:
                 for line in path.read_text().splitlines():
-                    print(line, file=sys.stderr)
                     if line.startswith("[CLIENT_SEC] "):
                         second = int(line.split()[1].split("=")[1])
                         samples[second] += int(line.split()[2].split("=")[1])
@@ -104,6 +100,10 @@ def run(config, ids, keys, crashes, warmup, duration):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        # Preserve auxiliary diagnostics even if a process failed.
+        for path in aux_logs:
+            if path.exists():
+                sys.stderr.write(path.read_text(errors="replace"))
 
 
 def main():

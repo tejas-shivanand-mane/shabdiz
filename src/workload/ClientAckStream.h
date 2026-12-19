@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
@@ -27,6 +28,14 @@ class ClientAckStream
     ~ClientAckStream() { ::close(mFd); }
     int fd() const { return mFd; }
 
+    // A client that received f+1 replies can finish before a lagging
+    // replica. Its FIN may already follow unread frames in the receive queue.
+    bool inputClosed() const
+    {
+        pollfd peer{mFd, POLLRDHUP, 0};
+        return ::poll(&peer, 1, 0) > 0 && (peer.revents & POLLRDHUP);
+    }
+
     bool
     sendNetworkIds(uint64_t const* ids, size_t count)
     {
@@ -45,7 +54,7 @@ class ClientAckStream
             {
                 // After a partial frame it is unsafe to write another ID.
                 mFailed = true;
-                ::shutdown(mFd, SHUT_RDWR);
+                // Keep the request side open for final frame verification.
                 return false;
             }
             bytes += sent;
@@ -72,7 +81,7 @@ sendCommittedAcks(std::vector<ClientAck> const& acks)
     size_t failedConnections = 0;
     for (auto const& [connection, ids] : grouped)
         if (auto stream = connection.lock())
-            if (!stream->sendNetworkIds(ids.data(), ids.size()))
+            if (!stream->sendNetworkIds(ids.data(), ids.size()) && !stream->inputClosed())
                 ++failedConnections;
     return failedConnections;
 }

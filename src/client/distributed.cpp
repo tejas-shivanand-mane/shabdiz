@@ -1,5 +1,5 @@
 // Only rendezvous and statistics traverse this link. Each load VM sends
-// individual requests directly to all replicas on its own worker sockets.
+// individual requests directly to all replicas over its persistent connections.
 #include "clock.h"
 #include "driver.h"
 #include "transport/wire.h"

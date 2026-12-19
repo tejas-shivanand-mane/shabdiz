@@ -147,7 +147,10 @@ Client::report() const
               << "{\"protocol\":\"" << config.protocol << "\""
               << ",\"pipeline\":" << pipeline
               << ",\"catch_up\":" << catchUp
-              << ",\"benchmark_version\":11"
+              << ",\"benchmark_version\":12"
+              << ",\"client_delivery\":\"broadcast_f_plus_one\""
+              << ",\"confirmations_required\":" << (config.count() - 1) / 3 + 1
+              << ",\"max_async_per_client\":" << config.inFlight / config.clients()
               << ",\"batching\":\"leader_fifo\""
               << ",\"workload_seed\":" << config.workloadSeed
               << ",\"zipfian_n\":" << workload::zipfian_n

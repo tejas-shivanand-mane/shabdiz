@@ -147,17 +147,19 @@ def process_checks():
                    loads=[(2,2,75)],duration=3, start=0, end=2)
         assert path == results/"local/reads" and log.is_file()
         result = json.loads((path/"shabdiz/n4_load300_2x2x75_reads100/repeat-01/verified.json").read_text())
+        assert result["confirmations_required"] == 2 and result["max_async_per_client"] == 150
         assert result["executed_ops"]==0 and result["reads_acked_total"]>0
         assert result["proposals"] == result["real_proposals"] == result["empty_proposals"] == 0
         assert result["empty_proposal_pct"] is None and result["pipeline_utilization_pct"] is None
         assert len(analyze("reads",session=path,window=(1,3),show=False))==2
 
         # Three clients cannot contribute identical shares of 100. Exercise
-        # pipelining and ACK resubscription with a single global drain target.
+        # pipelining and f+1 confirmation after a crash with a single global drain target.
         path = run("failure", execute=True, results=tmp, protocols=["tetrabft"], sizes=[4],
                    crashes=[(1,1)], duration=4, start=0, loads=[(3,1,167)])
         report = json.loads(next((path/"tetrabft").glob("*/repeat-01/client.json")).read_text())
         assert report["verified_ids"] == "2,3,4" and report["batching"] == "leader_fifo"
+        assert report["confirmations_required"] == 2 and report["max_async_per_client"] == 167
         assert 0 <= report["partial_ops"] < 100 and report["post_crash_ops_sec"] > 0
 
 

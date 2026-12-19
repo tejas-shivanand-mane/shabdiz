@@ -8,7 +8,8 @@ BASELINES = ["shabdiz", "iths", "pbft_fixed", "pbft_rotating", "tetrabft",
              "simple_it", "simple_it_bracha", "forget_it"]
 COMPARISON = ["shabdiz_off", "shabdiz", "forget_it", "iths", "tetrabft",
               "simple_it", "pbft_fixed", "pbft_rotating"]
-# Each triple is (number of client processes, threads per process, window per thread).
+# Each triple is (number of client processes, YCSB threads per process, slots per thread).
+# The process pools all slots across its threads.
 ONE = (1, 2, 100)
 CENTRAL = "us-central1-c"
 WEST = "us-west1-b"
@@ -126,7 +127,7 @@ def replica_layout(zones, n, strategy, seed):
     ids = [zone for i, zone in enumerate(zones) for _ in range(base + int(i < extra))]
     if strategy == "randomized":
         import random
-        # Keep the initial ACK source on the first VM while shuffling the remaining IDs.
+        # Keep replica 1 on the first VM while shuffling the remaining IDs.
         rest = ids[1:]
         random.Random(f"{seed}:{n}").shuffle(rest)
         ids[1:] = rest
@@ -237,6 +238,7 @@ def plan(study, platform, **overrides):
                     pipeline=mode != "shabdiz_off", catch_up=cfg["catch_up"], hints=cfg["hints"],
                     iths_rotate=cfg["iths_rotate"], replicas=n, batch_size=cfg["batch"],
                     input_window_batches=window_batches, workload_seed=rep, batching="leader_fifo",
+                    client_delivery="broadcast_f_plus_one",
                     active_clients=clients, threads_per_client=threads, in_flight=limit,
                     client_threads=clients*threads, read_percent=ratio, replica_delay_us=round(delay*1000),
                     duration=duration, start=start, end=end, lead=max(cfg["lead"], int(clients>1)),

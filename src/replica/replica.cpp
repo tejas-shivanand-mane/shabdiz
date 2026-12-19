@@ -3,7 +3,7 @@
 Replica::Replica(Config const& cfg, unsigned id, Network& transport, std::string const& keyDir)
     : config(cfg), self(id), network(transport),
       committed(cfg.clientThreads), cache(cfg.batchSize, cfg.clientThreads),
-      ingress(cfg, id, transport, [this] {
+      ingress(cfg, transport, [this] {
           protocol->inputAvailable();
       })
 {
@@ -14,7 +14,7 @@ void
 Replica::ready()
 {
     protocol->start();
-    ingress.start(config.replicas.at(self - 1), config.clientThreads);
+    ingress.start(config.replicas.at(self - 1), config.clients());
     network.send(0, Writer(Tag::Ready).bytes);
 }
 
@@ -79,14 +79,13 @@ Replica::commit(std::string const& batch)
     auto acks = ingress.window.finish(*data);
     committed = data->after;
     ++executed;
-    if (!acks.empty() && workload::sendCommittedAcks(acks))
-        throw std::runtime_error("Client ACK failed");
+    ingress.reply(std::move(acks));
 }
 
 void
 Replica::reportIfFinished()
 {
-    if (!sent || resultSent || ingress.closed != config.clientThreads ||
+    if (!sent || resultSent || ingress.closed != config.clients() ||
         executed < *sent / config.batchSize)
         return;
     if (!ingress.window.drained())
@@ -125,7 +124,7 @@ Replica::receive(unsigned from, Tag tag, Reader& frame)
             throw std::runtime_error(
                 "Stopped before verification. Executed batches " + std::to_string(executed) +
                 "/" + std::to_string(*sent / config.batchSize) + ", closed client streams " +
-                std::to_string(ingress.closed) + "/" + std::to_string(config.clientThreads));
+                std::to_string(ingress.closed) + "/" + std::to_string(config.clients()));
         network.finish();
     }
     else

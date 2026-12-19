@@ -4,8 +4,8 @@
 #include "transport/network.h"
 #include <set>
 
-// TLS is used for setup and verification. The original workload driver
-// opens its own per-worker TCP connections for requests and ACKs.
+// TLS is used for setup and verification. Each workload process opens
+// one full-duplex TCP connection per replica for requests and replies.
 class Client final : public Network::Handler
 {
     Config const& config;

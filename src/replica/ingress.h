@@ -3,16 +3,24 @@
 #include "transport/network.h"
 #include "workload/ClientOpWindow.h"
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <thread>
 
-// The experiment uses one TCP connection per worker per replica. Each
+// The experiment uses one TCP connection per client process per replica. Each
 // reader fills the shared write window and wakes consensus.
 class Ingress
 {
     using Stream = workload::ClientAckStream;
     Network& network;
-    bool initialReply, allowReads;
-    unsigned maxPending;
+    bool allowReads;
+    unsigned const replyLimit;
+    std::mutex replyMutex;
+    std::condition_variable replyReady, replySpace;
+    std::deque<std::vector<workload::ClientAck>> responses;
+    size_t queued = 0;
+    std::thread responder;
+    void sendReplies();
     std::function<void()> onReady;
     int listener = -1;
     std::atomic<bool> stopping{false}, posted{false};
@@ -25,7 +33,8 @@ class Ingress
     workload::ClientOpWindow window;
     uint64_t received = 0;
     unsigned closed = 0;
-    Ingress(Config const& config, unsigned id, Network& network, std::function<void()> onReady);
+    Ingress(Config const& config, Network& network, std::function<void()> onReady);
     ~Ingress();
-    void start(Endpoint const& endpoint, unsigned threads);
+    void start(Endpoint const& endpoint, unsigned clients);
+    void reply(std::vector<workload::ClientAck> acks);
 };

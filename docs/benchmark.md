@@ -21,22 +21,22 @@ The protocol paths and their limitations are described below.
 
 Use `n = 3f + 1` across protocols. The target failure model is crash-stop
 with a live client, connected survivors and gaps within retained history.
-All protocols use authenticated TLS channels. Hashes, compact value
-references, a single ACK source per worker, and the replica input window
+All protocols use authenticated TLS for consensus. Hashes, compact value
+references, the client confirmation rule and the replica input window
 are implementation choices. These trials cannot establish information-
 theoretic security, Byzantine client guarantees or restart safety.
 
-**Benchmark version 11** uses leader-selected batches for every protocol.
-Previously, each batch needed an equal contribution from every client.
-A slower client could delay a proposal even with hundreds of other writes
-available. The change affects workload scheduling and proposal contents.
-The voting, quorum and finalization rules are unchanged.
+**Benchmark version 12** broadcasts requests asynchronously and waits for
+`f + 1` replies from distinct replicas. Earlier runs counted a single reply.
+The new rule changes both the completion time and the volume of reply traffic.
+Rerun client-load calibration and comparisons. Batch selection, voting,
+consensus quorum and finalization rules are unchanged.
 
-Repeat load selection and comparisons with version 11. Each study's
-analysis uses only its newest benchmark version. The notebooks can still
-read older studies separately. Version 10 used fixed groups and version 9
-also sampled only three keys. Set `RESUME=False` to replace selected
-older cases. The protocol and workload folder names are unchanged.
+The notebooks use the newest benchmark version in each study. Version 11
+used sequential socket writes and the same leader-selected batches. Version
+10 required fixed contributions from each client and version 9 also sampled
+only three keys. Archive a study before rerunning it to keep both versions
+of the same cases. Use `RESUME=False` when replacing selected older cases.
 
 ## Experiment notebooks
 
@@ -83,12 +83,12 @@ of workload, plus 36 seconds of launch lead, build, setup, drain and plotting ti
 
 | Cell | Default run | Main outputs |
 | --- | --- | --- |
-| 1. Throughput over time | All eight modes, 400 outstanding writes, 23 s per mode | ACKs per second, `throughput_by_second.csv` |
+| 1. Throughput over time | All eight modes, 400 outstanding writes, 23 s per mode | Confirmed operations per second, `throughput_by_second.csv` |
 | 2. One crash | Same workload, stop replica 1 at 12 s, verify replicas 2–4 | Timeline with crash marker, before and after rates in `post_crash.csv` |
 | 3. Collection | Shabdiz, 300 outstanding, force 0, 5, 50, 100 or 300 rounds after 5 s | Throughput, latency and collection events |
 | 4. Memory | Shabdiz, 200 outstanding, sample replica 2 in four pruning and vote scenarios | Resident memory and retained ballots by elapsed time and view |
 | 5. Pipelining | Shabdiz on and off, 400 outstanding, 0, 5 and 10 ms added one-way delay, three repetitions | Throughput, latency and paired gains by delay in `pipeline_summary.csv` |
-| 6. One-way delay | Shabdiz, TetraBFT and Forget-IT at 4 and 16 replicas, three repetitions | Throughput, mean ACK latency, observed delay and empty proposals in `summary.csv` |
+| 6. One-way delay | Shabdiz, TetraBFT and Forget-IT at 4 and 16 replicas, three repetitions | Throughput, mean completion latency, observed delay and empty proposals in `summary.csv` |
 
 The first two cells cover Shabdiz, IT-HS, both PBFT primary policies,
 TetraBFT, both Simple-IT variants and Forget-IT. They exclude the first
@@ -120,10 +120,10 @@ OPTIONS.update(protocols=["shabdiz", "forget_it"],
                start=1, end=6, duration=6)
 ```
 
-A load is (client processes, threads per process, outstanding requests per
-thread). The example has 200 outstanding requests. Every request travels
+A load is (client processes, YCSB threads per process, slots per thread).
+The example shares 200 slots across two threads in a single process. Every request travels
 individually. Replica-side batches default to 100 writes. Increasing the
-thread count while keeping the per-thread limit increases total concurrency.
+thread count while keeping the slots per thread fixed increases total concurrency.
 Local comparisons rotate protocol order across repetitions. Run one study
 at a time on a host. The short defaults are smoke tests. With the default
 IT-HS delay bound, use long windows covering many batches for actual comparisons.
@@ -178,7 +178,7 @@ and client placement for the Shabdiz pipeline on/off comparison.
 
 In sections 2, 3 and 10 of [RunGCP.ipynb](../RunGCP.ipynb), edit `protocols`
 and `protocol_loads` in the cell you plan to run. Each tuple gives the
-client VM count, threads per VM and outstanding requests per thread.
+client VM count, YCSB threads per VM and slots per thread.
 Their product is the total outstanding load. For example, these settings
 run Forget-IT at 300, both Shabdiz modes at 400 and TetraBFT at 600.
 
@@ -231,7 +231,7 @@ zone such as `us-central1-c` in `regions` to override its letter. The preview
 labels the zones A, B, C and D in the specified order.
 
 The default `placements=["randomized"]` assigns four of the 16 replicas to
-each region. Replica 1, the initial ACK source, stays in A. The remaining
+each region. Replica 1 stays in A. The remaining
 IDs are shuffled using `placement_seed=42` and the system size. All protocols
 use the same assignment. Clients default to A. Set `client_zones` to move them.
 For other sizes, the first regions receive any remainder, one replica each.
@@ -276,8 +276,9 @@ OPTIONS.update(protocols=["pbft_fixed"], sizes=[16], loads=[(2, 2, 75)])
 
 With `zone="us-central1-c"`, the selected folder is
 `results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/`.
-Here `2x2x75` means two client VMs, two threads per VM and 75 outstanding
-requests per thread. Preview with `EXECUTE=False` to see `new`, `replace`
+Here `2x2x75` means two client VMs, two threads per VM and 75 slots
+per thread. Each client shares 150 slots across its threads. Preview with
+`EXECUTE=False` to see `new`, `replace`
 or `retry`. By default every selected combination runs. You can narrow
 the protocol and settings lists to choose exactly which cases to replace.
 
@@ -339,7 +340,7 @@ The `analysis/` folder includes trials.csv, summary.csv, seconds.csv, PNG
 and PDF plots. Paired comparisons use equal loads and the same repetition.
 Positive values in paired.csv favor Shabdiz. When applicable, post_crash.csv,
 events.csv and memory.csv preserve the intervention details. Mean latency is
-weighted by ACK count within a trial. Repetitions get equal weight and
+weighted by completed operations within a trial. Repetitions get equal weight and
 sample standard deviations are omitted for a single run. Per-second
 percentiles stay in the raw logs. They cannot be averaged into a pooled p99.
 
@@ -420,8 +421,8 @@ OPTIONS.update(sizes=[10], loads=[(1, 2, 200)], start=10, end=60, duration=60,
 ```
 
 Run a matched control with `hints=False`. This disables
-disconnect hints to consensus in **every** mode. It keeps client ACK failover
-and the protocols' own timers. The equivalent CLI flag is
+disconnect hints to consensus in **every** mode. The client confirmation rule
+and the protocols' own timers remain active. The equivalent CLI flag is
 `--skip-failed-leaders off`. To set the delay bound use `--delta-ms`.
 The experimental protocol timers have different multipliers. A common
 delay bound does not give identical timeout durations. Choose a bound
@@ -456,7 +457,7 @@ availability. A missing result cannot be treated as a successful run.
 
 For comparisons, keep the same loads, batch size, hardware, delays and
 crash schedule. Include a healthy control, vary which IDs fail and repeat
-each setting. Replica 1 is also the initial ACK source. A scheduled ID
+each setting. A scheduled ID
 may be a leader in one protocol and a follower in another. Separate
 targeted leader failures from fixed-ID experiments in the analysis.
 
@@ -531,7 +532,7 @@ after collecting `q` signed commits for that batch.
 
 The original PBFT log can have multiple sequence numbers in flight.
 These variants omit that concurrency, checkpoint and watermark management,
-state transfer, and the original client reply quorum. NEW-VIEW uses the
+state transfer, and signed client results. NEW-VIEW uses the
 authenticated primary connection, signed summaries and the selected
 prepared certificate. Rotating primary handoffs are an experimental policy.
 
@@ -673,7 +674,7 @@ Connections fail at startup if the file contents differ.
 | `delta_ms 1000` | Delay bound Δ in milliseconds for IT-HS, Forget-IT, TetraBFT and Simple-IT, from 1 to 600,000. This setting does not inject delay. |
 | `iths_rotate off` | Rotate the first leader for each IT-HS instance when enabled. |
 | `workload_seed 1` | Unsigned 32-bit seed. Experiment plans use the repetition number, starting at 1. |
-| `read_percent 0` | Integer read percentage from 0 to 100. Reads receive an immediate ACK. |
+| `read_percent 0` | Integer read percentage from 0 to 100. Replicas reply immediately. Clients count f + 1 distinct replies. |
 | `cooldown_seconds 0` | Continue traffic after the measurement interval. |
 | `client_lead_seconds 0` | Scheduled lead time after readiness. Multiple generators require a positive value. |
 | `extra_client 10.0.0.9 12100` | Auxiliary generator listening address. Each generator gets an equal share of the worker threads. |
@@ -682,7 +683,7 @@ Connections fail at startup if the file contents differ.
 | `replica_delay_us 0` | Added one-way consensus delivery delay in whole microseconds, from 0 to 1,000,000. Omit for normal delivery. |
 | `batch_size 100` | Eligible writes per proposal. The serialized batch including its header must fit in 90,000 bytes. |
 | `input_window_batches 8` | Maximum active write batches per replica, from 1 to 1,000,000. Use `--input-window-batches 2` with `scripts/local.py` to reproduce the earlier limit. |
-| `in_flight 400` | Total window across all workers. Use at least one batch, up to 1,000,000 writes. |
+| `in_flight 400` | Total window split equally across client processes. Use at least one batch, up to 1,000,000 writes. |
 | `client_threads 2` | Worker count, from 1 to 256. The total window must divide evenly across these workers. |
 | `warmup_seconds 2` | Time to run before counting ACKs. Zero skips warmup. |
 | `seconds 10` | Measurement duration after warmup. |
@@ -824,9 +825,9 @@ format. Restrict it to the client VM on the private network.
 For a different key location, pass the root directory as the last argument,
 for example `./build/bench configs/cluster.conf 2 /opt/bench-keys`. Replica 2
 then reads `/opt/bench-keys/2/`. Each pair uses a persistent mutually
-authenticated TLS 1.3 connection for consensus or experiment control. The lower ID initiates it. The client
-prefers all replicas. All modes permit startup with a quorum after a
-two-second grace period at each readiness stage.
+authenticated TLS 1.3 connection for consensus or experiment control. The lower ID initiates it. A single
+client can start with a quorum after a two-second grace period. Multi-client
+runs require all replicas at startup.
 
 ## Read the results
 
@@ -842,15 +843,30 @@ The client report and `trials.csv` record `workload_seed`, `zipfian_n` and
 `zipfian_alpha`. Use `make build/test_ycsb && build/test_ycsb` to check
 the distribution and reproducibility on one million writes.
 
-Each client process runs [workers](../src/client/worker.cpp) with `WORKLOAD_W` by default,
-zero inter-request delay and a per-worker window. With two workers and
-`in_flight 400`, each worker can have 200 requests outstanding.
+The benchmark follows the connection, submission and confirmation behavior
+of the libhotstuff example [client](https://github.com/hot-stuff/libhotstuff/blob/34aa50796f201aaab91c4db5aae9d3b7aceddb5c/examples/hotstuff_client.cpp)
+and [server](https://github.com/hot-stuff/libhotstuff/blob/34aa50796f201aaab91c4db5aae9d3b7aceddb5c/examples/hotstuff_app.cpp).
+It keeps Shabdiz's YCSB generator, request IDs and wire format. The workload
+uses a separate TCP connection from the authenticated control channel.
 
-1. Each worker sends one length-prefixed `requestId|transaction` frame per
-   request to every replica over a separate TCP connection. A request ID
-   identifies its ACK on that socket. With `k` sender threads across the
-   fleet, sender `i` numbers its writes `i, i+k, i+2k, ...`. Reads consume
-   no write IDs. Each write retains its ID across every replica.
+Each [client process](../src/client/worker.cpp) opens one persistent connection
+to each available replica before the workload starts. All its YCSB threads
+share those connections and a single outstanding-request window. The tuple
+`(2, 2, 100)` gives each of two clients 200 slots. With `(4, 2, 50)` each of
+four clients has 100 slots. Both layouts allow 400 outstanding requests,
+but the latter doubles the number of client processes and connections.
+`in_flight_per_thread` is the nominal contribution to the shared window.
+`max_async_per_client` is the enforced per-process limit.
+
+1. Each worker generates one operation at a time. The client enqueues the
+   same length-prefixed `requestId|transaction` frame for all replicas.
+   Two [I/O threads](../src/client/Delivery.h) send asynchronously to
+   disjoint sets of replicas. Each socket advances in order, resuming
+   partial writes at the first unsent byte. The shared queue holds at
+   most 256 frames or one client window, whichever is smaller. Queued
+   requests already occupy window slots. With `k` workers across the
+   fleet, worker `i` numbers writes `i, i+k, i+2k, ...`. Reads consume
+   request IDs but no write IDs.
 2. Replicas queue pending writes in local arrival order. A leader selects
    the first eligible writes up to `batch_size`. A single sender can fill
    the batch. The proposal includes the batch sequence, the starting count
@@ -859,29 +875,36 @@ zero inter-request delay and a per-worker window. With two workers and
    A pipelined leader skips writes already on its chosen parent chain.
    Speculation leaves the queue intact, so a different branch can reuse
    abandoned writes. Only execution removes writes from the pool.
-3. Replica 1 returns individual 64-bit request IDs to the issuing sockets
-   after execution. Multiple ACK IDs may share a socket write. An operation
-   arriving after its proposal executed is acknowledged on arrival.
-   If the response replica crashes, each worker switches to the
-   lowest live ID. It registers outstanding request and write IDs on the
-   replacement connection so that executed requests can be acknowledged
-   immediately and pending ones upon execution. This control frame does
-   not replay any transaction. Worker socket waits are bounded at six seconds
-   to handle silent endpoints. IT-HS keeps a live ACK stream through
-   receive timeouts because legitimate timed views can be longer.
+3. Every replica sends the 64-bit request ID back on the issuing
+   connection after executing the write. A separate response thread
+   handles socket writes. Multiple ready IDs may share one socket write.
+   A replica that executed a proposal before receiving the corresponding
+   request checks the payload before replying to that request.
+4. The client [counts one completion](../src/client/Confirmations.h)
+   and releases one slot after `f + 1` distinct replicas reply to that ID,
+   where `f = floor((n - 1) / 3)` uses the original membership. The
+   connection identifies the replica. Duplicate and late replies are
+   ignored. A crash leaves the threshold unchanged. At 16 replicas the
+   client needs 6 replies, including when replica 1 is down.
 
-The coordinator synchronizes generator start times. Once all senders stop,
-it waits for all reads and all complete write batches across the entire fleet.
-Only the last `total_writes % batch_size` writes remain unacknowledged.
-Synthetic reads receive an immediate ACK
-without consensus or a value lookup. These results do not measure the cost
-of linearizable reads.
+Synthetic reads bypass consensus and value lookup. Each replica replies
+on receipt and the client uses the same confirmation threshold. These
+measurements exclude the cost of linearizable reads.
 
-- `acked_ops` counts individual ACK samples received during the measurement
-  window. `throughput_ops_sec` divides that count by the window duration.
-  Mean latency uses each request's own send and ACK timestamps. Per-second
-  `[CLIENT_SEC]` logs also report latency percentiles. The aggregate uses
-  unrounded samples.
+The coordinator synchronizes start times. At the end each client flushes
+queued frames to surviving replicas. The coordinator waits for confirmations
+for all reads and complete write batches across the fleet. Only the final
+`total_writes % batch_size` writes remain unconfirmed. The end-of-run check
+still verifies counts and matching execution histories across survivors.
+
+- The plan and report record `client_delivery=broadcast_f_plus_one`.
+  The report and `trials.csv` include `confirmations_required` and
+  `max_async_per_client`. In version 12, `acked_ops` counts confirmed
+  operations once each during the measurement window. `throughput_ops_sec`
+  divides this count by the window duration. Latency starts after
+  serialization, immediately before queue admission, and includes time
+  queued for delivery until the threshold reply. Per-second `[CLIENT_SEC]`
+  logs report latency percentiles. The aggregate uses unrounded samples.
 - `real_proposals` counts proposals carrying a write batch and
   `empty_proposals` counts those without one. Their sum is `proposals`.
   `pipeline_utilization_pct` and `empty_proposal_pct` give their respective
@@ -889,7 +912,7 @@ of linearizable reads.
   an all-read run. Utilization describes the fraction of proposals with
   writes. It does not measure time spent busy or simultaneous proposals.
   The counts include retries, warmup and drain, and cover only replicas
-  that returned a final report. Changing the ACK analysis window leaves
+  that returned a final report. Changing the analysis window leaves
   them unchanged. See `client.json` and `trials.csv` for each trial and
   `summary.csv` for means and sample deviations over repetitions.
   In the GCP load, size, delay and read-fraction postprocessing cells, set
@@ -918,7 +941,7 @@ replica's numbered log for unfinished batches or open client streams.
 Proposal statistics cover the verified replicas.
 
 The failure tests cover replica crashes in the in-memory write benchmark.
-The workload client must stay up. Individual ACKs are measurement events
+The workload client must stay up. Client confirmations are measurement events
 and provide no Byzantine client finality guarantee. The tests do not certify
 arbitrary Byzantine behavior, unbounded partitions or process restarts.
 Earlier versions of this repository sent whole binary batches

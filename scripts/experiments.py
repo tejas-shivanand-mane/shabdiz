@@ -60,7 +60,8 @@ def size_preview(df):
     print("One fleet. Extra client VMs stay idle and billable between uses. "
           "All remaining VMs are deleted at the end.")
     return df[["trial","action", "replicas", "placement", *factors, "delete_before", "repeat", "mode", "client_pool",
-               "active_clients", "threads_per_client", "per_thread", "in_flight", "input_window_batches", "duration", "start", "end"]]
+               "active_clients", "threads_per_client", "per_thread", "in_flight",
+               "max_async_per_client", "confirmations_required", "input_window_batches", "duration", "start", "end"]]
 
 
 def preview(trials, results=None):
@@ -68,6 +69,8 @@ def preview(trials, results=None):
     df = pd.DataFrame(trials)
     root = results_folder(results or ROOT / "results", trials[0]["platform"], trials[0]["study"])
     df["action"] = [planned_action(root, t) for t in trials]
+    df["max_async_per_client"] = df.in_flight // df.active_clients
+    df["confirmations_required"] = (df.replicas - 1) // 3 + 1
     total = (df.duration + df.lead).sum()
     print(f"{len(trials)} trials · {total/60:.1f} min of workload and scheduled lead, excluding setup")
     if trials[0]["platform"] == "gcp":
@@ -76,7 +79,7 @@ def preview(trials, results=None):
         if "client_pool_zones" in df:
             return size_preview(df)
     return df[["trial","action","repeat","mode","replicas","active_clients","threads_per_client","in_flight",
-               "input_window_batches", "duration","start","end","read_percent","replica_delay_us","remote","events",
+               "max_async_per_client", "confirmations_required", "input_window_batches", "duration","start","end","read_percent","replica_delay_us","remote","events",
                "collection_rounds","memory_scenario"]]
 
 
@@ -128,7 +131,7 @@ def run(study, platform="local", *, execute=False, resume=False, cloud=None, res
         modified = False
     save(work/"manifest.json", dict(study=study, platform=platform, trials=trials,
         created_utc=datetime.now(timezone.utc).isoformat(), revision=revision,
-        modified=modified, source_sha256=source_hash, benchmark_version=11,
+        modified=modified, source_sha256=source_hash, benchmark_version=12,
         deltas=[options.get("delta_ms", 1000), options.get("iths_delta_ms", 1000)]))
     with runner as launch:
         for t in trials:
@@ -149,6 +152,6 @@ def run(study, platform="local", *, execute=False, resume=False, cloud=None, res
                 print(f"Failed trial saved in {folder}. Set resume=True to keep completed configurations.",
                       flush=True)
                 raise
-            print(f"  {result['throughput_ops_sec']:,.0f} ACK/s · {result['mean_latency_ms']:.3f} ms"
+            print(f"  {result['throughput_ops_sec']:,.0f} ops/s · {result['mean_latency_ms']:.3f} ms"
                   f" · {result['verified_replicas']} verified", flush=True)
     return root

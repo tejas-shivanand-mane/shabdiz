@@ -190,11 +190,12 @@ def result_groups(root, platform, study):
             continue
         data = json.loads(path.read_text())
         require(data["platform"] == platform and data["study"] == study and
-                data["benchmark_version"] in (9, 10, 11) and data["trials"], f"Unexpected manifest at {case}")
+                data["benchmark_version"] in (9, 10, 11, 12) and data["trials"], f"Unexpected manifest at {case}")
         version = data["benchmark_version"]
         versions.add(version)
         require(all(("workload_seed" in t) == (version >= 10) and
-                    ("batching" in t) == (version == 11) for t in data["trials"]),
+                    ("batching" in t) == (version >= 11) and
+                    ("client_delivery" in t) == (version >= 12) for t in data["trials"]),
                 f"Workload version differs from plan at {case}")
         for rep, t in enumerate(data["trials"], 1):
             require(case == root / case_path(t) and t["repeat"] == rep, f"Plan differs at {case}")
@@ -206,8 +207,8 @@ def result_groups(root, platform, study):
             layout = (t["active_clients"], t["threads_per_client"])
             layouts.setdefault((key, t["in_flight"]), set()).add(layout)
             saved.append((key, layout, data, t, folder))
-    if versions and max(versions) < 11:
-        print("Warning: legacy fixed-group results. Rerun with benchmark 11 before comparing.")
+    if versions and max(versions) < 12:
+        print("Legacy single-ACK results. Rerun with benchmark 12 to measure f+1 confirmations.")
     for key, layout, data, t, folder in saved:
         if data["benchmark_version"] < max(versions):
             print("Excluded older benchmark version", folder)

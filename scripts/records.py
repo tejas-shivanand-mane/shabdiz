@@ -77,8 +77,15 @@ def verify(folder, t):
               "replica_delay_us", "batch_size", "read_percent")
     fields = {k: t[k] for k in shared}
     shab, pbft = t["protocol"] == "shabdiz", t["protocol"].startswith("pbft")
-    version = 11 if "batching" in t else 10 if "workload_seed" in t else 9
-    if version == 11:
+    version = (12 if "client_delivery" in t else 11 if "batching" in t
+               else 10 if "workload_seed" in t else 9)
+    if version >= 12:
+        require(t["client_delivery"] == r.get("client_delivery") == "broadcast_f_plus_one",
+                "Expected broadcast delivery with f+1 confirmations")
+        require(r.get("confirmations_required") == (t["replicas"] - 1) // 3 + 1 and
+                r.get("max_async_per_client") == t["in_flight"] // t["active_clients"],
+                "Unexpected confirmation threshold or client window")
+    if version >= 11:
         require(t["batching"] == "leader_fifo" and 0 <= r["partial_ops"] < t["batch_size"],
                 "Expected leader-selected batches and at most one incomplete tail")
         fields["batching"] = t["batching"]

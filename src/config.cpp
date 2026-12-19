@@ -25,7 +25,7 @@ Config::load(std::string const& path)
     contents << file.rdbuf();
     Config config;
     // Reject peers with a different workload generator, even if the config omits defaults.
-    config.fingerprint = digest("bench-v10-discrete-zipf\n" + contents.str());
+    config.fingerprint = digest("bench-v12-broadcast-f-plus-one\n" + contents.str());
     std::istringstream lines(contents.str());
     std::set<std::string> settings;
     std::set<std::pair<std::string, unsigned>> endpoints;
