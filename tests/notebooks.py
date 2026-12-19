@@ -773,7 +773,7 @@ def check_load_overview(analysis):
         assert len(summary) == 41 and "comparison_group" not in summary
         assert len(shown[0].axes[0].lines) == 7
         assert len(pd.read_csv(out / "paired.csv")) == 35
-        # A two-batch case must not contribute to the eight-batch curve.
+        # Join the plotted loads while keeping window-specific statistics separate.
         legacy = root/"shabdiz/n16_load100_1x2x50_us-central1-c"
         # A leftover suffixed copy should neither be loaded nor break verification.
         shutil.copytree(legacy, legacy.with_name(legacy.name + "_iw8"))
@@ -792,11 +792,15 @@ def check_load_overview(analysis):
         assert set(mixed.input_window_batches) == {2, 8}
         assert mixed[mixed.input_window_batches == 2].real_proposals.notna().all()
         assert mixed[mixed.input_window_batches == 8].pipeline_utilization_pct.eq(100).all()
-        assert sorted(len(line.get_xdata()) for line in shown[0].axes[0].lines) == [1, 5]
+        assert not mixed.loc[mixed.input_window_batches == 2, "load_candidate"].any()
         assert len(shown) == 4
-        utilization = shown[2].axes[0].lines
-        assert sorted(len(line.get_ydata()) for line in utilization) == [1, 5]
-        assert all(value == 100 for line in utilization for value in line.get_ydata())
+        for fig in shown:
+            ax = fig.axes[0]
+            assert len(ax.lines) == 1 and len(ax.lines[0].get_xdata()) == 6
+            assert len(ax.get_legend().get_texts()) == 1
+            assert any("Shabdiz used 2 batches at 100" in text.get_text() for text in ax.texts)
+        assert list(shown[0].axes[0].lines[0].get_xdata()) == expected
+        assert list(shown[2].axes[0].lines[0].get_ydata()) == [100] * 6
         assert len(pd.read_csv(out/"group-01/paired.csv")) == 29
 
         for wrong in [dict(workload_seed=2), dict(zipfian_n=3), dict(zipfian_alpha=1),

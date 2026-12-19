@@ -323,9 +323,12 @@ Preview with `EXECUTE=False` to see `new`, `replace` or `retry`. By default
 every selected combination runs. Narrow the lists to replace specific cases.
 
 The trial plan records the replica input window. Changing the window
-and rerunning the same case replaces its previous files. Analysis keeps
-different windows separate and skips folders from the old window-suffixed
-layout. Plans without a window setting use the earlier two-batch default.
+and rerunning the same case replaces its previous files. Statistics stay
+separate by window. The overview plots in 1B and 3A connect distinct
+outstanding request counts for each protocol and client layout. A figure
+note identifies points measured with different input windows. Use the
+matching configuration reports for controlled comparisons. Analysis skips
+folders from the old window-suffixed layout. Plans without a window setting use the earlier two-batch default.
 
 To continue **any GCP study** after an interruption, leave `OPTIONS`
 unchanged and set `RESUME=True`. Preview with `EXECUTE=False` and then

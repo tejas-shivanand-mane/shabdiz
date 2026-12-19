@@ -277,16 +277,37 @@ def protocol_bars(summary, out, show, metrics, figsize):
         finish(fig, out, metric, show)
 
 
+def window_note(summary):
+    """Identify exceptions to the most common replica window among visible points."""
+    windows = summary.input_window_batches
+    if windows.nunique() < 2:
+        return ""
+    common = windows.mode().iloc[0]
+    others = summary[windows != common]
+    details = []
+    for (series, window), points in others.groupby(["series", "input_window_batches"], sort=False):
+        mode = points["mode"].iloc[0]
+        name = NAMES[mode] if summary.loc[summary["mode"] == mode, "series"].nunique() == 1 else series
+        values = [f"{n:,}" for n in sorted(points.in_flight.unique())]
+        loads = " and ".join(values) if len(values) == 2 else ", ".join(values)
+        details.append(f"{name} used {window} batches at {loads} outstanding requests.")
+    return "Input window · " + "\n".join(details) + f" All other points used {common}."
+
+
 def curves(study, summary, out, show):
     if (study == "size_four_regions" and summary.replicas.nunique() == 1 and
             summary.zone_order.nunique() == 1 and summary["mode"].is_unique):
         return protocol_bars(summary, out, show, METRICS, (7, 3.6))
     x,xlabel = AXES[study]
+    load_sweep = study in ("outstanding", "outstanding_four_regions")
+    if load_sweep and "comparison_group" in summary:
+        summary = summary.assign(series=[label(t, study, False) for t in summary.to_dict("records")])
     if "replica_layout" in summary:
         zones = (summary.zone_order.str.replace(",", " / ") if "zone_order" in summary else
                  summary.replica_layout.map(lambda z: " / ".join(dict.fromkeys(z.split(",")))))
         if zones.nunique() > 1 or summary.groupby("series").client_placement.nunique().gt(1).any():
             summary = summary.assign(series=summary.series + " · " + zones + " · clients " + summary.client_placement)
+    note = window_note(summary) if load_sweep else ""
     segments = curve_segments(summary, x)
     for metric,ylabel in METRICS.items():
         fig,ax = plt.subplots(figsize=(7,3.6))
@@ -304,6 +325,8 @@ def curves(study, summary, out, show):
                 ax.set_title(zones.iloc[0])
             if "placement_id" in summary:
                 ax.set_title(f"{summary.placement_id.iloc[0]} · {ax.get_title()}".rstrip(" ·"))
+        if note:
+            ax.text(0, -0.24, note, transform=ax.transAxes, va="top", fontsize=8, color="0.3")
         finish(fig,out,metric,show)
     if study in ("load", "outstanding", "outstanding_four_regions"):
         fig,ax = plt.subplots(figsize=(7,3.6))
@@ -319,6 +342,8 @@ def curves(study, summary, out, show):
             if zones.nunique() == 1:
                 title += " · " + zones.iloc[0]
             ax.set_title(title, fontsize=10)
+        if note:
+            ax.text(0, -0.24, note, transform=ax.transAxes, va="top", fontsize=8, color="0.3")
         finish(fig,out,"throughput_vs_latency",show)
 
 
@@ -430,7 +455,7 @@ def combined_report(reports):
     combined["summary"] = summary.sort_values(["mode", "replicas", "in_flight", "read_percent"],
                                               ignore_index=True)
     trials = combined["trials"]
-    # Never join old two-batch results to a curve from a wider replica window.
+    # Preserve the window in exported series names and individual timeline labels.
     mixed_windows = trials.input_window_batches.nunique() > 1
     if mixed_windows:
         for data, column in ((combined["summary"], "series"), (trials, "trace")):
