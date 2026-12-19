@@ -17,6 +17,7 @@ METRICS = {"throughput_ops_sec":"Throughput (ops/s)", "mean_latency_ms":"Mean co
 AXES = {"client_vms": ("active_clients", "Client VMs"), "outstanding": ("in_flight", "Outstanding requests"),
         "load":("in_flight","Outstanding requests"), "size":("replicas","Replicas"),
         "size_two_regions":("replicas","Replicas"),
+        "outstanding_four_regions": ("in_flight", "Outstanding requests"),
         "size_four_regions":("replicas","Replicas"),
         "pipeline":("delay_ms","One-way replica delay (ms)"),
         "delay":("delay_ms","One-way replica delay (ms)"), "reads":("read_percent","Reads (%)")}
@@ -51,21 +52,21 @@ def label(t, study, timeline):
     parts = [NAMES[t["mode"]]]
     if timeline or study not in ("size", "size_two_regions", "size_four_regions"):
         parts.append(f"n={t['replicas']}")
-    if "per_thread" in t:
+    if "per_thread" in t and study != "outstanding_four_regions":
         parts.append(f"{t['in_flight']} outstanding "
                      f"({t['active_clients']}×{t['threads_per_client']}×{t['per_thread']})")
     elif study == "client_vms":
         parts.append(f"{t['in_flight']} outstanding · {t['threads_per_client']} threads/VM")
         if timeline:
             parts.append(f"{t['active_clients']} client VMs")
-    elif study == "outstanding":
+    elif study in ("outstanding", "outstanding_four_regions"):
         parts.append(f"VMs={t['active_clients']} · threads/VM={t['threads_per_client']}")
         if timeline:
             parts.append(f"{t['in_flight']} outstanding")
     elif timeline or study != "load":
         parts.append(f"{t['in_flight']} outstanding")
     if timeline:
-        if study in ("size_two_regions", "size_four_regions"):
+        if study in ("size_two_regions", "size_four_regions", "outstanding_four_regions"):
             parts.append(t["placement_id"])
         if study in ("delay", "pipeline") or (study=="collection_latency" and not t["remote"]):
             parts.append(f"{t['delay_ms']:g} ms")
@@ -105,7 +106,7 @@ def collect(root, manifest, window):
             total = int(a.acked_ops.sum())
             require(total>0,"Empty measurement window")
             row = {**t, **r}
-            if t["platform"] == "gcp" and t["study"] in ("size", "size_two_regions", "size_four_regions", "delay"):
+            if t["platform"] == "gcp" and t["study"] in ("size", "size_two_regions", "size_four_regions", "outstanding_four_regions", "delay"):
                 row.update(size_fields(t))
                 if t["study"] == "size_two_regions":
                     row.setdefault("placement_id", "legacy_alternating")
@@ -183,7 +184,7 @@ def summarize(trials):
     if "replica_layout" in trials:
         groups += ["per_thread", "placement", "replica_layout", "client_placement"]
     study = trials.study.iloc[0]
-    if study in ("client_vms", "outstanding"):
+    if study in ("client_vms", "outstanding", "outstanding_four_regions"):
         stats["median_throughput_ops_sec"] = ("throughput_ops_sec", "median")
         stats["median_latency_ms"] = ("mean_latency_ms", "median")
     summary = trials.groupby(groups, sort=False, dropna=False).agg(**stats).reset_index()
@@ -194,10 +195,12 @@ def summarize(trials):
         summary["previous_client_vms"] = series.active_clients.shift()
         previous = series.median_throughput_ops_sec.shift()
         summary["throughput_change_pct"] = 100 * (summary.median_throughput_ops_sec / previous.where(previous > 0) - 1)
-    elif study == "outstanding":
+    elif study in ("outstanding", "outstanding_four_regions"):
         # Compare loads only within a fixed client layout, build and deployment.
         summary = summary.sort_values(["mode", "replicas", "active_clients", "in_flight"], ignore_index=True)
         keys = ["mode", "replicas", "active_clients", "threads_per_client"]
+        if study == "outstanding_four_regions":
+            keys += ["placement_id", "zone_order", "replica_layout", "client_placement"]
         series = summary.groupby(keys, sort=False)
         peak = series.median_throughput_ops_sec.transform("max")
         summary["pct_of_peak"] = 100 * summary.median_throughput_ops_sec / peak
@@ -302,7 +305,7 @@ def curves(study, summary, out, show):
             if "placement_id" in summary:
                 ax.set_title(f"{summary.placement_id.iloc[0]} · {ax.get_title()}".rstrip(" ·"))
         finish(fig,out,metric,show)
-    if study in ("load", "outstanding"):
+    if study in ("load", "outstanding", "outstanding_four_regions"):
         fig,ax = plt.subplots(figsize=(7,3.6))
         for g, style in segments:
             g = g.sort_values(x)
@@ -311,13 +314,18 @@ def curves(study, summary, out, show):
                 ax.annotate(str(r.in_flight),(r.throughput_ops_sec,r.mean_latency_ms),
                             textcoords="offset points",xytext=(3,5),fontsize=7)
         ax.set(xlabel="Throughput (ops/s)",ylabel="Mean completion latency (ms)")
+        if study == "outstanding_four_regions":
+            title = summary.placement_id.iloc[0]
+            if zones.nunique() == 1:
+                title += " · " + zones.iloc[0]
+            ax.set_title(title, fontsize=10)
         finish(fig,out,"throughput_vs_latency",show)
 
 
 def timelines(study, trials, times, out, show, normalize):
     # Keep repetitions separate. Averages can hide outages and shift event times.
     groups = ["repeat"]
-    if study in ("load", "outstanding", "client_vms"):
+    if study in ("load", "outstanding", "client_vms", "outstanding_four_regions"):
         groups.append("in_flight")
     elif study in ("size", "size_two_regions", "size_four_regions"):
         groups.append("replicas")
@@ -465,7 +473,7 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
         if len(groups) > 1:
             out /= f"group-{i:02d}"
             print("Revision", manifest["revision"][:8], "·", len(trials), "verified trials")
-        if study in ("load", "client_vms", "outstanding"):
+        if study in ("load", "client_vms", "outstanding", "outstanding_four_regions"):
             print("Verified loads", sorted(set(trials.in_flight)), "·", len(trials), "trials")
         write_report(study, out, frames, window, normalize, timeline, show and not overview, metadata)
         if "observed_rounds" in trials and (trials.observed_rounds.fillna(0) != trials.collection_rounds).any():

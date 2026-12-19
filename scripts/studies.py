@@ -15,6 +15,12 @@ CENTRAL = "us-central1-c"
 WEST = "us-west1-b"
 SCENARIOS = ["never_pruned", "normal_pruning", "drop_votes", "pause_pruning"]
 
+FOUR_REGIONS = dict(protocols=["shabdiz", "forget_it", "tetrabft"], sizes=[16],
+                    regions=("us-central1", "us-west1", "us-east1", "us-east4"),
+                    zone_suffixes=("c", "b", "b", "a"),
+                    placements=["randomized"], placement_seed=42,
+                    duration=160, start=90, end=150, repeats=1)
+
 # The GCP studies in RunGCP.ipynb use these defaults.
 GCP = {
     "client_vms": dict(protocols=["shabdiz", "forget_it", "tetrabft", "simple_it"], sizes=[16],
@@ -23,12 +29,9 @@ GCP = {
                         client_vms=4, threads_per_client=2, outstanding=[200, 400, 600, 800, 1000, 1200]),
     "size": dict(protocols=["forget_it", "shabdiz"], sizes=[49, 31, 16, 7, 4],
                  protocol_loads={"iths": (1, 1, 100), "tetrabft": (2, 2, 150)}),
-    "size_four_regions": dict(protocols=["shabdiz", "forget_it", "tetrabft"], sizes=[16],
-                              loads=[(2, 2, 150)], protocol_loads={},
-                              regions=("us-central1", "us-west1", "us-east1", "us-east4"),
-                              zone_suffixes=("c", "b", "b", "a"),
-                              placements=["randomized"], placement_seed=42,
-                              duration=160, start=90, end=150, repeats=1),
+    "outstanding_four_regions": dict(**FOUR_REGIONS, client_vms=4, threads_per_client=2,
+                                     outstanding=[400, 600, 800]),
+    "size_four_regions": dict(**FOUR_REGIONS, loads=[(4, 2, 75)], protocol_loads={}),
     "failure": dict(start=0, crashes=[(100, 5), (120, 6), (140, 7)]),
     "reads": dict(protocols=BASELINES, ratios=[10, 40], start=110, end=150,
                   loads=[(1, 2, 150)], zone="us-central1-a"),
@@ -205,7 +208,7 @@ def plan(study, platform, **overrides):
     require(all(type(n) is int and 4 <= n <= 256 for n in cfg["sizes"]), "Use 4..256 replicas")
     if platform == "gcp" and study == "delay":
         validate_delays(cfg)
-    size_sweep = platform == "gcp" and study in ("size", "size_two_regions", "size_four_regions", "delay")
+    size_sweep = platform == "gcp" and study in ("size", "size_two_regions", "size_four_regions", "outstanding_four_regions", "delay")
     if size_sweep:
         cfg["sizes"] = sorted(cfg["sizes"], reverse=True)
     if platform == "gcp":
@@ -214,7 +217,7 @@ def plan(study, platform, **overrides):
                 set(cfg.get("protocol_loads", {})) <= supported,
                 "Unknown protocol in protocol_loads")
     if "regions" in cfg:
-        placement_zones = split_zones(cfg, 4 if study == "size_four_regions" else 2)
+        placement_zones = split_zones(cfg, 2 if study == "size_two_regions" else 4)
         cfg["zone"] = placement_zones[0]
     require(all(type(p) is int and 0 <= p <= 100 for p in cfg.get("ratios", [])), "Invalid read ratio")
     require(all(type(n) is int and 0 <= n < 2**32 for n in cfg.get("rounds", [])), "Invalid rounds")
@@ -278,7 +281,7 @@ def plan(study, platform, **overrides):
                     measured_replica=cfg.get("measured", 2), window_start=a,
                     window_period=b, window_length=length))
                 if strategy:
-                    if study == "size_four_regions":
+                    if study in ("size_four_regions", "outstanding_four_regions"):
                         trials[-1]["placement_zones"] = placement_zones
                     seed = cfg["placement_seed"] if strategy == "randomized" else None
                     trials[-1].update(placement_strategy=strategy, placement_seed=seed,

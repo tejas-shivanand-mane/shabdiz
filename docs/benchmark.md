@@ -130,7 +130,7 @@ IT-HS delay bound, use long windows covering many batches for actual comparisons
 
 ### GCP study coverage
 
-[RunGCP.ipynb](../RunGCP.ipynb) defines eleven studies. The defaults run 108
+[RunGCP.ipynb](../RunGCP.ipynb) defines twelve studies. The defaults run 117
 trials. Section 10 uses four repetitions. Other sections use one.
 Intervals use elapsed client seconds.
 Collection and memory summaries use the full workload.
@@ -140,7 +140,8 @@ Collection and memory summaries use the full workload.
 | 1A. Client VM count | Four protocols, n=16, 4 and 8 client VMs, 800 outstanding | 210 s, [150, 210) | 8 |
 | 1B. Outstanding requests | Same protocols and replicas, 4 client VMs, 200 / 400 / 600 / 800 / 1000 / 1200 outstanding | 210 s, [150, 210) | 24 |
 | Size | Forget-IT and Shabdiz, n=49 / 31 / 16 / 7 / 4, 200 outstanding | 210 s, [150, 210) | 10 |
-| Size across four regions | Shabdiz, Forget-IT and TetraBFT, four replicas per region, 600 outstanding, one seeded layout | 160 s, [90, 150) | 3 |
+| 3A. Outstanding requests across four regions | Shabdiz, Forget-IT and TetraBFT, n=16, 4 client VMs, 400 / 600 / 800 outstanding | 160 s, [90, 150) | 9 |
+| 3B. Size across four regions | Shabdiz, Forget-IT and TetraBFT, four replicas per region, 600 outstanding, one seeded layout | 160 s, [90, 150) | 3 |
 | Crashes | Shabdiz, n=10, stop replicas 5, 6, 7 at 100, 120, 140 s | 210 s, [0, 210) | 1 |
 | Reads | Eight modes including IT-HS, n=10, 300 outstanding, 10% and 40% reads | 210 s, [110, 150) | 16 |
 | Collection rounds | n=10, force 50 views after 90 s | 180 s | 1 |
@@ -159,7 +160,7 @@ last 3,000 views. Shorten this schedule for a small smoke test.
 
 #### Selecting client concurrency
 
-Both GCP calibration cells default to Shabdiz, Forget-IT, TetraBFT and
+Sections 1A and 1B default to Shabdiz, Forget-IT, TetraBFT and
 Simple-IT. Edit `protocols` to select other modes. Each VM runs one client
 process and two YCSB threads by default. The controller computes slots per
 thread as `outstanding / (client_vms × threads_per_client)` for each point.
@@ -203,7 +204,7 @@ and client placement for the Shabdiz pipeline on/off comparison.
 
 #### System size with per-protocol loads
 
-In sections 2, 3 and 10 of [RunGCP.ipynb](../RunGCP.ipynb), edit `protocols`
+In sections 2, 3B and 10 of [RunGCP.ipynb](../RunGCP.ipynb), edit `protocols`
 and `protocol_loads` in the cell you plan to run. Each tuple gives the
 client VM count, YCSB threads per VM and slots per thread.
 Their product is the total outstanding load. For example, these settings
@@ -222,13 +223,14 @@ OPTIONS.update(
 ```
 
 Modes without an override use `loads`. Section 2 defaults to 200 outstanding,
-with overrides of 100 for IT-HS and 600 for TetraBFT. Sections 3 and 10
-default to 600 outstanding for each protocol on two clients with two threads each.
+with overrides of 100 for IT-HS and 600 for TetraBFT. Sections 3B and 10
+default to 600 outstanding per protocol. Section 3B uses four clients and
+section 10 uses two, each with two threads.
 Set `protocol_loads={}` to use a common load or sweep several common loads.
 Keep the total at least one batch. Clients can contribute unequal numbers
 of writes. Forget-IT requires n = 3f + 1.
 
-Section 3 uses `loads=[(2, 2, 150)]` by default. With batches of 100,
+Section 3B uses `loads=[(4, 2, 75)]` by default. With batches of 100,
 600 outstanding requests can fill six batches. Keep `input_window_batches=8`
 for every protocol. The replica window bounds how many unexecuted write batches a leader
 can propose along one chain. It does not increase client load.
@@ -244,9 +246,21 @@ planned deletions. The runner deletes the remaining fleet on exit.
 
 #### Four-region placement and uniform delay
 
-Section 3 runs one trial each for Shabdiz, Forget-IT and TetraBFT over
-real network paths, including the client paths. It adds no artificial delay.
-Choose four distinct regions on the same VPC. Edit these entries in `OPTIONS`.
+Section 3A repeats the 1B calibration on real four-region paths. All nine
+default trials reuse 16 replica VMs and four client VMs, with no injected delay.
+The three loads give 50, 75 and 100 slots per thread. Review the figures and
+`load_candidate` in `results/gcp/outstanding_four_regions/analysis/summary.csv`.
+The 95% rule is applied separately for each protocol, placement, client layout
+and matching build and deployment. Check latency and repeat promising points.
+Extend the sweep if throughput is still rising at 800.
+
+Copy the selected tuples to `protocol_loads` in 3B. Section 3B defaults to
+600 requests on four clients to match the midpoint of 3A. Earlier runs
+used two clients at the same total. To reproduce that layout use
+`loads=[(2, 2, 150)]` in 3B and `client_vms=2` in 3A. Each cell starts and
+cleans up its own fleet. Keep placement and timing settings consistent.
+
+Choose four distinct regions on the same VPC. Edit these entries in both cells.
 
 ```python
 regions=("us-central1", "us-west1", "us-east1", "us-east4"),
@@ -266,7 +280,7 @@ Optional `alternating` cycles through ABCD and `contiguous` groups IDs by region
 Physical VM slots cycle through ABCD, so changing layouts reuses the fleet.
 Each trial records the mapping in `hosts.json`.
 
-Section 3 of `PostProcessGCP.ipynb` saves throughput and latency figures
+Section 3B of `PostProcessGCP.ipynb` saves throughput and latency figures
 under `results/gcp/size_four_regions/analysis/`. A single size and load per
 protocol produces bars. Sweeps use curves. The tables include `zone_order`,
 `placement_id`, `replica_layout` in ID order and `client_placement`.
@@ -512,7 +526,7 @@ python3 tests/verification.py
 ```
 
 The cloud tests use local directories and loopback IPs with real role
-processes. The notebook test interrupts and resumes all eleven GCP studies
+processes. The notebook test interrupts and resumes all twelve GCP studies
 and checks their combined plots. These tests leave billing, IAM, SSH,
 firewall policy, VM dependencies, quotas and physical inter-region delay
 untested.

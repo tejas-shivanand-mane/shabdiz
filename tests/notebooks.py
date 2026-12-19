@@ -269,8 +269,8 @@ def check_layouts(state, analysis):
             for t in trials:
                 n = t["replicas"]
                 hosts = fleet.trial_hosts(t, fleet.placement(t))
-                assert len(fleet.history) == 51 and len(fleet.fleet) == n + 2
-                assert len({vm["name"] for vm in hosts.values()}) == n + 2
+                assert len(fleet.history) == 53 and len(fleet.fleet) == n + 4
+                assert len({vm["name"] for vm in hosts.values()}) == n + 4
                 assert hosts["1"]["name"] == fleet.history[0]["name"]
                 assert hosts["client"]["name"] == fleet.history[49]["name"]
                 ordered = [hosts[str(i)] for i in range(1, n + 1)]
@@ -597,6 +597,59 @@ def check_window_selection(state, analysis):
     assert summary.loc[summary.load_candidate, "in_flight"].tolist() == [400, 400]
     assert summary.loc[summary.load_candidate, "slots_per_thread"].tolist() == [100, 50]
     assert summary.loc[summary.in_flight == 200, "pct_of_peak"].tolist() == [92, 92]
+
+
+def check_four_region_calibration(state, analysis):
+    import pandas as pd
+    from scripts.analysis import summarize
+    from scripts.experiments import preview
+
+    trials = state["trials"]
+    with redirect_stdout(StringIO()):
+        pd.testing.assert_frame_equal(state["result"], preview(trials))
+    assert list(state["result"].slots_per_thread) == [50]*3 + [75]*3 + [100]*3
+    assert len({tuple(t["replica_zones"]) for t in trials}) == 1
+    options = dict(regions=["us-west2-a", "us-east1-c", "us-central1-f", "us-west1-b"],
+                   placements=["alternating", "randomized"], placement_seed=17, repeats=2)
+    options["client_zones"] = options["regions"]
+    trials = state["plan"](dict(state["OPTIONS"], **options))
+    assert trials == plan("outstanding_four_regions", "gcp", **options)
+    assert len(set(map(case_path, trials))) == 18
+    rows = []
+    for t in trials:
+        assert state["case_path"](t) == analysis["case_path"](t) == case_path(t)
+        # The two placements have different peak rates and different best loads.
+        rates = ([96, 100, 90] if t["placement_strategy"] == "alternating" else [120, 190, 200])
+        row = dict(t, **analysis["size_fields"](t), analysis_start=t["start"], analysis_end=t["end"],
+                   delay_ms=0, throughput_ops_sec=rates[t["in_flight"] // 200 - 2], mean_latency_ms=20)
+        row["series"] = analysis["label"](row, False)
+        rows.append(row)
+    data = pd.DataFrame(rows)
+    stats = analysis["summarize"](data)
+    pd.testing.assert_frame_equal(stats, summarize(data))
+    assert len(stats) == 18 and stats.repeats.eq(2).all()
+    selected = stats[stats.load_candidate]
+    assert selected.groupby("placement_id").in_flight.apply(list).to_dict() == {
+        "alternating": [400]*3, "randomized_seed17": [600]*3}
+    assert len(analysis["paired"](data)) == 24
+    choices = analysis["candidate_loads"]
+    compact = analysis["compact_summary"](stats)
+    assert choices(compact) is None  # Multiple layouts.
+    single = compact[compact.placement_id == "randomized_seed17"]
+    assert choices(single) == {mode: (4, 2, 75) for mode in state["OPTIONS"]["protocols"]}
+    assert choices(single.iloc[1:]) is None  # Unequal tested loads.
+    assert choices(single.assign(comparison_group=1)) is None
+    figures = []
+    with patch.dict(analysis, FORMATS=(), PROTOCOLS=["tetrabft", "shabdiz"], display=figures.append):
+        analysis["curves"](analysis["plot_rows"](stats[stats.placement_id == "alternating"]), None, True)
+    assert len(figures) == 3
+    for fig in figures:
+        ax = fig.axes[0]
+        assert all(z in ax.get_title() for z in options["regions"])
+        assert len(ax.get_legend_handles_labels()[1]) == 2
+    for fig in figures[:2]:
+        assert [list(c.lines[0].get_xdata()) for c in fig.axes[0].containers] == [[400, 600, 800]] * 2
+    assert {t.get_text() for t in figures[2].axes[0].texts} == {"400", "600", "800"}
 
 
 def check_load_overview(analysis):
@@ -957,6 +1010,8 @@ def check(platform, studies):
         elif study == "outstanding":
             check_window_selection(state, analysis)
             check_load_overview(analysis)
+        elif study == "outstanding_four_regions":
+            check_four_region_calibration(state, analysis)
         elif study in ("size", "size_four_regions"):
             check_size_sweep(state, analysis)
     print(f"Verified {label} notebooks, {len(studies)} studies and {count} planned trials")

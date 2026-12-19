@@ -19,6 +19,7 @@ CASES = {
     "client_vms": dict(protocols=["pbft_fixed"], client_vms=[1, 2], outstanding=[400]),
     "outstanding": dict(protocols=["shabdiz"], client_vms=2, outstanding=[200, 400]),
     "size": dict(protocols=["pbft_fixed"], sizes=[4, 7]),
+    "outstanding_four_regions": dict(protocols=["shabdiz"], outstanding=[400, 600]),
     "size_four_regions": dict(protocols=["tetrabft"], sizes=[4, 7], placements=["contiguous"], repeats=1),
     "delay": dict(protocols=["shabdiz"], delays=[0, 5], repeats=1),
     "failure": dict(protocols=["shabdiz", "pbft_fixed"], crashes=[(1, 1)], lead=4),
@@ -104,6 +105,11 @@ def check_reports(root):
         if study == "outstanding":
             assert set(data.active_clients) == {2} and set(data.in_flight) == {200, 400}
             assert list(figures[0].axes[0].lines[0].get_xdata()) == [200, 400]
+        if study == "outstanding_four_regions":
+            assert list(figures[0].axes[0].lines[0].get_xdata()) == [400, 600]
+            assert set(data.slots_per_thread) == {50, 75}
+            assert not data.load_candidate.any()  # Each mock deployment has just one load.
+            assert trials.delayed_frames.eq(0).all()
         if study == "size_four_regions":
             assert (trials.real_proposals == trials.executed_batches).all()
             assert (trials.empty_proposals >= 3).all()
@@ -116,8 +122,8 @@ def check_reports(root):
         seconds = pd.read_csv(folder / "analysis/seconds.csv")
         assert trials.trial.is_unique and set(seconds.trial) == set(trials.trial) == {1, 2}
         assert list(seconds.groupby("trial").size()) == [4, 4]
-        assert len(figures) == {"memory": 6, "outstanding": 3}.get(study, 2)
-        if study in ("client_vms", "outstanding", "size", "size_four_regions", "reads", "delay"):
+        assert len(figures) == {"memory": 6, "outstanding": 3, "outstanding_four_regions": 3}.get(study, 2)
+        if study in ("client_vms", "outstanding", "size", "size_four_regions", "outstanding_four_regions", "reads", "delay"):
             assert all(len(fig.axes[0].lines) == 1 and len(fig.axes[0].lines[0].get_xdata()) == 2
                        for fig in figures)
         else:

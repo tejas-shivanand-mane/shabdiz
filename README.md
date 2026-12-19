@@ -71,10 +71,11 @@ at 800 outstanding requests. Review section 1A of `PostProcessGCP.ipynb`,
 then set `client_vms` in 1B and sweep the outstanding request count.
 Both cells default to 16 replicas. [Calibration details](docs/benchmark.md#selecting-client-concurrency).
 
-Section 3 of `RunGCP.ipynb` compares Shabdiz, Forget-IT and TetraBFT over
-real network paths. Edit `regions` and `zone_suffixes` to choose four regions.
-The default places four replicas in each region and uses 600 outstanding
-requests. Run section 3 of `PostProcessGCP.ipynb` for throughput and latency.
+For four regions, run 3A to compare 400, 600 and 800 outstanding requests
+for Shabdiz, Forget-IT and TetraBFT. Review 3A in `PostProcessGCP.ipynb`
+and enter the chosen tuples in `protocol_loads` in 3B for the size sweep.
+Keep the same regions, zones, client placement and seed in both cells.
+Both default to four client VMs and 16 replicas on real network paths.
 
 ## Results
 

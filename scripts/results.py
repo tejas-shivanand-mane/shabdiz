@@ -158,7 +158,7 @@ def comparison_key(manifest, t, *, include_source=True):
     zones, clients = t["replica_zones"], t["client_zones"]
     if t["study"] == "collection_latency":
         zones = zones[:1]
-    elif t["study"] == "size_four_regions":
+    elif t["study"] in ("size_four_regions", "outstanding_four_regions"):
         zones = t["placement_zones"]
     elif t["study"] == "size_two_regions":
         zones = [zones[0], t["remote"]]  # A contiguous layout can start with two IDs in zone A.
@@ -214,7 +214,7 @@ def result_groups(root, platform, study):
             print("Excluded older benchmark version", folder)
             continue
         # Calibration and size plots distinguish layouts explicitly.
-        if study not in ("client_vms", "outstanding", "size", "size_two_regions", "size_four_regions") and len(layouts[key, t["in_flight"]]) > 1:
+        if study not in ("client_vms", "outstanding", "outstanding_four_regions", "size", "size_two_regions", "size_four_regions") and len(layouts[key, t["in_flight"]]) > 1:
             key = (key, layout)
         group = groups.setdefault(key, dict(data, trials=[], folders=[], run_dates=[]))
         group["trials"].append(t)

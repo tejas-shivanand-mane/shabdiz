@@ -77,7 +77,10 @@ def preview(trials, results=None):
         print(f"Peak planned roles per placement: {df.replicas.max()} replicas + "
               f"{df.active_clients.max()} clients. Plans alone never contact GCP.")
         if "client_pool_zones" in df:
-            return size_preview(df)
+            result = size_preview(df)
+            if trials[0]["study"] == "outstanding_four_regions":
+                return result.rename(columns={"per_thread": "slots_per_thread"})
+            return result
     if trials[0]["study"] in ("client_vms", "outstanding"):
         df["slots_per_thread"] = df.in_flight // df.client_threads
         return df[["trial", "action", "repeat", "mode", "replicas", "active_clients", "threads_per_client",

@@ -62,7 +62,7 @@ def verify(folder, t):
     records = {}
     r = json.loads((folder / "client.json").read_text())
     verify_proposals(r, t)
-    if t["study"] == "size_four_regions":
+    if t["study"] in ("size_four_regions", "outstanding_four_regions"):
         verify_placement(folder, t, r)
     if t["study"] == "delay" and t["platform"] == "gcp":
         if t["replica_delay_us"]:

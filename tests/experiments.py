@@ -22,7 +22,8 @@ def expect_rejection(action):
 
 def plans():
     cloud = {s:plan(s,"gcp") for s in GCP}
-    assert {k:len(v) for k,v in cloud.items()} == dict(client_vms=8,outstanding=24,size=10,size_four_regions=3,failure=1,reads=16,
+    assert {k:len(v) for k,v in cloud.items()} == dict(client_vms=8,outstanding=24,size=10,
+        outstanding_four_regions=9, size_four_regions=3,failure=1,reads=16,
         collection_rounds=1,collection_latency=5,collection_size=4,memory=4,delay=32)
     vm, sweep = cloud["client_vms"], cloud["outstanding"]
     assert [t["active_clients"] for t in vm] == [8]*4 + [4]*4
@@ -33,7 +34,7 @@ def plans():
         assert all(t["replicas"] == 16 and t["threads_per_client"] == 2 for t in study)
         assert {t["mode"] for t in study} == {"shabdiz", "forget_it", "tetrabft", "simple_it"}
         assert len(set(map(case_path, study))) == len(study)
-    for name in ("client_vms", "outstanding"):
+    for name in ("client_vms", "outstanding", "outstanding_four_regions"):
         for invalid in (dict(outstanding=[802]), dict(outstanding=[]), dict(outstanding=[800,800]),
                         dict(threads_per_client=0), dict(protocol_loads={"shabdiz": (1,2,100)})):
             expect_rejection(lambda:plan(name, "gcp", **invalid))
@@ -67,10 +68,19 @@ def plans():
         letters[i] = "d"
         other = plan("size_four_regions", "gcp", zone_suffixes=letters)[0]
         assert case_path(other) != case_path(pilot[0])
+    calibration = cloud["outstanding_four_regions"]
+    assert len(set(map(case_path, calibration))) == 9
+    assert [t["in_flight"] for t in calibration] == [400]*3 + [600]*3 + [800]*3
+    assert all(t["active_clients"] == 4 and t["threads_per_client"] == 2 for t in calibration)
+    # The midpoint must reproduce the size study, including seed, host order and client load.
+    for a, b in zip(calibration[3:6], pilot, strict=True):
+        assert dict(a, study=b["study"], trial=b["trial"]) == b
+    assert plan("outstanding_four_regions", "gcp", regions=zones) == calibration
+    expect_rejection(lambda: plan("outstanding_four_regions", "gcp", regions=zones[:2]))
     for t in pilot + cloud["delay"]:
         assert (t["replicas"], t["in_flight"], t["input_window_batches"]) == (16, 600, 8)
         assert (t["start"], t["end"], t["duration"], t["lead"]) == (90, 150, 160, 45)
-        assert t["client_zones"] == ["us-central1-c"]*2
+        assert t["client_zones"] == ["us-central1-c"] * (4 if t["study"] == "size_four_regions" else 2)
     assert [t["replica_delay_us"] for t in cloud["delay"][:16:2]] == [0,5000,10000,15000,15000,10000,5000,0]
     for invalid in [dict(delays=d) for d in ([], [0,0], [.5,.5001], [.0001], [-1], [True], [1001])] + [
             dict(client_zones=["us-west1-b"]*2), dict(replica_zones=["us-west1-b"]*16)]:
