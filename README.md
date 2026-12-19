@@ -44,7 +44,7 @@ jupyter lab
 | Environment | Experiments | Run | Regenerate figures |
 | --- | --- | --- | --- |
 | Local | Throughput, crash recovery, collection, memory, pipelining, one-way delay | [RunLocal.ipynb](RunLocal.ipynb) | [PostProcessLocal.ipynb](PostProcessLocal.ipynb) |
-| Google Cloud | Client load, single- and two-region scaling, crashes, reads, collection, memory, one-way delay | [RunGCP.ipynb](RunGCP.ipynb) | [PostProcessGCP.ipynb](PostProcessGCP.ipynb) |
+| Google Cloud | Client load, single- and four-region scaling, crashes, reads, collection, memory, one-way delay | [RunGCP.ipynb](RunGCP.ipynb) | [PostProcessGCP.ipynb](PostProcessGCP.ipynb) |
 
 Each experiment is one self-contained cell. Review `OPTIONS` and run that cell.
 Every protocol defaults to `input_window_batches=8` per replica. The client
@@ -65,10 +65,10 @@ For GCP, [install and authenticate the Google Cloud CLI](https://docs.cloud.goog
 review the [VM requirements](docs/benchmark.md#run-on-gcp), and edit `CLOUD`.
 Preview the plan before setting `EXECUTE=True`, which creates billable VMs.
 
-In `RunGCP.ipynb`, section 3 varies replica ID placement across two regions.
-Section 10 adds uniform one-way delay between replicas in one zone.
-Both default to Shabdiz and TetraBFT at 16 replicas and 600 outstanding
-requests. Use the same section numbers in `PostProcessGCP.ipynb` for figures.
+Section 3 of `RunGCP.ipynb` compares Shabdiz, Forget-IT and TetraBFT over
+real network paths. Edit `regions` and `zone_suffixes` to choose four regions.
+The default places four replicas in each region and uses 600 outstanding
+requests. Run section 3 of `PostProcessGCP.ipynb` for throughput and latency.
 
 ## Results
 

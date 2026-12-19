@@ -38,13 +38,19 @@ def local_trial(t, folder):
 def size_preview(df):
     """Show which VMs stay up, and the actual client load of each protocol."""
     df = df.copy()
-    df["placement"] = df.replica_zones.map(
-        lambda zs: " + ".join(f"{zs.count(z)} in {z}" for z in dict.fromkeys(zs)))
     factors = []
     if "placement_id" in df:
-        df["replica_ids"] = df.replica_zones.map(
-            lambda zones: "".join("A" if z == zones[0] else "B" for z in zones))
+        order = (df.placement_zones.iloc[0] if "placement_zones" in df
+                 else [df.replica_zones.iloc[0][0], df.remote.iloc[0]])
+        letters = dict(zip(order, "ABCD"))
+        df["placement"] = df.replica_zones.map(
+            lambda zs: " + ".join(f"{zs.count(z)} in {z}" for z in order))
+        df["replica_ids"] = df.replica_zones.map(lambda zs: "".join(letters[z] for z in zs))
+        print("Replica IDs by zone · " + " · ".join(f"{letter} = {z}" for z, letter in letters.items()))
         factors += ["placement_id", "replica_ids"]
+    else:
+        df["placement"] = df.replica_zones.map(
+            lambda zs: " + ".join(f"{zs.count(z)} in {z}" for z in dict.fromkeys(zs)))
     if df.study.iloc[0] == "delay":
         df["delay_ms"] = df.replica_delay_us / 1000
         factors.append("delay_ms")

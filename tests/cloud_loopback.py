@@ -131,7 +131,7 @@ if __name__ == "__main__":
     revision = sys.argv[1] if len(sys.argv)>1 else None
     options = dict(sizes=[4], duration=4, start=0, lead=2, iths_delta_ms=30)
     for study, overrides in [
-        ("size_two_regions", dict(sizes=[4,7], duration=2, end=2, lead=1, repeats=1,
+        ("size_four_regions", dict(sizes=[4,7], duration=2, end=2, lead=1, repeats=1,
                                   placements=["alternating", "contiguous", "randomized"],
                                   protocols=["tetrabft"], loads=[(2,2,75)])),
         ("delay", dict(delays=[0, 5], duration=2, end=2, lead=1, repeats=1, protocols=["shabdiz"])),

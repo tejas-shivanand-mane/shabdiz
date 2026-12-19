@@ -29,12 +29,13 @@ def case_path(t):
         name += "_crash" + (schedule if len(schedule) <= 48 else hashlib.sha256(schedule.encode()).hexdigest()[:16])
     if t["platform"] == "gcp":
         zones = t["replica_zones"]
-        name += "_" + zones[0]
+        name += "_" + "_".join(t.get("placement_zones", zones[:1]))
         if t["remote"]:
             name += "_" + t["remote"]
         if "placement_id" in t:
             name += "_" + t["placement_id"]
-        if (len(set(zones)) > 1 and not t["remote"]) or t["client_zones"] != [zones[0]] * clients:
+        custom = len(set(zones)) > 1 and not t["remote"] and "placement_zones" not in t
+        if custom or t["client_zones"] != [zones[0]] * clients:
             layout = json.dumps([zones, t["client_zones"]])
             name += "_layout" + hashlib.sha256(layout.encode()).hexdigest()[:16]
     require(re.fullmatch(r"[a-z][a-z0-9_]*", mode) and re.fullmatch(r"[a-zA-Z0-9_-]+", name),
@@ -157,6 +158,8 @@ def comparison_key(manifest, t, *, include_source=True):
     zones, clients = t["replica_zones"], t["client_zones"]
     if t["study"] == "collection_latency":
         zones = zones[:1]
+    elif t["study"] == "size_four_regions":
+        zones = t["placement_zones"]
     elif t["study"] == "size_two_regions":
         zones = [zones[0], t["remote"]]  # A contiguous layout can start with two IDs in zone A.
     elif len(set(zones)) == 1:
@@ -210,7 +213,7 @@ def result_groups(root, platform, study):
             print("Excluded older benchmark version", folder)
             continue
         # Size plots already label layouts. Other plots need one point per total load.
-        if study not in ("size", "size_two_regions") and len(layouts[key, t["in_flight"]]) > 1:
+        if study not in ("size", "size_two_regions", "size_four_regions") and len(layouts[key, t["in_flight"]]) > 1:
             key = (key, layout)
         group = groups.setdefault(key, dict(data, trials=[], folders=[], run_dates=[]))
         group["trials"].append(t)

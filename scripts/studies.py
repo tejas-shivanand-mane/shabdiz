@@ -20,10 +20,12 @@ GCP = {
                                               (2, 2, 75), (2, 2, 100), (2, 2, 125)]),
     "size": dict(protocols=["forget_it", "shabdiz"], sizes=[49, 31, 16, 7, 4],
                  protocol_loads={"iths": (1, 1, 100), "tetrabft": (2, 2, 150)}),
-    "size_two_regions": dict(protocols=["shabdiz", "tetrabft"], sizes=[16], loads=[(2, 2, 150)],
-                             regions=("us-central1", "us-west1"), zone_suffixes=("c", "b"),
-                             placements=["alternating", "contiguous"], placement_seed=42,
-                             duration=160, start=90, end=150, repeats=4, protocol_loads={}),
+    "size_four_regions": dict(protocols=["shabdiz", "forget_it", "tetrabft"], sizes=[16],
+                              loads=[(2, 2, 150)], protocol_loads={},
+                              regions=("us-central1", "us-west1", "us-east1", "us-east4"),
+                              zone_suffixes=("c", "b", "b", "a"),
+                              placements=["randomized"], placement_seed=42,
+                              duration=160, start=90, end=150, repeats=1),
     "failure": dict(start=0, crashes=[(100, 5), (120, 6), (140, 7)]),
     "reads": dict(protocols=BASELINES, ratios=[10, 40], start=110, end=150,
                   loads=[(1, 2, 150)], zone="us-central1-a"),
@@ -36,6 +38,14 @@ GCP = {
                    loads=[(1, 2, 150)], duration=360, window=(30000, 10000, 3000)),
     "delay": dict(protocols=["shabdiz", "tetrabft"], sizes=[16], loads=[(2, 2, 150)],
                   delays=[0, 5, 10, 15], duration=160, start=90, end=150, repeats=4, protocol_loads={}),
+}
+
+# Keep the previous two-region plan available to existing CLI callers.
+EXTRA_GCP = {
+    "size_two_regions": dict(protocols=["shabdiz", "tetrabft"], sizes=[16], loads=[(2, 2, 150)],
+                             regions=("us-central1", "us-west1"), zone_suffixes=("c", "b"),
+                             placements=["alternating", "contiguous"], placement_seed=42,
+                             duration=160, start=90, end=150, repeats=4, protocol_loads={}),
 }
 
 # The first five RunLocal cells use four replicas. Section 6 combines two delay plans below.
@@ -73,9 +83,9 @@ def settings(study, platform):
                     iths_delta_ms=1000, iths_rotate=False, pbft_timeout_ms=2000,
                     catch_up=True, hints=True, start=150 if cloud and not slow else 0,
                     lead=45 if cloud and not slow else 0, zone=CENTRAL if cloud else "local")
-    studies = GCP if cloud else {**EXTRA_LOCAL, **LOCAL}
+    studies = {**EXTRA_GCP, **GCP} if cloud else {**EXTRA_LOCAL, **LOCAL}
     defaults.update(deepcopy(studies[study]))
-    if study == "size_two_regions":
+    if "regions" in defaults:
         del defaults["zone"]
     return defaults
 
@@ -85,33 +95,42 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def split_zones(cfg):
+def split_zones(cfg, count):
     regions, suffixes = cfg["regions"], cfg["zone_suffixes"]
-    require(isinstance(regions, (list, tuple)) and len(regions) == 2 and
-            all(isinstance(r, str) and re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", r) for r in regions)
-            and regions[0] != regions[1], "Choose two distinct GCP regions, e.g. us-central1 and us-west1")
-    require(isinstance(suffixes, (list, tuple)) and len(suffixes) == 2 and
+    require(isinstance(regions, (list, tuple)) and len(regions) == count,
+            f"Choose exactly {count} GCP regions")
+    require(isinstance(suffixes, (list, tuple)) and len(suffixes) == count and
             all(isinstance(s, str) and re.fullmatch(r"[a-z]", s) for s in suffixes),
-            "Choose a zone suffix for each region")
-    require("replica_zones" not in cfg, "Use regions and zone_suffixes for the two-region sweep")
+            "Choose one zone letter per region in the same order")
+    require("replica_zones" not in cfg, "Use regions and zone_suffixes for this study")
+    zones = []
+    for region, letter in zip(regions, suffixes):
+        match = isinstance(region, str) and re.fullmatch(r"([a-z]+-[a-z]+[0-9]+)(?:-([a-z]))?", region)
+        require(match, "Enter a region such as us-central1 or a full zone such as us-central1-c")
+        zones.append(f"{match[1]}-{match[2] or letter}")
+    require(len({zone.rsplit("-", 1)[0] for zone in zones}) == count, "Choose distinct GCP regions")
     layouts = cfg["placements"]
     require(isinstance(layouts, (list, tuple)) and layouts and
             all(p in ("alternating", "contiguous", "randomized") for p in layouts) and
             len(set(layouts)) == len(layouts), "Choose distinct alternating, contiguous or randomized placements")
     require(type(cfg["placement_seed"]) is int and 0 <= cfg["placement_seed"] < 2**64,
             "Use a nonnegative 64-bit placement_seed")
-    return [f"{r}-{s}" for r, s in zip(regions, suffixes)]
+    return zones
 
 
-def replica_layout(pair, n, strategy, seed):
-    # Keep replica 1 and the extra replica for odd n in the first zone.
+def replica_layout(zones, n, strategy, seed):
+    # Each region gets the same count for every strategy. Earlier zones get the remainder.
     if strategy == "alternating":
-        return [pair[i % 2] for i in range(n)]
-    rest = [pair[0]] * ((n - 1) // 2) + [pair[1]] * (n // 2)
+        return [zones[i % len(zones)] for i in range(n)]
+    base, extra = divmod(n, len(zones))
+    ids = [zone for i, zone in enumerate(zones) for _ in range(base + int(i < extra))]
     if strategy == "randomized":
         import random
+        # Keep the initial ACK source on the first VM while shuffling the remaining IDs.
+        rest = ids[1:]
         random.Random(f"{seed}:{n}").shuffle(rest)
-    return [pair[0], *rest]
+        ids[1:] = rest
+    return ids
 
 
 def validate_delays(cfg):
@@ -157,7 +176,7 @@ def plan(study, platform, **overrides):
     require(all(type(n) is int and 4 <= n <= 256 for n in cfg["sizes"]), "Use 4..256 replicas")
     if platform == "gcp" and study == "delay":
         validate_delays(cfg)
-    size_sweep = platform == "gcp" and study in ("size", "size_two_regions", "delay")
+    size_sweep = platform == "gcp" and study in ("size", "size_two_regions", "size_four_regions", "delay")
     if size_sweep:
         cfg["sizes"] = sorted(cfg["sizes"], reverse=True)
     if platform == "gcp":
@@ -165,9 +184,9 @@ def plan(study, platform, **overrides):
         require(isinstance(cfg.get("protocol_loads", {}), dict) and
                 set(cfg.get("protocol_loads", {})) <= supported,
                 "Unknown protocol in protocol_loads")
-    if study == "size_two_regions":
-        pair = split_zones(cfg)
-        cfg["zone"] = pair[0]
+    if "regions" in cfg:
+        placement_zones = split_zones(cfg, 4 if study == "size_four_regions" else 2)
+        cfg["zone"] = placement_zones[0]
     require(all(type(p) is int and 0 <= p <= 100 for p in cfg.get("ratios", [])), "Invalid read ratio")
     require(all(type(n) is int and 0 <= n < 2**32 for n in cfg.get("rounds", [])), "Invalid rounds")
     require(type(cfg.get("after", 0)) is int and 0 <= cfg.get("after", 0) < duration, "Collection trigger is outside the run")
@@ -190,7 +209,7 @@ def plan(study, platform, **overrides):
         require("forget_it" not in modes or n % 3 == 1, "Forget-IT requires n=3f+1")
         zones = cfg.get("replica_zones", [cfg["zone"]] * n)[:n]
         if study == "size_two_regions":
-            remote = pair[1]
+            remote = placement_zones[1]
         elif remote:
             require(n % 2 == 0 and "replica_zones" not in cfg, "Use an even, half-and-half placement")
             zones = [cfg["zone"]] * (n//2) + [remote] * (n//2)
@@ -204,7 +223,7 @@ def plan(study, platform, **overrides):
                     cfg.get("scenarios", ["none"]), delays if rep % 2 else delays[::-1],
                     layouts if rep % 2 else layouts[::-1], modes[order:] + modes[:order]):
                 if strategy:
-                    zones = replica_layout(pair, n, strategy, cfg["placement_seed"])
+                    zones = replica_layout(placement_zones, n, strategy, cfg["placement_seed"])
                 clients, threads, window = cfg.get("protocol_loads", {}).get(mode, load)
                 limit = clients * threads * window
                 require(all(type(x) is int and x > 0 for x in (clients, threads, window)) and
@@ -228,6 +247,8 @@ def plan(study, platform, **overrides):
                     measured_replica=cfg.get("measured", 2), window_start=a,
                     window_period=b, window_length=length))
                 if strategy:
+                    if study == "size_four_regions":
+                        trials[-1]["placement_zones"] = placement_zones
                     seed = cfg["placement_seed"] if strategy == "randomized" else None
                     trials[-1].update(placement_strategy=strategy, placement_seed=seed,
                                       placement_id=strategy if seed is None else f"randomized_seed{seed}")

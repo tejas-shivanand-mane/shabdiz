@@ -232,14 +232,25 @@ def check_layouts(state, analysis):
     """Change ID order on the same fleet and isolate layouts in the saved statistics."""
     import pandas as pd
 
-    options = dict(sizes=[4, 49, 7, 31, 16], placements=["alternating", "contiguous", "randomized"],
+    options = dict(protocols=["shabdiz", "tetrabft"], sizes=[4, 49, 7, 31, 16],
+                   placements=["alternating", "contiguous", "randomized"],
                    placement_seed=17, repeats=2)
     trials = state["plan"]({**state["OPTIONS"], **options})
-    assert trials == plan("size_two_regions", "gcp", **options)
+    assert trials == plan("size_four_regions", "gcp", **options)
     assert len(set(map(case_path, trials))) == 30
     first = trials[0]
-    legacy = {k: v for k, v in first.items() if not k.startswith("placement_")}
-    assert case_path(legacy) != case_path(first)
+    zones = ["us-central1-c", "us-west1-b", "us-east1-b", "us-east4-a"]
+    assert first["placement_zones"] == zones
+    assert state["plan"](dict(state["OPTIONS"], regions=zones)) == state["trials"]
+    for invalid in (zones[:2], zones[:3] + ["us-east1-d"], zones + ["us-east5-a"]):
+        try:
+            state["plan"](dict(state["OPTIONS"], regions=invalid))
+        except ValueError:
+            continue
+        raise AssertionError("Expected four distinct regions")
+    other = state["plan"](dict(state["OPTIONS"], regions=zones[:3]+["us-west2-a"]))[0]
+    assert state["case_path"](other) == analysis["case_path"](other) == case_path(other)
+    assert case_path(other) != case_path(state["trials"][0])
     randomized = next(t for t in trials if t["placement_strategy"] == "randomized")
     different = state["plan"](dict(state["OPTIONS"], sizes=[49], placements=["randomized"], placement_seed=18))[0]
     assert case_path(randomized) != case_path(different)
@@ -247,7 +258,7 @@ def check_layouts(state, analysis):
     with redirect_stdout(StringIO()):
         preview = state["preview"](trials)
     assert list(preview.delete_before[preview.delete_before > 0]) == [18, 15, 9, 3]
-    assert list(preview.replica_ids[:3]) == ["AB" * 24 + "A"] * 2 + ["A" * 25 + "B" * 24]
+    assert list(preview.replica_ids[:3]) == ["ABCD" * 12 + "A"] * 2 + ["A" * 13 + "B" * 12 + "C" * 12 + "D" * 12]
     for cls in (state["Fleet"], Fleet):
         with tempfile.TemporaryDirectory() as tmp, patch("shutil.which", return_value="gcloud"), redirect_stdout(StringIO()):
             fleet = cls(Path(tmp), project="mock")
@@ -264,9 +275,27 @@ def check_layouts(state, analysis):
                 assert hosts["client"]["name"] == fleet.history[49]["name"]
                 ordered = [hosts[str(i)] for i in range(1, n + 1)]
                 assert [vm["zone"] for vm in ordered] == t["replica_zones"]
-                assert t["replica_zones"].count(t["remote"]) == n // 2
+                assert [t["replica_zones"].count(z) for z in zones] == [
+                    n // 4 + int(i < n % 4) for i in range(4)]
                 names = [vm["name"] for vm in ordered]
                 assert assignments.setdefault((n, t["placement_id"]), names) == names
+            # Reject a changed zone, a reused VM or injected delay during execution and analysis.
+            sample = dict(delayed_frames=0, mean_injected_us=0)
+            host_file = Path(tmp) / "hosts.json"
+            for verify in (state["verify_placement"], analysis["verify_placement"]):
+                host_file.write_text(json.dumps(hosts))
+                verify(Path(tmp), t, sample)
+                for bad_hosts, report in [
+                    ({**hosts, "1": dict(hosts["1"], zone=zones[1])}, sample),
+                    ({**hosts, "client": dict(hosts["client"], name=hosts["1"]["name"])}, sample),
+                    (hosts, dict(sample, delayed_frames=1)),
+                ]:
+                    host_file.write_text(json.dumps(bad_hosts))
+                    try:
+                        verify(Path(tmp), t, report)
+                    except ValueError:
+                        continue
+                    raise AssertionError("Accepted a mismatched four-region run")
             fleet.__exit__(None, None, None)
             assert all(vm["state"] == "deleted" for vm in fleet.history)
 
@@ -291,6 +320,17 @@ def check_layouts(state, analysis):
         for placement in ("alternating", "contiguous", "randomized_seed17"):
             assert (Path(tmp) / placement / "throughput_ops_sec.png").exists()
 
+    # One size gives a direct protocol comparison in the requested order.
+    figures = []
+    points = summary[(summary.replicas == 16) & (summary.placement_id == "randomized_seed17")]
+    with patch.dict(analysis, FORMATS=(), PROTOCOLS=["tetrabft", "shabdiz"], display=figures.append):
+        analysis["curves"](analysis["plot_rows"](points), None, True)
+    assert len(figures) == 2
+    for fig in figures:
+        ax = fig.axes[0]
+        assert len(ax.patches) == 2 and ax.get_xticklabels()[0].get_text().startswith("TetraBFT")
+        assert all(z in ax.get_title() for z in zones)
+
 
 def check_size_sweep(state, analysis):
     import pandas as pd
@@ -299,10 +339,10 @@ def check_size_sweep(state, analysis):
     loads = {"shabdiz": (1, 2, 200), "forget_it": (2, 2, 75),
              "shabdiz_off": (1, 2, 200), "tetrabft": (2, 2, 100)}
     options = dict(sizes=[4, 49, 7, 31, 16], protocols=list(loads), repeats=2, protocol_loads=loads)
-    if study == "size_two_regions":
+    if study == "size_four_regions":
         check_layouts(state, analysis)
-        options.update(placements=["alternating"], regions=["us-east1", "europe-west3"], zone_suffixes=["b", "c"],
-                       client_zones=["us-east1-b", "europe-west3-c"])
+        selected = ["us-west2-a", "us-east1-c", "us-central1-f", "us-west1-b"]
+        options.update(placements=["alternating"], regions=selected, client_zones=selected[:2])
     trials = state["plan"]({**state["OPTIONS"], **options})
     assert trials == plan(study, "gcp", **options)
     assert [t["replicas"] for t in trials] == [n for n in (49, 31, 16, 7, 4) for _ in range(8)]
@@ -315,8 +355,8 @@ def check_size_sweep(state, analysis):
     separate = state["plan"]({**state["OPTIONS"], **independent})
     assert separate == plan(study, "gcp", **independent)
     assert [t["in_flight"] for t in separate[:4]] == [400, 300, 100, 400]
-    if study == "size_two_regions":
-        assert trials[0]["replica_zones"] == (["us-east1-b", "europe-west3-c"] * 25)[:49]
+    if study == "size_four_regions":
+        assert trials[0]["replica_zones"] == (selected * 13)[:49]
         sweep = dict(protocols=["shabdiz", "forget_it", "tetrabft"], protocol_loads={},
                      sizes=[49, 31, 16, 7, 4], repeats=1, placements=["alternating"],
                      loads=[(2, 2, 75), (2, 2, 100), (2, 2, 150), (2, 2, 200)])
@@ -846,7 +886,7 @@ def check(platform, studies):
             check_local_study(study, state, analysis)
         elif study == "load":
             check_load_overview(analysis)
-        elif study in ("size", "size_two_regions"):
+        elif study in ("size", "size_four_regions"):
             check_size_sweep(state, analysis)
     print(f"Verified {label} notebooks, {len(studies)} studies and {count} planned trials")
 

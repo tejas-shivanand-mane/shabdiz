@@ -130,8 +130,8 @@ IT-HS delay bound, use long windows covering many batches for actual comparisons
 
 ### GCP study coverage
 
-[RunGCP.ipynb](../RunGCP.ipynb) defines ten studies. The defaults run 95
-trials. Sections 3 and 10 use four repetitions. Other sections use one.
+[RunGCP.ipynb](../RunGCP.ipynb) defines ten studies. The defaults run 82
+trials. Section 10 uses four repetitions. Other sections use one.
 Intervals use elapsed client seconds.
 Collection and memory summaries use the full workload.
 
@@ -139,7 +139,7 @@ Collection and memory summaries use the full workload.
 | --- | --- | --- | ---: |
 | Load | Shabdiz, n=10, 100 / 150 / 200 / 300 / 400 / 500 outstanding, two client VMs from 300 | 210 s, [150, 210) | 6 |
 | Size | Forget-IT and Shabdiz, n=49 / 31 / 16 / 7 / 4, 200 outstanding | 210 s, [150, 210) | 10 |
-| Size across two regions | Shabdiz and TetraBFT, n=16, 600 outstanding, alternating and contiguous replica IDs | 160 s, [90, 150) | 16 |
+| Size across four regions | Shabdiz, Forget-IT and TetraBFT, four replicas per region, 600 outstanding, one seeded layout | 160 s, [90, 150) | 3 |
 | Crashes | Shabdiz, n=10, stop replicas 5, 6, 7 at 100, 120, 140 s | 210 s, [0, 210) | 1 |
 | Reads | Eight modes including IT-HS, n=10, 300 outstanding, 10% and 40% reads | 210 s, [110, 150) | 16 |
 | Collection rounds | n=10, force 50 views after 90 s | 180 s | 1 |
@@ -201,17 +201,9 @@ Set `protocol_loads={}` to use a common load or sweep several common loads.
 Keep the total at least one batch. Clients can contribute unequal numbers
 of writes. Forget-IT requires n = 3f + 1.
 
-For a 60-trial matched comparison in section 3, add this after `OPTIONS`.
-
-```python
-OPTIONS.update(protocols=["shabdiz", "forget_it", "tetrabft"], protocol_loads={},
-               sizes=[49, 31, 16, 7, 4], placements=["alternating"], repeats=1,
-               loads=[(2, 2, 75), (2, 2, 100), (2, 2, 150), (2, 2, 200)])
-```
-
-Keep `input_window_batches=8` for every protocol. With batches of 100,
-the clients can have three, four, six or eight batches outstanding.
-The replica window bounds how many unexecuted write batches a leader
+Section 3 uses `loads=[(2, 2, 150)]` by default. With batches of 100,
+600 outstanding requests can fill six batches. Keep `input_window_batches=8`
+for every protocol. The replica window bounds how many unexecuted write batches a leader
 can propose along one chain. It does not increase client load.
 
 Each sweep builds one fleet at the largest size. It finishes every
@@ -223,37 +215,40 @@ selected modes stays provisioned. Idle clients remain billable and send
 no traffic. The preview shows the client pool, active clients, load and
 planned deletions. The runner deletes the remaining fleet on exit.
 
-#### Two-region placement and uniform delay
+#### Four-region placement and uniform delay
 
-Sections 3 and 10 share the same default workload, timing and VM types.
-The first protocol rotates each repetition. Even repetitions reverse the
-order of the placements or delays. The workload seed is the repetition number.
+Section 3 runs one trial each for Shabdiz, Forget-IT and TetraBFT over
+real network paths, including the client paths. It adds no artificial delay.
+Choose four distinct regions on the same VPC. Edit these entries in `OPTIONS`.
 
-Section 3 uses `regions=("us-central1", "us-west1")` and
-`zone_suffixes=("c", "b")`. Choose a valid zone in each region on the
-same VPC. A is the first zone and B is the second. Select `placements`
-to change the region order seen by rotating leaders.
+```python
+regions=("us-central1", "us-west1", "us-east1", "us-east4"),
+zone_suffixes=("c", "b", "b", "a"),
+```
 
-| Placement | Replica IDs 1–7 | Assignment |
-| --- | --- | --- |
-| `alternating` | ABABABA | Odd IDs in A, even IDs in B |
-| `contiguous` | AAAABBB | First half in A, remaining IDs in B |
-| `randomized` | Depends on seed | Shuffle all IDs except 1 using `placement_seed` and system size |
+Each region uses the corresponding zone letter. You can also enter a full
+zone such as `us-central1-c` in `regions` to override its letter. The preview
+labels the zones A, B, C and D in the specified order.
 
-Replica 1, the initial ACK source, stays on the same VM in A. The extra
-replica at odd sizes also goes to A. Clients default to A. Use `client_zones`
-to change their placement. The preview shows one zone letter per replica
-ID. Each size and seed uses the same assignment across protocols, loads
-and repetitions. Physical VM slots alternate zones so changing ID order
-requires no VM moves. Each trial's `hosts.json` maps IDs to physical slots.
+The default `placements=["randomized"]` assigns four of the 16 replicas to
+each region. Replica 1, the initial ACK source, stays in A. The remaining
+IDs are shuffled using `placement_seed=42` and the system size. All protocols
+use the same assignment. Clients default to A. Set `client_zones` to move them.
+For other sizes, the first regions receive any remainder, one replica each.
+Optional `alternating` cycles through ABCD and `contiguous` groups IDs by region.
+Physical VM slots cycle through ABCD, so changing layouts reuses the fleet.
+Each trial records the mapping in `hosts.json`.
 
-Section 3 measures real network paths, including the client paths.
-It adds no delay. Under `results/gcp/size_two_regions/analysis/`, figures
-are separate for each placement and random seed. Earlier untagged runs
-appear as `legacy_alternating`. The tables record `placement_id`,
-`replica_layout` in ID order and `client_placement`. Only matched trials
-are paired. To isolate Shabdiz pipelining, include `shabdiz_off` at the
-same load and inspect `paired.csv`.
+Section 3 of `PostProcessGCP.ipynb` saves throughput and latency figures
+under `results/gcp/size_four_regions/analysis/`. A single size and load per
+protocol produces bars. Sweeps use curves. The tables include `zone_order`,
+`placement_id`, `replica_layout` in ID order and `client_placement`.
+Only matched trials enter `paired.csv`. Earlier `size_two_regions` results
+remain separate.
+
+Sections 3 and 10 share timing and VM types. When you increase `repeats`,
+the first protocol rotates and even repetitions reverse placement or delay
+order. The workload seed is the repetition number.
 
 Section 10 keeps all VMs in one zone and varies `delays` in milliseconds.
 It [delays remote consensus frames](#injected-network-delay) only.
@@ -261,7 +256,7 @@ Use the 0 ms point as the same-zone control. Compare `observed_delay_ms`
 with the configured `delay_ms` in `results/gcp/delay/analysis/summary.csv`.
 The observed value includes scheduling overhead over the whole trial and
 excludes network transit. Report this experiment separately from real
-two-region measurements. Neither experiment measures RTT.
+four-region measurements. Neither experiment measures RTT.
 
 ### Data and figures
 

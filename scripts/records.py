@@ -46,10 +46,24 @@ def verify_proposals(r, t):
             require(value is None, f"Expected null {key} with no proposals")
 
 
+def verify_placement(folder, t, r):
+    require(t["replica_delay_us"] == r["delayed_frames"] == r["mean_injected_us"] == 0,
+            "Expected real network paths without delay injection")
+    hosts = json.loads((folder / "hosts.json").read_text())
+    expected = {str(i): z for i, z in enumerate(t["replica_zones"], 1)}
+    for i, zone in enumerate(t["client_zones"]):
+        expected["client" if i == 0 else f"load-{i}"] = zone
+    require({role: vm["zone"] for role, vm in hosts.items()} == expected and
+            len({vm["name"] for vm in hosts.values()}) == len(expected),
+            "Active replica or client hosts differ from the planned placement")
+
+
 def verify(folder, t):
     records = {}
     r = json.loads((folder / "client.json").read_text())
     verify_proposals(r, t)
+    if t["study"] == "size_four_regions":
+        verify_placement(folder, t, r)
     if t["study"] == "delay" and t["platform"] == "gcp":
         if t["replica_delay_us"]:
             require(r["delayed_frames"] > 0 and r["mean_injected_us"] >= t["replica_delay_us"],

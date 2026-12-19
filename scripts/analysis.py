@@ -16,6 +16,7 @@ NAMES = {"shabdiz": "Shabdiz", "shabdiz_off": "Shabdiz (pipeline off)", "iths": 
 METRICS = {"throughput_ops_sec":"Throughput (ACK/s)", "mean_latency_ms":"Mean ACK latency (ms)"}
 AXES = {"load":("in_flight","Outstanding requests"), "size":("replicas","Replicas"),
         "size_two_regions":("replicas","Replicas"),
+        "size_four_regions":("replicas","Replicas"),
         "pipeline":("delay_ms","One-way replica delay (ms)"),
         "delay":("delay_ms","One-way replica delay (ms)"), "reads":("read_percent","Reads (%)")}
 FACTORS = ["replicas", "input_window_batches", "active_clients", "threads_per_client", "in_flight", "delay_ms", "read_percent",
@@ -33,17 +34,21 @@ def read(path):
 
 def size_fields(t):
     zones = t["replica_zones"]
-    counts = [f"{zones.count(z)} in {z}" for z in dict.fromkeys(zones)]
+    order = t.get("placement_zones", list(dict.fromkeys(zones)))
+    counts = [f"{zones.count(z)} in {z}" for z in order]
     # Baselines report null for Shabdiz-only options. Pair on the shared plan.
-    return dict(planned_catch_up=t["catch_up"],
+    fields = dict(planned_catch_up=t["catch_up"],
                 placement=" + ".join(counts), replica_layout=",".join(zones),
                 client_placement=",".join(t["client_zones"]),
                 per_thread=t["in_flight"] // t["client_threads"])
+    if "placement_zones" in t:
+        fields["zone_order"] = ",".join(order)
+    return fields
 
 
 def label(t, study, timeline):
     parts = [NAMES[t["mode"]]]
-    if timeline or study not in ("size", "size_two_regions"):
+    if timeline or study not in ("size", "size_two_regions", "size_four_regions"):
         parts.append(f"n={t['replicas']}")
     if "per_thread" in t:
         parts.append(f"{t['in_flight']} outstanding "
@@ -51,7 +56,7 @@ def label(t, study, timeline):
     elif timeline or study != "load":
         parts.append(f"{t['in_flight']} outstanding")
     if timeline:
-        if study == "size_two_regions":
+        if study in ("size_two_regions", "size_four_regions"):
             parts.append(t["placement_id"])
         if study in ("delay", "pipeline") or (study=="collection_latency" and not t["remote"]):
             parts.append(f"{t['delay_ms']:g} ms")
@@ -59,7 +64,7 @@ def label(t, study, timeline):
             parts.append(f"{t['read_percent']}% reads")
         if study.startswith("collection"):
             parts.append(f"{t.get('observed_rounds', 0)}/{t['collection_rounds']} collections")
-        if t["remote"] and study != "size_two_regions":
+        if t["remote"] and study not in ("size_two_regions", "size_four_regions"):
             parts.append(t["remote"])
         if study=="memory":
             parts.append(t["memory_scenario"].replace("_"," "))
@@ -67,7 +72,7 @@ def label(t, study, timeline):
 
 
 def factors(trials):
-    return [*FACTORS, "placement_id"] if "placement_id" in trials else FACTORS
+    return FACTORS + [k for k in ("placement_id", "zone_order") if k in trials]
 
 
 def collect(root, manifest, window):
@@ -91,7 +96,7 @@ def collect(root, manifest, window):
             total = int(a.acked_ops.sum())
             require(total>0,"Empty measurement window")
             row = {**t, **r}
-            if t["platform"] == "gcp" and t["study"] in ("size", "size_two_regions", "delay"):
+            if t["platform"] == "gcp" and t["study"] in ("size", "size_two_regions", "size_four_regions", "delay"):
                 row.update(size_fields(t))
                 if t["study"] == "size_two_regions":
                     row.setdefault("placement_id", "legacy_alternating")
@@ -175,7 +180,8 @@ def finish(fig, out, name, show):
     for ax in fig.axes:
         ax.grid(axis="y", color="0.88", linewidth=.65)
         ax.spines[["top","right"]].set_visible(False)
-        ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01,1))
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01,1))
     for ext in ("png","pdf"):
         fig.savefig(out/(name+"."+ext), dpi=180, bbox_inches="tight")
     if show:
@@ -206,10 +212,44 @@ def curve_segments(summary, x="in_flight"):
     return segments
 
 
+def protocol_bars(summary, out, show, metrics, figsize):
+    """Compare protocols directly when the study has one size and one row per mode."""
+    first = summary.iloc[0]
+    zones = first.zone_order.replace(",", " / ")
+    layout = first.placement_id.replace("_seed", " · seed ")
+    shared_load = summary[["in_flight", "active_clients", "threads_per_client"]].drop_duplicates().shape[0] == 1
+    title = f"{first.replicas} replicas · {layout}"
+    if shared_load:
+        title += f" · {first.in_flight} outstanding ({first.active_clients}×{first.threads_per_client}×{first.per_thread})"
+    for metric, ylabel in metrics.items():
+        points = summary.dropna(subset=[metric])
+        if points.empty:
+            continue
+        fig, ax = plt.subplots(figsize=figsize)
+        ax.set_axisbelow(True)
+        labels = []
+        for i, (_, row) in enumerate(points.iterrows()):
+            sd = row[metric + "_sd"]
+            bar = ax.bar(i, row[metric], width=.64, color=f"C{i % 10}",
+                         yerr=None if pd.isna(sd) else sd, capsize=4)
+            value = f"{row[metric]:,.0f}" if metric == "throughput_ops_sec" else f"{row[metric]:,.2f}"
+            ax.bar_label(bar, labels=[value], padding=4, fontsize=9)
+            labels.append(NAMES[row["mode"]] if shared_load else row.series.replace(" · ", "\n"))
+        ax.set(ylabel=ylabel, xticks=range(len(labels)), ylim=(0, None))
+        ax.set_xticklabels(labels, fontsize=9, rotation=20 if len(labels) > 4 else 0)
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.15)
+        ax.set_title(f"{title}\n{zones}", fontsize=10)
+        finish(fig, out, metric, show)
+
+
 def curves(study, summary, out, show):
+    if (study == "size_four_regions" and summary.replicas.nunique() == 1 and
+            summary.zone_order.nunique() == 1 and summary["mode"].is_unique):
+        return protocol_bars(summary, out, show, METRICS, (7, 3.6))
     x,xlabel = AXES[study]
     if "replica_layout" in summary:
-        zones = summary.replica_layout.map(lambda z: " / ".join(dict.fromkeys(z.split(","))))
+        zones = (summary.zone_order.str.replace(",", " / ") if "zone_order" in summary else
+                 summary.replica_layout.map(lambda z: " / ".join(dict.fromkeys(z.split(",")))))
         if zones.nunique() > 1 or summary.groupby("series").client_placement.nunique().gt(1).any():
             summary = summary.assign(series=summary.series + " · " + zones + " · clients " + summary.client_placement)
     segments = curve_segments(summary, x)
@@ -247,7 +287,7 @@ def timelines(study, trials, times, out, show, normalize):
     groups = ["repeat"]
     if study=="load":
         groups.append("in_flight")
-    elif study in ("size", "size_two_regions"):
+    elif study in ("size", "size_two_regions", "size_four_regions"):
         groups.append("replicas")
     elif study=="reads":
         groups.append("read_percent")

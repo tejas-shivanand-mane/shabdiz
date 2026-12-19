@@ -18,7 +18,7 @@ from scripts.studies import GCP
 CASES = {
     "load": dict(protocols=["pbft_fixed"], loads=[(1, 2, 100), (2, 2, 100)]),
     "size": dict(protocols=["pbft_fixed"], sizes=[4, 7]),
-    "size_two_regions": dict(protocols=["tetrabft"], sizes=[4, 7], placements=["contiguous"], repeats=1),
+    "size_four_regions": dict(protocols=["tetrabft"], sizes=[4, 7], placements=["contiguous"], repeats=1),
     "delay": dict(protocols=["shabdiz"], delays=[0, 5], repeats=1),
     "failure": dict(protocols=["shabdiz", "pbft_fixed"], crashes=[(1, 1)], lead=4),
     "reads": dict(protocols=["pbft_rotating"], ratios=[40, 100]),
@@ -93,7 +93,7 @@ def check_reports(root):
         trials = pd.read_csv(folder / "analysis/trials.csv")
         assert (trials.input_window_batches == 8).all() and (data.input_window_batches == 8).all()
         assert (trials.real_proposals + trials.empty_proposals == trials.proposals).all()
-        if study == "size_two_regions":
+        if study == "size_four_regions":
             assert (trials.real_proposals == trials.executed_batches).all()
             assert (trials.empty_proposals >= 3).all()
         if study == "delay":
@@ -106,7 +106,7 @@ def check_reports(root):
         assert trials.trial.is_unique and set(seconds.trial) == set(trials.trial) == {1, 2}
         assert list(seconds.groupby("trial").size()) == [4, 4]
         assert len(figures) == {"memory": 6, "load": 3}.get(study, 2)
-        if study in ("load", "size", "size_two_regions", "reads", "delay"):
+        if study in ("load", "size", "size_four_regions", "reads", "delay"):
             assert all(len(fig.axes[0].lines) == 1 and len(fig.axes[0].lines[0].get_xdata()) == 2
                        for fig in figures)
         else:

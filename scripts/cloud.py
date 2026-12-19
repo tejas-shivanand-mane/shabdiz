@@ -213,11 +213,11 @@ make -B -j{self.jobs}"""
         self.retire(list(self.fleet))
 
     def placement(self, t):
-        # Physical slots always alternate so any smaller balanced fleet is a prefix.
+        # Cycle physical slots in region order. Every smaller fleet is a prefix.
         slots = t["replica_zones"]
         if "placement_strategy" in t:
-            pair = (slots[0], t["remote"])
-            slots = [pair[i % 2] for i in range(t["replicas"])]
+            order = t.get("placement_zones", (t["replica_zones"][0], t["remote"]))
+            slots = [order[i % len(order)] for i in range(t["replicas"])]
         zones = {str(i): z for i, z in enumerate(slots, 1)}
         pool = t.get("client_pool_zones", t["client_zones"])
         clients = ["client"] + [f"load-{i}" for i in range(1, len(pool))]
@@ -258,11 +258,12 @@ make -B -j{self.jobs}"""
         hosts = {role: self.fleet[role] for role in roles}
         if "placement_strategy" in t:
             # Assign each region's IDs in order. Replica 1 always uses slot 1.
-            slots = {t["replica_zones"][0]: iter(range(1, t["replicas"] + 1, 2)),
-                     t["remote"]: iter(range(2, t["replicas"] + 1, 2))}
+            order = t.get("placement_zones", (t["replica_zones"][0], t["remote"]))
+            slots = {zone: iter(range(i, t["replicas"] + 1, len(order)))
+                     for i, zone in enumerate(order, 1)}
             for role, zone in enumerate(t["replica_zones"], 1):
                 slot = next(slots[zone], None)
-                require(slot is not None, "Unbalanced two-region assignment")
+                require(slot is not None, "Unbalanced replica assignment")
                 vm = self.fleet[str(slot)]
                 require(vm["zone"] == zone, "Replica assigned to the wrong zone")
                 hosts[str(role)] = dict(vm, role=str(role), physical_slot=str(slot))
