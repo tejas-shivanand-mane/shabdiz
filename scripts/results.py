@@ -213,8 +213,8 @@ def result_groups(root, platform, study):
         if data["benchmark_version"] < max(versions):
             print("Excluded older benchmark version", folder)
             continue
-        # Size plots already label layouts. Other plots need one point per total load.
-        if study not in ("size", "size_two_regions", "size_four_regions") and len(layouts[key, t["in_flight"]]) > 1:
+        # Calibration and size plots distinguish layouts explicitly.
+        if study not in ("client_vms", "outstanding", "size", "size_two_regions", "size_four_regions") and len(layouts[key, t["in_flight"]]) > 1:
             key = (key, layout)
         group = groups.setdefault(key, dict(data, trials=[], folders=[], run_dates=[]))
         group["trials"].append(t)

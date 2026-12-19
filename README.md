@@ -44,7 +44,7 @@ jupyter lab
 | Environment | Experiments | Run | Regenerate figures |
 | --- | --- | --- | --- |
 | Local | Throughput, crash recovery, collection, memory, pipelining, one-way delay | [RunLocal.ipynb](RunLocal.ipynb) | [PostProcessLocal.ipynb](PostProcessLocal.ipynb) |
-| Google Cloud | Client load, single- and four-region scaling, crashes, reads, collection, memory, one-way delay | [RunGCP.ipynb](RunGCP.ipynb) | [PostProcessGCP.ipynb](PostProcessGCP.ipynb) |
+| Google Cloud | Client VM count, outstanding requests, single- and four-region scaling, crashes, reads, collection, memory, one-way delay | [RunGCP.ipynb](RunGCP.ipynb) | [PostProcessGCP.ipynb](PostProcessGCP.ipynb) |
 
 Each experiment is one self-contained cell. Review `OPTIONS` and run that cell.
 Every protocol defaults to `input_window_batches=8` per replica. The client
@@ -66,6 +66,11 @@ For GCP, [install and authenticate the Google Cloud CLI](https://docs.cloud.goog
 review the [VM requirements](docs/benchmark.md#run-on-gcp), and edit `CLOUD`.
 Preview the plan before setting `EXECUTE=True`, which creates billable VMs.
 
+For GCP calibration, run section 1A to compare four and eight client VMs
+at 800 outstanding requests. Review section 1A of `PostProcessGCP.ipynb`,
+then set `client_vms` in 1B and sweep the outstanding request count.
+Both cells default to 16 replicas. [Calibration details](docs/benchmark.md#selecting-client-concurrency).
+
 Section 3 of `RunGCP.ipynb` compares Shabdiz, Forget-IT and TetraBFT over
 real network paths. Edit `regions` and `zone_suffixes` to choose four regions.
 The default places four replicas in each region and uses 600 outstanding
@@ -73,8 +78,8 @@ requests. Run section 3 of `PostProcessGCP.ipynb` for throughput and latency.
 
 ## Results
 
-Results are grouped by study, protocol and workload. For example, a client
-load run can write to `results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/repeat-01/`.
+Results are grouped by study, protocol and workload. For example,
+section 1B can write to `results/gcp/outstanding/shabdiz/n16_load400_4x2x50_us-central1-c/repeat-01/`.
 
 **Rerunning a combination replaces its previous repetitions.** To resume
 a GCP experiment, keep the same `OPTIONS`, set `RESUME=True` and preview

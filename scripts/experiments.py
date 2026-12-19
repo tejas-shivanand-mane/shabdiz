@@ -78,6 +78,11 @@ def preview(trials, results=None):
               f"{df.active_clients.max()} clients. Plans alone never contact GCP.")
         if "client_pool_zones" in df:
             return size_preview(df)
+    if trials[0]["study"] in ("client_vms", "outstanding"):
+        df["slots_per_thread"] = df.in_flight // df.client_threads
+        return df[["trial", "action", "repeat", "mode", "replicas", "active_clients", "threads_per_client",
+                   "slots_per_thread", "in_flight", "max_async_per_client", "confirmations_required",
+                   "input_window_batches", "duration", "start", "end"]]
     return df[["trial","action","repeat","mode","replicas","active_clients","threads_per_client","in_flight",
                "max_async_per_client", "confirmations_required", "input_window_batches", "duration","start","end","read_percent","replica_delay_us","remote","events",
                "collection_rounds","memory_scenario"]]
@@ -139,7 +144,7 @@ def run(study, platform="local", *, execute=False, resume=False, cloud=None, res
                 # Keep any previous successful result until provisioning succeeds.
                 roles = launch.placement(t)
             folder = start_trial(root, t, launch if platform == "gcp" else None)
-            print(f"[{t['trial']}/{len(trials)}] {t['mode']} n={t['replicas']} load={t['in_flight']}",
+            print(f"[{t['trial']}/{len(trials)}] {t['mode']} n={t['replicas']} clients={t['active_clients']} load={t['in_flight']}",
                   flush=True)
             try:
                 if platform == "gcp":

@@ -17,8 +17,10 @@ SCENARIOS = ["never_pruned", "normal_pruning", "drop_votes", "pause_pruning"]
 
 # The GCP studies in RunGCP.ipynb use these defaults.
 GCP = {
-    "load": dict(protocols=["shabdiz"], loads=[(1, 1, 100), (1, 2, 75), ONE,
-                                              (2, 2, 75), (2, 2, 100), (2, 2, 125)]),
+    "client_vms": dict(protocols=["shabdiz", "forget_it", "tetrabft", "simple_it"], sizes=[16],
+                       client_vms=[4, 8], threads_per_client=2, outstanding=[800]),
+    "outstanding": dict(protocols=["shabdiz", "forget_it", "tetrabft", "simple_it"], sizes=[16],
+                        client_vms=4, threads_per_client=2, outstanding=[200, 400, 600, 800, 1000, 1200]),
     "size": dict(protocols=["forget_it", "shabdiz"], sizes=[49, 31, 16, 7, 4],
                  protocol_loads={"iths": (1, 1, 100), "tetrabft": (2, 2, 150)}),
     "size_four_regions": dict(protocols=["shabdiz", "forget_it", "tetrabft"], sizes=[16],
@@ -41,8 +43,10 @@ GCP = {
                   delays=[0, 5, 10, 15], duration=160, start=90, end=150, repeats=4, protocol_loads={}),
 }
 
-# Keep the previous two-region plan available to existing CLI callers.
+# Keep earlier studies available to existing CLI callers.
 EXTRA_GCP = {
+    "load": dict(protocols=["shabdiz"], loads=[(1, 1, 100), (1, 2, 75), ONE,
+                                              (2, 2, 75), (2, 2, 100), (2, 2, 125)]),
     "size_two_regions": dict(protocols=["shabdiz", "tetrabft"], sizes=[16], loads=[(2, 2, 150)],
                              regions=("us-central1", "us-west1"), zone_suffixes=("c", "b"),
                              placements=["alternating", "contiguous"], placement_seed=42,
@@ -86,6 +90,8 @@ def settings(study, platform):
                     lead=45 if cloud and not slow else 0, zone=CENTRAL if cloud else "local")
     studies = {**EXTRA_GCP, **GCP} if cloud else {**EXTRA_LOCAL, **LOCAL}
     defaults.update(deepcopy(studies[study]))
+    if "client_vms" in defaults:
+        del defaults["loads"]
     if "regions" in defaults:
         del defaults["zone"]
     return defaults
@@ -144,12 +150,34 @@ def validate_delays(cfg):
         require(all(z == cfg["zone"] for z in cfg.get(key, [])), "Use one zone for the delay study")
 
 
+def calibration_loads(cfg, vary_clients):
+    """Convert exact aggregate concurrency to the existing per-thread load format."""
+    counts = cfg["client_vms"] if vary_clients else [cfg["client_vms"]]
+    totals, threads = cfg["outstanding"], cfg["threads_per_client"]
+    for values, name in ((counts, "client_vms"), (totals, "outstanding")):
+        require(isinstance(values, (tuple, list)) and values and
+                all(type(x) is int and x > 0 for x in values) and len(set(values)) == len(values),
+                f"Use distinct positive integers for {name}")
+    require(type(threads) is int and threads > 0, "Use a positive integer for threads_per_client")
+    loads = []
+    for clients in sorted(counts, reverse=True):
+        workers = clients * threads
+        for total in totals:
+            require(total % workers == 0,
+                    f"{total} outstanding must divide evenly among {clients} VMs × {threads} threads")
+            loads.append((clients, threads, total // workers))
+    return loads
+
+
 def plan(study, platform, **overrides):
     """Expand settings into ordered trials, preserving actual VM and thread counts."""
     cfg = settings(study, platform)
     allowed = set(cfg) | {"end", "client_zones", "replica_zones", "protocol_loads", "crashes"}
     require(not (overrides.keys() - allowed), f"Unknown settings {overrides.keys() - allowed}")
     cfg.update(overrides)
+    if "client_vms" in cfg:
+        require(not cfg.get("protocol_loads"), "Use the same calibration loads for every protocol")
+        cfg["loads"] = calibration_loads(cfg, study == "client_vms")
     window_batches = cfg.get("input_window_batches", 8)
     require(type(window_batches) is int and 1 <= window_batches <= 1000000,
             "Use 1..1000000 input_window_batches")
@@ -201,7 +229,8 @@ def plan(study, platform, **overrides):
     require(not events or max(sec for sec, node in events)+1 < end, "Include a full post-crash second")
     require(len(cfg["loads"])==1 or not cfg.get("protocol_loads"),
             "Use protocol_loads={} for a sweep with several loads")
-    require(len({a*b*c for a,b,c in cfg["loads"]})==len(cfg["loads"]), "Use distinct total loads")
+    if study != "client_vms":
+        require(len({a*b*c for a,b,c in cfg["loads"]})==len(cfg["loads"]), "Use distinct total loads")
     trials = []
     for remote, n in product(cfg.get("remotes", [""]), cfg["sizes"]):
         require(len(events) <= (n - 1)//3 and all(type(i) is int and 1 <= i <= n for _, i in events),
@@ -254,6 +283,11 @@ def plan(study, platform, **overrides):
                     seed = cfg["placement_seed"] if strategy == "randomized" else None
                     trials[-1].update(placement_strategy=strategy, placement_seed=seed,
                                       placement_id=strategy if seed is None else f"randomized_seed{seed}")
+    if study == "client_vms":
+        # Complete all repetitions and loads before deleting surplus client VMs.
+        trials.sort(key=lambda t: (-t["active_clients"], -t["replicas"]))
+        for i, t in enumerate(trials, 1):
+            t["trial"] = i
     if size_sweep:
         # Reserve the largest selected client layout once. Only active clients send requests.
         pool = max((t["client_zones"] for t in trials), key=len)

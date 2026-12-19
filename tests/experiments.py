@@ -22,10 +22,29 @@ def expect_rejection(action):
 
 def plans():
     cloud = {s:plan(s,"gcp") for s in GCP}
-    assert {k:len(v) for k,v in cloud.items()} == dict(load=6,size=10,size_four_regions=3,failure=1,reads=16,
+    assert {k:len(v) for k,v in cloud.items()} == dict(client_vms=8,outstanding=24,size=10,size_four_regions=3,failure=1,reads=16,
         collection_rounds=1,collection_latency=5,collection_size=4,memory=4,delay=32)
-    assert [t["in_flight"] for t in cloud["load"]] == [100,150,200,300,400,500]
-    assert [t["active_clients"] for t in cloud["load"]] == [1,1,1,2,2,2]
+    vm, sweep = cloud["client_vms"], cloud["outstanding"]
+    assert [t["active_clients"] for t in vm] == [8]*4 + [4]*4
+    assert {t["in_flight"] for t in vm} == {800}
+    assert [t["in_flight"] for t in sweep[::4]] == [200, 400, 600, 800, 1000, 1200]
+    assert {t["active_clients"] for t in sweep} == {4}
+    for study in (vm, sweep):
+        assert all(t["replicas"] == 16 and t["threads_per_client"] == 2 for t in study)
+        assert {t["mode"] for t in study} == {"shabdiz", "forget_it", "tetrabft", "simple_it"}
+        assert len(set(map(case_path, study))) == len(study)
+    for name in ("client_vms", "outstanding"):
+        for invalid in (dict(outstanding=[802]), dict(outstanding=[]), dict(outstanding=[800,800]),
+                        dict(threads_per_client=0), dict(protocol_loads={"shabdiz": (1,2,100)})):
+            expect_rejection(lambda:plan(name, "gcp", **invalid))
+    expanded = plan("client_vms", "gcp", client_vms=[2,4,8], outstanding=[400,800], repeats=2)
+    assert len(expanded) == 48 and len(set(map(case_path, expanded))) == 24
+    assert [t["active_clients"] for t in expanded] == [8]*16 + [4]*16 + [2]*16
+    assert [t["trial"] for t in expanded] == list(range(1,49))
+    assert plan("client_vms", "gcp", sizes=[49])[0]["replicas"] == 49
+    assert plan("outstanding", "gcp", client_vms=8, outstanding=[400,800])[0]["client_threads"] == 16
+    # The legacy load plan remains available to CLI callers.
+    assert [t["in_flight"] for t in plan("load","gcp")] == [100,150,200,300,400,500]
     assert [t["replicas"] for t in cloud["size"][::2]] == [49,31,16,7,4]
     pilot = cloud["size_four_regions"]
     assert [t["mode"] for t in pilot] == ["shabdiz", "forget_it", "tetrabft"]

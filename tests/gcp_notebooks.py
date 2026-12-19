@@ -16,7 +16,8 @@ from notebooks import cells, offline
 from scripts.studies import GCP
 
 CASES = {
-    "load": dict(protocols=["pbft_fixed"], loads=[(1, 2, 100), (2, 2, 100)]),
+    "client_vms": dict(protocols=["pbft_fixed"], client_vms=[1, 2], outstanding=[400]),
+    "outstanding": dict(protocols=["shabdiz"], client_vms=2, outstanding=[200, 400]),
     "size": dict(protocols=["pbft_fixed"], sizes=[4, 7]),
     "size_four_regions": dict(protocols=["tetrabft"], sizes=[4, 7], placements=["contiguous"], repeats=1),
     "delay": dict(protocols=["shabdiz"], delays=[0, 5], repeats=1),
@@ -54,6 +55,10 @@ def exercise(source, revision, root, runner, study):
 
         def __call__(self, t, folder, roles=None):
             if len(launches) == 1 and t["trial"] == 2:
+                if study == "client_vms":
+                    # The second point must reuse the four replicas and the first client.
+                    assert len(self.history) == 6 and len(self.fleet) == 5
+                    assert [vm["role"] for vm in self.history if vm["state"] == "deleted"] == ["load-1"]
                 raise RuntimeError("Injected role failure")
             super().__call__(t, folder, roles)
 
@@ -93,6 +98,12 @@ def check_reports(root):
         trials = pd.read_csv(folder / "analysis/trials.csv")
         assert (trials.input_window_batches == 8).all() and (data.input_window_batches == 8).all()
         assert (trials.real_proposals + trials.empty_proposals == trials.proposals).all()
+        if study == "client_vms":
+            assert set(data.active_clients) == {1, 2} and set(data.in_flight) == {400}
+            assert list(figures[0].axes[0].lines[0].get_xdata()) == [1, 2]
+        if study == "outstanding":
+            assert set(data.active_clients) == {2} and set(data.in_flight) == {200, 400}
+            assert list(figures[0].axes[0].lines[0].get_xdata()) == [200, 400]
         if study == "size_four_regions":
             assert (trials.real_proposals == trials.executed_batches).all()
             assert (trials.empty_proposals >= 3).all()
@@ -105,8 +116,8 @@ def check_reports(root):
         seconds = pd.read_csv(folder / "analysis/seconds.csv")
         assert trials.trial.is_unique and set(seconds.trial) == set(trials.trial) == {1, 2}
         assert list(seconds.groupby("trial").size()) == [4, 4]
-        assert len(figures) == {"memory": 6, "load": 3}.get(study, 2)
-        if study in ("load", "size", "size_four_regions", "reads", "delay"):
+        assert len(figures) == {"memory": 6, "outstanding": 3}.get(study, 2)
+        if study in ("client_vms", "outstanding", "size", "size_four_regions", "reads", "delay"):
             assert all(len(fig.axes[0].lines) == 1 and len(fig.axes[0].lines[0].get_xdata()) == 2
                        for fig in figures)
         else:

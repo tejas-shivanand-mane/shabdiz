@@ -549,6 +549,56 @@ def check_resume(state, root, trials):
     assert marker.stat().st_mtime_ns == before
 
 
+def check_client_vms(state, analysis):
+    import pandas as pd
+    options = dict(state["OPTIONS"], client_vms=[2, 4, 8], outstanding=[400, 800], repeats=2)
+    trials = state["plan"](options)
+    assert trials == plan("client_vms", "gcp", **options)
+    assert len({state["case_path"](t) for t in trials}) == 24
+    assert all(t["in_flight"] % t["client_threads"] == 0 for t in trials)
+    for wrong in (dict(client_vms=[2, 2]), dict(client_vms=4), dict(outstanding=[300])):
+        try:
+            state["plan"]({**options, **wrong})
+        except ValueError:
+            continue
+        raise AssertionError("Invalid client layout accepted")
+    rows = []
+    for t in trials:
+        row = dict(t, delay_ms=0, throughput_ops_sec=1000 * t["active_clients"],
+                   mean_latency_ms=1, series=analysis["label"](t, False))
+        rows.append(row)
+    summary = analysis["summarize"](pd.DataFrame(rows))
+    assert len(summary) == 24 and summary.repeats.eq(2).all()
+    assert summary.throughput_change_pct.dropna().tolist() == [100.0] * 16
+    assert summary.loc[summary.active_clients == 2, "previous_client_vms"].isna().all()
+    shown = []
+    with patch.dict(analysis, FORMATS=(), display=shown.append, PROTOCOLS=["shabdiz"]):
+        analysis["curves"](analysis["plot_rows"](summary), None, True)
+    assert len(shown) == 2
+    for fig in shown:
+        ax = fig.axes[0]
+        assert ax.get_xlabel() == "Client VMs"
+        assert [list(item.lines[0].get_xdata()) for item in ax.containers] == [[2, 4, 8]] * 2
+
+
+def check_window_selection(state, analysis):
+    import pandas as pd
+    rows = []
+    for vms in (2, 4):
+        trials = state["plan"](dict(state["OPTIONS"], client_vms=vms, protocols=["shabdiz"],
+                                    outstanding=[200, 400, 600], repeats=3))
+        for t in trials:
+            rates = {200: [910, 920, 2000], 400: [950, 960, 970], 600: [980, 1000, 1020]}
+            rate = rates[t["in_flight"]][t["repeat"] - 1]
+            rows.append(dict(t, throughput_ops_sec=rate, mean_latency_ms=2, delay_ms=0,
+                             series=analysis["label"](t, False)))
+    summary = analysis["summarize"](pd.DataFrame(rows))
+    assert summary.series.nunique() == 2 and summary.repeats.eq(3).all()
+    assert summary.loc[summary.load_candidate, "in_flight"].tolist() == [400, 400]
+    assert summary.loc[summary.load_candidate, "slots_per_thread"].tolist() == [100, 50]
+    assert summary.loc[summary.in_flight == 200, "pct_of_peak"].tolist() == [92, 92]
+
+
 def check_load_overview(analysis):
     """Two launches with different builds and VM images on either side of load 300."""
     import pandas as pd
@@ -557,15 +607,14 @@ def check_load_overview(analysis):
     from scripts.results import prepare_run, start_trial
 
     modes = ["shabdiz", "forget_it", "iths", "tetrabft", "simple_it", "pbft_fixed", "pbft_rotating"]
-    loads = GCP["load"]["loads"]
     expected = [100, 150, 200, 300, 400, 500]
     with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
-        root = Path(tmp) / "gcp/load"
-        for build, selection in [("a", loads[:4]), ("b", loads[4:])]:
-            trials = plan("load", "gcp", sizes=[16], protocols=modes, loads=selection,
+        root = Path(tmp) / "gcp/outstanding"
+        for build, selection in [("a", expected[:4]), ("b", expected[4:])]:
+            trials = plan("outstanding", "gcp", sizes=[16], protocols=modes, client_vms=1, outstanding=selection,
                           start=0, end=2, duration=2)
             work = prepare_run(root, trials)
-            save(work / "manifest.json", dict(platform="gcp", study="load", benchmark_version=12,
+            save(work / "manifest.json", dict(platform="gcp", study="outstanding", benchmark_version=12,
                  trials=trials, revision=build*40, source_sha256=build*64, modified=False,
                  environment={"image": "image-" + build, "machine": "e2-standard-4"},
                  created_utc="2026-01-01T00:00:00Z"))
@@ -614,7 +663,7 @@ def check_load_overview(analysis):
             assert all(len(line.get_xdata()) == 6 for line in ax.lines)
             assert len({line.get_color() for line in ax.lines}) == 7
             labels = [text.get_text() for text in ax.get_legend().get_texts()]
-            assert sorted(labels) == sorted(f"{analysis['NAMES'][mode]} · n=16" for mode in modes)
+            assert sorted(labels) == sorted(f"{analysis['NAMES'][mode]} · n=16 · VMs=1 · threads/VM=2" for mode in modes)
         for figure in shown[:2]:
             ax = figure.axes[0]
             assert list(ax.get_xticks()) == expected
@@ -638,7 +687,7 @@ def check_load_overview(analysis):
         for figure in shown:
             ax = figure.axes[0]
             assert len(ax.lines) == 2 and all(len(line.get_xdata()) == 6 for line in ax.lines)
-            assert [t.get_text() for t in ax.get_legend().get_texts()] == ["Shabdiz · n=16", "Forget-IT · n=16"]
+            assert [t.get_text() for t in ax.get_legend().get_texts()] == ["Shabdiz · n=16 · VMs=1 · threads/VM=2", "Forget-IT · n=16 · VMs=1 · threads/VM=2"]
         pd.testing.assert_frame_equal(filtered, summary)
         assert {p: p.read_bytes() for p in out.rglob("*.csv")} == csvs
         assert json.loads((out / "settings.json").read_text())["plot_protocols"] == selected
@@ -654,7 +703,7 @@ def check_load_overview(analysis):
         lines = [points for points, style in segments if style.get("linestyle") != "none"]
         assert len(lines) == 7
         assert all(list(g.in_flight) == [100, 200, 300, 400, 500] for g in lines)
-        cli = analyze("load", "gcp", session=root, window=(0, 1), show=False)
+        cli = analyze("outstanding", "gcp", session=root, window=(0, 1), show=False)
         assert set(cli.in_flight) == set(expected)
         assert len(pd.read_csv(out / "window-0-1/summary.csv")) == 42
         assert (out / "window-0-1/throughput_ops_sec.png").is_file()
@@ -672,7 +721,7 @@ def check_load_overview(analysis):
         assert len(shown[0].axes[0].lines) == 7
         assert len(pd.read_csv(out / "paired.csv")) == 35
         # A two-batch case must not contribute to the eight-batch curve.
-        legacy = root/"shabdiz/n16_load100_1x1x100_us-central1-c"
+        legacy = root/"shabdiz/n16_load100_1x2x50_us-central1-c"
         # A leftover suffixed copy should neither be loaded nor break verification.
         shutil.copytree(legacy, legacy.with_name(legacy.name + "_iw8"))
         manifest = json.loads((legacy/"manifest.json").read_text())
@@ -715,7 +764,7 @@ def check_load_overview(analysis):
         save(client, raw)
         analysis["verify"](client.parent, old)
         for group_results in (result_groups, analysis["result_groups"]):
-            groups = group_results(root, "gcp", "load")
+            groups = group_results(root, "gcp", "outstanding")
             assert sum(len(g["trials"]) for g in groups) == 40
             assert all(g["benchmark_version"] == 12 for g in groups)
         # A fixed-group result is readable separately but cannot enter
@@ -727,7 +776,7 @@ def check_load_overview(analysis):
         save(client, raw)
         analysis["verify"](client.parent, old)
         for group_results in (result_groups, analysis["result_groups"]):
-            groups = group_results(root, "gcp", "load")
+            groups = group_results(root, "gcp", "outstanding")
             assert sum(len(g["trials"]) for g in groups) == 40
             assert all(g["benchmark_version"] == 12 for g in groups)
         # Version 9 can be inspected on its own. A new study must never
@@ -741,7 +790,7 @@ def check_load_overview(analysis):
         save(legacy/"manifest.json", manifest)
         save(legacy/"repeat-01/plan.json", old)
         save(client, raw)
-        groups = analysis["result_groups"](root, "gcp", "load")
+        groups = analysis["result_groups"](root, "gcp", "outstanding")
         assert sum(len(g["trials"]) for g in groups) == 40
         assert all(g["benchmark_version"] == 12 for g in groups)
         archive = Path(tmp)/"old"
@@ -903,7 +952,10 @@ def check(platform, studies):
         check_results(state, analysis)
         if platform == "local":
             check_local_study(study, state, analysis)
-        elif study == "load":
+        elif study == "client_vms":
+            check_client_vms(state, analysis)
+        elif study == "outstanding":
+            check_window_selection(state, analysis)
             check_load_overview(analysis)
         elif study in ("size", "size_four_regions"):
             check_size_sweep(state, analysis)

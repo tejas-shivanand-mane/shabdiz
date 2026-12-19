@@ -130,14 +130,15 @@ IT-HS delay bound, use long windows covering many batches for actual comparisons
 
 ### GCP study coverage
 
-[RunGCP.ipynb](../RunGCP.ipynb) defines ten studies. The defaults run 82
+[RunGCP.ipynb](../RunGCP.ipynb) defines eleven studies. The defaults run 108
 trials. Section 10 uses four repetitions. Other sections use one.
 Intervals use elapsed client seconds.
 Collection and memory summaries use the full workload.
 
 | Study | Default plan | Duration and measurement | Trials |
 | --- | --- | --- | ---: |
-| Load | Shabdiz, n=10, 100 / 150 / 200 / 300 / 400 / 500 outstanding, two client VMs from 300 | 210 s, [150, 210) | 6 |
+| 1A. Client VM count | Four protocols, n=16, 4 and 8 client VMs, 800 outstanding | 210 s, [150, 210) | 8 |
+| 1B. Outstanding requests | Same protocols and replicas, 4 client VMs, 200 / 400 / 600 / 800 / 1000 / 1200 outstanding | 210 s, [150, 210) | 24 |
 | Size | Forget-IT and Shabdiz, n=49 / 31 / 16 / 7 / 4, 200 outstanding | 210 s, [150, 210) | 10 |
 | Size across four regions | Shabdiz, Forget-IT and TetraBFT, four replicas per region, 600 outstanding, one seeded layout | 160 s, [90, 150) | 3 |
 | Crashes | Shabdiz, n=10, stop replicas 5, 6, 7 at 100, 120, 140 s | 210 s, [0, 210) | 1 |
@@ -158,14 +159,40 @@ last 3,000 views. Shorten this schedule for a small smoke test.
 
 #### Selecting client concurrency
 
-Use the client-load study to calibrate each protocol at a stated reference
-size, placement and request mix. Keep the client VM count and thread count
-constant across the sweep. For example, `(2, 2, 75)` and `(2, 2, 150)` keep
-the same four workers and change the outstanding limit from 300 to 600.
-Repeat the sweep and extend it if throughput is still rising at the last
-point. Predefine a selection rule, such as the smallest concurrency within
-5% of the highest median throughput subject to a specified latency limit.
-Confirm the choice with fresh runs.
+Both GCP calibration cells default to Shabdiz, Forget-IT, TetraBFT and
+Simple-IT. Edit `protocols` to select other modes. Each VM runs one client
+process and two YCSB threads by default. The controller computes slots per
+thread as `outstanding / (client_vms × threads_per_client)` for each point.
+Use totals that divide evenly. The preview lists each derived layout.
+The previous `results/gcp/load/` folder stays separate.
+
+**1A. Check client capacity.** The eight-trial screening run compares eight
+and four VMs with 800 outstanding requests in total. It completes every
+selected mode and repetition on the larger fleet before releasing surplus
+clients. Postprocessing reads `results/gcp/client_vms/` and plots each
+total separately against the number of active clients. Within each build
+and deployment, `throughput_change_pct` compares median throughput to the
+next smaller tested count at that total. A blank means no smaller
+comparable count was measured.
+
+For a wider check, set `client_vms=[2, 4, 8]` and `outstanding=[400, 800]`.
+If gains from doubling client VMs are small across all protocols (for
+example, below 5%), check latency, run variability and client CPU and
+network utilization before settling on the smaller count. A single point
+cannot rule out a bottleneck at other loads or sizes. To check a larger
+system, set `sizes=[49]` and repeat the comparison.
+
+**1B. Sweep concurrency.** Set `client_vms` to the count chosen from 1A.
+The default of four VMs is provisional. With eight VMs and two threads
+per VM, use totals divisible by 16, for example `[400, 800, 1200, 1600]`.
+Postprocessing reads `results/gcp/outstanding/`. Each curve keeps the client
+layout fixed. Alongside means and standard deviations, `summary.csv` gives
+median throughput and the median of the trial mean latencies. Within each
+matching configuration, `load_candidate` flags the smallest tested load
+reaching 95% of the highest median throughput when at least two loads are
+available. This is a screening rule. Check latency, extend a still-rising
+curve and repeat promising points before selecting a load. Copy the chosen
+`(active_clients, threads_per_client, slots_per_thread)` into later studies.
 
 Freeze the selected tuples to measure how that tuning transfers to new
 scenarios. Report the tuples on the figures. A change in replica count,
@@ -267,20 +294,19 @@ and the study's varying settings. Examples include read percentage,
 crash schedule, collection rounds, memory scenario, zones and delay.
 Pipeline modes use separate `shabdiz` and `shabdiz_off` folders.
 
-To retry just one point in the GCP client load cell, keep the original
-timing and zone settings and narrow the selection.
+To retry one point in GCP section 1B, keep the original timing and place
+this after the `OPTIONS` definition.
 
 ```python
-OPTIONS.update(protocols=["pbft_fixed"], sizes=[16], loads=[(2, 2, 75)])
+OPTIONS.update(protocols=["tetrabft"], sizes=[16], client_vms=4, outstanding=[400])
 ```
 
 With `zone="us-central1-c"`, the selected folder is
-`results/gcp/load/pbft_fixed/n16_load300_2x2x75_us-central1-c/`.
-Here `2x2x75` means two client VMs, two threads per VM and 75 slots
-per thread. Each client shares 150 slots across its threads. Preview with
-`EXECUTE=False` to see `new`, `replace`
-or `retry`. By default every selected combination runs. You can narrow
-the protocol and settings lists to choose exactly which cases to replace.
+`results/gcp/outstanding/tetrabft/n16_load400_4x2x50_us-central1-c/`.
+Each of four client VMs shares 100 slots across two threads. In section 1A,
+use a list such as `client_vms=[4]` to retry a single VM count.
+Preview with `EXECUTE=False` to see `new`, `replace` or `retry`. By default
+every selected combination runs. Narrow the lists to replace specific cases.
 
 The trial plan records the replica input window. Changing the window
 and rerunning the same case replaces its previous files. Analysis keeps
@@ -320,7 +346,7 @@ with numbered trial folders, set `SESSION` to its original study folder.
 The new layout does not import numbered trials.
 
 For **all GCP studies**, the overview directly under `analysis/` covers
-verified cases across launches. Client load, both size studies, uniform delay and
+verified cases across launches. Both calibration and size studies, uniform delay and
 read fraction connect measured points in axis order for each series. Multiple
 measurements at the same coordinate appear as separate markers. Timelines
 and memory plots keep each trial's samples together and repetitions
@@ -486,7 +512,7 @@ python3 tests/verification.py
 ```
 
 The cloud tests use local directories and loopback IPs with real role
-processes. The notebook test interrupts and resumes all ten GCP studies
+processes. The notebook test interrupts and resumes all eleven GCP studies
 and checks their combined plots. These tests leave billing, IAM, SSH,
 firewall policy, VM dependencies, quotas and physical inter-region delay
 untested.

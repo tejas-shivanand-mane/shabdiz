@@ -14,7 +14,8 @@ NAMES = {"shabdiz": "Shabdiz", "shabdiz_off": "Shabdiz (pipeline off)", "iths": 
          "forget_it": "Forget-IT", "simple_it": "Simple-IT", "simple_it_bracha": "Simple-IT (Bracha)",
          "pbft_fixed": "PBFT (fixed)", "pbft_rotating": "PBFT (rotating)", "tetrabft": "TetraBFT"}
 METRICS = {"throughput_ops_sec":"Throughput (ops/s)", "mean_latency_ms":"Mean completion latency (ms)"}
-AXES = {"load":("in_flight","Outstanding requests"), "size":("replicas","Replicas"),
+AXES = {"client_vms": ("active_clients", "Client VMs"), "outstanding": ("in_flight", "Outstanding requests"),
+        "load":("in_flight","Outstanding requests"), "size":("replicas","Replicas"),
         "size_two_regions":("replicas","Replicas"),
         "size_four_regions":("replicas","Replicas"),
         "pipeline":("delay_ms","One-way replica delay (ms)"),
@@ -53,6 +54,14 @@ def label(t, study, timeline):
     if "per_thread" in t:
         parts.append(f"{t['in_flight']} outstanding "
                      f"({t['active_clients']}×{t['threads_per_client']}×{t['per_thread']})")
+    elif study == "client_vms":
+        parts.append(f"{t['in_flight']} outstanding · {t['threads_per_client']} threads/VM")
+        if timeline:
+            parts.append(f"{t['active_clients']} client VMs")
+    elif study == "outstanding":
+        parts.append(f"VMs={t['active_clients']} · threads/VM={t['threads_per_client']}")
+        if timeline:
+            parts.append(f"{t['in_flight']} outstanding")
     elif timeline or study != "load":
         parts.append(f"{t['in_flight']} outstanding")
     if timeline:
@@ -173,7 +182,30 @@ def summarize(trials):
     groups = ["mode", "series", *factors(trials)]
     if "replica_layout" in trials:
         groups += ["per_thread", "placement", "replica_layout", "client_placement"]
-    return trials.groupby(groups, sort=False, dropna=False).agg(**stats).reset_index()
+    study = trials.study.iloc[0]
+    if study in ("client_vms", "outstanding"):
+        stats["median_throughput_ops_sec"] = ("throughput_ops_sec", "median")
+        stats["median_latency_ms"] = ("mean_latency_ms", "median")
+    summary = trials.groupby(groups, sort=False, dropna=False).agg(**stats).reset_index()
+    if study == "client_vms":
+        # Adjacent client counts at a fixed total, within one build and deployment.
+        summary = summary.sort_values(["mode", "replicas", "in_flight", "active_clients"], ignore_index=True)
+        series = summary.groupby(["mode", "replicas", "threads_per_client", "in_flight"], sort=False)
+        summary["previous_client_vms"] = series.active_clients.shift()
+        previous = series.median_throughput_ops_sec.shift()
+        summary["throughput_change_pct"] = 100 * (summary.median_throughput_ops_sec / previous.where(previous > 0) - 1)
+    elif study == "outstanding":
+        # Compare loads only within a fixed client layout, build and deployment.
+        summary = summary.sort_values(["mode", "replicas", "active_clients", "in_flight"], ignore_index=True)
+        keys = ["mode", "replicas", "active_clients", "threads_per_client"]
+        series = summary.groupby(keys, sort=False)
+        peak = series.median_throughput_ops_sec.transform("max")
+        summary["pct_of_peak"] = 100 * summary.median_throughput_ops_sec / peak
+        eligible = (summary.pct_of_peak >= 95) & (series.in_flight.transform("size") > 1)
+        first = summary[eligible].drop_duplicates(keys).index
+        summary["load_candidate"] = summary.index.isin(first)
+        summary["slots_per_thread"] = summary.in_flight // (summary.active_clients * summary.threads_per_client)
+    return summary
 
 
 def finish(fig, out, name, show):
@@ -270,7 +302,7 @@ def curves(study, summary, out, show):
             if "placement_id" in summary:
                 ax.set_title(f"{summary.placement_id.iloc[0]} · {ax.get_title()}".rstrip(" ·"))
         finish(fig,out,metric,show)
-    if study=="load":
+    if study in ("load", "outstanding"):
         fig,ax = plt.subplots(figsize=(7,3.6))
         for g, style in segments:
             g = g.sort_values(x)
@@ -285,7 +317,7 @@ def curves(study, summary, out, show):
 def timelines(study, trials, times, out, show, normalize):
     # Keep repetitions separate. Averages can hide outages and shift event times.
     groups = ["repeat"]
-    if study=="load":
+    if study in ("load", "outstanding", "client_vms"):
         groups.append("in_flight")
     elif study in ("size", "size_two_regions", "size_four_regions"):
         groups.append("replicas")
@@ -433,7 +465,7 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
         if len(groups) > 1:
             out /= f"group-{i:02d}"
             print("Revision", manifest["revision"][:8], "·", len(trials), "verified trials")
-        if study == "load":
+        if study in ("load", "client_vms", "outstanding"):
             print("Verified loads", sorted(set(trials.in_flight)), "·", len(trials), "trials")
         write_report(study, out, frames, window, normalize, timeline, show and not overview, metadata)
         if "observed_rounds" in trials and (trials.observed_rounds.fillna(0) != trials.collection_rounds).any():
@@ -461,5 +493,7 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
 
 def compact_summary(summary):
     compact = ["mode","replicas","input_window_batches","in_flight","repeats","throughput_ops_sec","mean_latency_ms"]
+    if "median_throughput_ops_sec" in summary:
+        compact += ["active_clients", "threads_per_client", "previous_client_vms", "throughput_change_pct"]
     return summary[[k for k in summary if k in compact or (k not in ("series", "replica_layout") and
             (k not in FACTORS and summary[k].notna().any() or summary[k].nunique()>1))]]
