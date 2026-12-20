@@ -36,6 +36,13 @@ class Network
         uint64_t frames = 0, totalNs = 0;
     };
     DelayStats delayStats() const;
+    // Sample only on the event loop. Includes writes in progress, excludes client 0.
+    struct PeerQueues
+    {
+        uint64_t frames = 0, bytes = 0, maxBytes = 0;
+        unsigned maxPeer = 0;
+    };
+    PeerQueues peerQueues() const;
     void allowPeerShutdown();
     void finish();
 };

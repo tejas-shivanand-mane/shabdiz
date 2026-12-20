@@ -432,6 +432,25 @@ Network::delayStats() const
     return impl->stats;
 }
 
+Network::PeerQueues
+Network::peerQueues() const
+{
+    PeerQueues result;
+    for (auto const& [id, link] : impl->peers)
+    {
+        if (!id)
+            continue;
+        result.frames += link->outgoing.size();
+        result.bytes += link->queuedBytes;
+        if (link->queuedBytes > result.maxBytes)
+        {
+            result.maxBytes = link->queuedBytes;
+            result.maxPeer = id;
+        }
+    }
+    return result;
+}
+
 // A faster replica may receive Stop before its peers do.
 void
 Network::allowPeerShutdown()

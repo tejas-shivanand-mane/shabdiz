@@ -1,6 +1,7 @@
 // Adapted for this benchmark. See NOTICE for attribution and changes.
 #pragma once
 
+#include "ShabdizTiming.h"
 #include <algorithm>
 #include <cstdint>
 #include <deque>
@@ -24,6 +25,8 @@ template <typename Node, typename Hash> class ShabdizConsensus
 {
   public:
     using View = uint64_t;
+    using Timing = ShabdizTiming<Node>;
+    void observe(Timing& sink) { timing = &sink; }
     struct Pair
     {
         View view = 0;
@@ -87,6 +90,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     using ValidateChild = std::function<bool(Block const&, Block const&)>;
 
   private:
+    Timing* timing = nullptr;
     using Dependency = std::optional<Node>;
     using ReadyVotes = std::map<Node, std::set<Dependency>>;
     struct OriginState
@@ -108,6 +112,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         struct Votes
         {
             std::set<Node> prepares, commits;
+            typename Timing::Quorums reached;
         };
         std::map<Hash, Votes> votes;
         std::map<Node, OriginState> origins;
@@ -191,6 +196,8 @@ template <typename Node, typename Hash> class ShabdizConsensus
     void
     emit(Message m, std::optional<Node> to = {})
     {
+        if (timing)
+            timing->sent(m.view, m.kind);
         m.epoch = mEpoch;
         if (!to || *to == mSelf)
             mInbox.emplace_back(mSelf, m);
@@ -441,6 +448,8 @@ template <typename Node, typename Hash> class ShabdizConsensus
         if (v <= mView)
             return;
         mView = v;
+        if (timing)
+            timing->enter(v, leader(v));
         mOpen = v - 1;
         mMissing.clear(); // rederive outstanding fetches from retained roots
         mReportsDirty = true;
@@ -634,10 +643,16 @@ template <typename Node, typename Hash> class ShabdizConsensus
         case Kind::Commit:
             if (m.value.view != m.view)
                 return;
-            if (m.kind == Kind::Prepare)
-                s.votes[m.value.hash].prepares.insert(sender);
-            else
-                s.votes[m.value.hash].commits.insert(sender);
+            {
+                auto& votes = s.votes[m.value.hash];
+                auto& senders = m.kind == Kind::Prepare ? votes.prepares : votes.commits;
+                bool added = senders.insert(sender).second;
+                if (timing && added && senders.size() == mQuorum)
+                {
+                    auto& stamp = m.kind == Kind::Prepare ? votes.reached.prepare : votes.reached.commit;
+                    stamp = Clock::now();
+                }
+            }
             break;
         case Kind::Collect:
             if (!(sender == leader(m.view)) || m.view != mView || s.sendSent)
@@ -839,6 +854,21 @@ template <typename Node, typename Hash> class ShabdizConsensus
         }
         return changed;
     }
+    // A catch-up decision may have no local quorum for this exact block.
+    typename Timing::Votes voteSnapshot(View v, Hash const& hash) const
+    {
+        auto state = mViews.find(v);
+        if (state != mViews.end())
+        {
+            auto vote = state->second.votes.find(hash);
+            if (vote != state->second.votes.end())
+                return {vote->second.reached,
+                        static_cast<int64_t>(vote->second.prepares.size()),
+                        static_cast<int64_t>(vote->second.commits.size())};
+        }
+        return {};
+    }
+
     bool
     commitChain(Pair const& target)
     {
@@ -861,6 +891,8 @@ template <typename Node, typename Hash> class ShabdizConsensus
         }
         for (auto it = chain.rbegin(); it != chain.rend(); ++it)
         {
+            if (timing)
+                timing->decide(it->view, voteSnapshot(it->view, it->hash));
             mExecuted.push_back(*it);
             mCommitted = {it->view, it->hash};
             if (isLeaderPoolBlock(it->data))
@@ -1240,6 +1272,14 @@ template <typename Node, typename Hash> class ShabdizConsensus
     view() const
     {
         return mView;
+    }
+    // Snapshot the current local vote target only when logging a delay.
+    typename Timing::Votes voteProgress(View v) const
+    {
+        auto state = mViews.find(v);
+        if (state != mViews.end() && state->second.prepareSent)
+            return voteSnapshot(v, *state->second.prepareSent);
+        return {};
     }
     View
     oldestOpenView() const

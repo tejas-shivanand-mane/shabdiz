@@ -88,7 +88,11 @@ class Shabdiz final : public Protocol
     Replica& node;
     std::map<std::string, Block> blocks;
     std::deque<std::string> committed;
+    using Timing = Engine::Timing;
+    using Time = Timing::Time;
+    Timing timing;
     Engine engine;
+    Time lastDecision{};
     uint64_t generation = 0;
     Clock::time_point deadline{}, retry{}, started = Clock::now(), nextSample{};
     uint64_t firstForced = 0;
@@ -130,14 +134,83 @@ class Shabdiz final : public Protocol
         std::cerr << out.str();
     }
 
-    std::optional<std::string> nextBatch(std::string const& parent) const
+    // Record the existing lookup only. Never probe input twice: selecting a
+    // batch also updates the ingress notification threshold.
+    std::optional<std::string> nextBatch(std::string const& parent)
     {
+        uint64_t seq = 1;
+        std::optional<std::string> data;
         if (parent == genesis)
-            return node.input(1);
-        auto it = blocks.find(parent);
-        if (it == blocks.end())
-            return {};
-        return node.input(node.sequence(it->second.data) + 1, it->second.data);
+            data = node.input(1);
+        else
+        {
+            auto it = blocks.find(parent);
+            if (it == blocks.end())
+            {
+                timing.input(engine.view(), "missing_parent");
+                return {};
+            }
+            seq = node.sequence(it->second.data) + 1;
+            data = node.input(seq, it->second.data);
+        }
+        char const* miss = nullptr;
+        if (!data)
+            miss = seq <= node.executed || seq - node.executed > node.config.inputWindowBatches
+                       ? "window" : "batch";
+        timing.input(engine.view(), miss);
+        return data;
+    }
+
+    void diagnostic(char const* event, Timing::View const& v, Time now,
+                    int64_t gap = -1, int64_t apply = -1)
+    {
+        auto queues = node.network.peerQueues();
+        auto votes = v.decided == Time{} ? engine.voteProgress(v.id) : v.votes;
+        auto prev = timing.find(v.id - 1);
+        auto ms = Timing::ms;
+        auto inputEnd = v.inputReady == Time{} ? now : v.inputReady;
+        auto inputMs = !v.misses && v.inputReady != Time{} ? 0 : ms(v.firstMiss, inputEnd);
+        std::ostringstream out;
+        out << "[SHABDIZ_DELAY] unix_ms=" << unixMs() << " replica=" << node.self
+            << " event=" << event << " view=" << v.id << " leader=" << v.leader
+            << " executed=" << node.executed << " current_view=" << engine.view()
+            << " prepared_view=" << engine.prepared().view
+            << " committed_view=" << engine.committed().view
+            << " age_ms=" << ms(v.entered, now) << " commit_gap_ms=" << gap
+            << " prev_prepare_ms=" << (prev ? ms(prev->voted, prev->prepared) : -1)
+            << " prev_commit_ms=" << (prev ? ms(prev->prepared, prev->decided) : -1)
+            << " entry_lag_ms=" << (prev ? ms(prev->prepared, v.entered) : -1)
+            << " prev_vote_to_proposal_ms=" << (prev ? ms(prev->voted, v.proposed) : -1)
+            << " proposal_ms=" << ms(v.entered, v.proposed)
+            << " vote_ms=" << ms(v.entered, v.voted)
+            << " input_ms=" << inputMs
+            << " input_misses=" << v.misses << " last_miss=" << v.lastMiss
+            << " prepare_quorum_ms=" << ms(v.voted, votes.reached.prepare)
+            << " commit_quorum_ms=" << ms(v.prepared, votes.reached.commit)
+            << " prepare_ms=" << ms(v.voted, v.prepared)
+            << " commit_ms=" << ms(v.prepared, v.decided)
+            << " apply_ms=" << apply << " prepares=" << votes.prepares << " commits=" << votes.commits
+            << " quorum=" << engine.quorum()
+            << " path=" << (v.proposed == Time{} ? "unknown" : v.slowPath ? "slow" : "fast")
+            << " entered_by=" << v.enterTrigger << " proposed_by=" << v.proposalTrigger
+            << " voted_by=" << v.voteTrigger << " prepared_by=" << v.prepareTrigger
+            << " decided_by=" << v.decisionTrigger
+            << " queued_frames=" << queues.frames << " queued_bytes=" << queues.bytes
+            << " max_peer=" << queues.maxPeer << " max_peer_bytes=" << queues.maxBytes
+            << '\n';
+        std::cerr << out.str();
+    }
+
+    // Use the existing tick, with at most one in-progress snapshot per view.
+    void sampleDelay(Time now, uint64_t id)
+    {
+        auto v = timing.find(id);
+        if (v && !v->sampled && v->decided == Time{} &&
+            (node.executed || v->voted != Time{}) && Timing::slow(v->entered, now))
+        {
+            v->sampled = true;
+            diagnostic("waiting", *v, now);
+        }
     }
 
     void flush()
@@ -163,10 +236,26 @@ class Shabdiz final : public Protocol
                 node.network.broadcast(bytes);
             else if (*out.to != node.self)
                 node.network.send(*out.to, bytes);
+            if (msg.kind == Kind::FastProposal || msg.kind == Kind::SlowProposal)
+            {
+                auto v = timing.find(msg.view);
+                auto prev = timing.find(msg.view - 1);
+                if (v && (Timing::slow(v->entered, v->proposed) ||
+                          (prev && Timing::slow(prev->voted, v->proposed))))
+                    diagnostic("proposal", *v, v->proposed);
+            }
         }
         for (auto const& block : engine.takeExecuted())
         {
+            auto before = Clock::now();
             node.commit(block.data);
+            auto after = Clock::now();
+            auto v = timing.find(block.view);
+            if (v && (Timing::slow(v->entered, v->decided) ||
+                      Timing::slow(lastDecision, v->decided) || Timing::slow(before, after)))
+                diagnostic("commit", *v, v->decided, Timing::ms(lastDecision, v->decided),
+                           Timing::ms(before, after));
+            lastDecision = v ? v->decided : Time{};
             committed.push_back(block.hash);
             if (committed.size() > 100)
             {
@@ -209,7 +298,10 @@ class Shabdiz final : public Protocol
                          return false;
                      return parent.view ? node.follows(child.data, parent.data)
                                         : node.sequence(child.data) == 1;
-                 }) {}
+                 })
+    {
+        engine.observe(timing);
+    }
 
     void start() override
     {
@@ -225,18 +317,32 @@ class Shabdiz final : public Protocol
 
     void inputAvailable() override
     {
+        timing.trigger = "input";
         engine.workAvailable();
         flush();
     }
 
     void receive(unsigned from, Reader& frame) override
     {
-        engine.receive(from, decode(frame, node.config.count()));
+        auto msg = decode(frame, node.config.count());
+        switch (msg.kind)
+        {
+        case Kind::FastProposal:
+        case Kind::SlowProposal: timing.trigger = "proposal"; break;
+        case Kind::Prepare: timing.trigger = "prepare"; break;
+        case Kind::Commit: timing.trigger = "commit"; break;
+        case Kind::Committed: timing.trigger = "committed"; break;
+        case Kind::BlockData: timing.trigger = "block_data"; break;
+        case Kind::Wish: timing.trigger = "wish"; break;
+        default: timing.trigger = "other_message"; break;
+        }
+        engine.receive(from, msg);
         flush();
     }
 
     void unavailable(std::set<unsigned> const& missing) override
     {
+        timing.trigger = "disconnect";
         engine.suspectLeaders(missing);
         flush();
     }
@@ -246,6 +352,9 @@ class Shabdiz final : public Protocol
         auto now = Clock::now();
         if (node.config.collectRounds || node.config.memory != "none")
             sample(now);
+        sampleDelay(now, engine.view());
+        if (engine.view())
+            sampleDelay(now, engine.view() - 1);
         bool expired = now >= deadline;
         if (!expired && now < retry)
             return;
@@ -253,12 +362,17 @@ class Shabdiz final : public Protocol
         {
             // The synchronizer runs independently of proposal input.
             deadline = Clock::time_point::max();
+            timing.trigger = "timeout";
             engine.timeout();
         }
         if (now >= retry)
         {
             if (!expired)
+            {
+                timing.trigger = "resend_wish";
                 engine.resendWish();
+            }
+            timing.trigger = "retry";
             engine.retransmit();
             retry = now + std::chrono::seconds(1);
         }

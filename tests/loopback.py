@@ -37,6 +37,13 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
         "--catch-up", catch_up, *failures,
     ], capture_output=True, text=True, timeout=30)
     assert completed.returncode == 0, completed.stderr
+    if protocol != "shabdiz":
+        assert "[SHABDIZ_DELAY]" not in completed.stderr
+    elif delay_us >= 30000:
+        logs = [line for line in completed.stderr.splitlines() if "[SHABDIZ_DELAY]" in line]
+        for event in ("waiting", "proposal", "commit"):
+            assert any(f"event={event} " in line and "leader=" in line and "queued_bytes=" in line
+                       and "decided_by=" in line for line in logs), completed.stderr
     if crashes:
         # ACKs must resume after the last crash. A pre-crash aggregate is insufficient.
         samples = re.findall(r"CLIENT_SEC\] sec=(\d+) requests=(\d+)", completed.stderr)
@@ -113,6 +120,7 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "test.conf"
     run(path, 4, "shabdiz", "on", 400)
+    run(path, 4, "shabdiz", "on", 100, delay_us=30000)
     run(path, 4, "shabdiz", "off", 400)
     run(path, 7, "shabdiz", "on", 100)
     run(path, 4, "forget_it", "off", 400)

@@ -59,7 +59,7 @@ struct Fixture
     Fixture(int self = 3, bool fastPathOnly = false,
             Engine::MemoryExperiment mode = Engine::MemoryExperiment::None,
             bool preparedPipeline = true, bool catchUp = true,
-            Engine::ValidateChild validateChild = {})
+            Engine::ValidateChild validateChild = {}, Engine::Timing* timing = nullptr)
         : e(
               self, {0, 1, 2, 3}, "g",
               [&](auto const& h) -> std::optional<Block> {
@@ -75,6 +75,8 @@ struct Fixture
     {
         if (mode != Engine::MemoryExperiment::None)
             e.setMemoryExperiment(mode, 3, 5, 2);
+        if (timing)
+            e.observe(*timing);
         e.start();
         e.takeOutgoing();
     }
@@ -108,11 +110,47 @@ struct Fixture
 };
 
 void
+delayTrace()
+{
+    using namespace std::chrono_literals;
+    using Timing = Engine::Timing;
+    Timing trace;
+    Fixture f(0, false, Engine::MemoryExperiment::None, true, true, {}, &trace);
+    auto v = trace.find(1);
+    assert(v && v->leader == 0 && !trace.find(0));
+    assert(!Timing::slow(v->entered, v->entered + 50ms));
+    assert(Timing::slow(v->entered, v->entered + 51ms));
+    assert(Timing::ms(v->entered, v->proposed) == -1);
+    f.work = "work";
+    trace.trigger = "retry";
+    f.e.retransmit();
+    assert(count(f.e.takeOutgoing(), Kind::FastProposal) == 1);
+    assert(std::string(v->proposalTrigger) == "retry" && v->voted >= v->proposed);
+    auto b = makeBlock(1);
+    trace.trigger = "prepare";
+    f.vote(Kind::Prepare, b, {1, 1});
+    auto pending = f.e.voteProgress(1);
+    assert(pending.prepares == 2 && pending.reached.prepare == Timing::Time{});
+    f.vote(Kind::Prepare, b, {2});
+    assert(f.e.view() == 2 && trace.find(2)->leader == 1);
+    assert(v->prepared >= f.e.voteProgress(1).reached.prepare);
+    trace.trigger = "commit";
+    f.vote(Kind::Commit, b, {1, 1, 2});
+    assert(f.e.takeExecuted().size() == 1);
+    assert(v->votes.prepares == 3 && v->votes.commits == 3);
+    assert(v->votes.reached.prepare >= v->voted && v->votes.reached.commit >= v->prepared);
+    assert(v->decided >= v->votes.reached.commit && std::string(v->decisionTrigger) == "commit");
+    trace.enter(1 + trace.history.size(), 0);
+    assert(!trace.find(1));
+}
+
+void
 optionalCatchUp()
 {
     for (bool enabled : {false, true})
     {
-        Fixture f(3, false, Engine::MemoryExperiment::None, true, enabled);
+        Engine::Timing trace;
+        Fixture f(3, false, Engine::MemoryExperiment::None, true, enabled, {}, &trace);
         auto b = makeBlock(1);
         for (int sender : {0, 1})
             f.e.receive(sender, msg(Kind::Committed, 0, {1, b.hash}));
@@ -132,6 +170,9 @@ optionalCatchUp()
         response.block = b;
         f.e.receive(1, response);
         assert(f.e.committed().hash == b.hash);
+        auto v = trace.find(1);
+        assert(v && v->decided != Engine::Timing::Time{});
+        assert((v->votes.reached.commit == Engine::Timing::Time{}) == enabled);
         assert(count(f.e.takeOutgoing(), Kind::Committed) == unsigned(enabled));
         f.e.retransmit();
         out = f.e.takeOutgoing();
@@ -929,6 +970,7 @@ main()
     assert(consensus::shabdizViewTimeout(UINT64_MAX) > stalled);
     leaderEligibility();
     permanentExclusion();
+    delayTrace();
     optionalCatchUp();
     fixedQuorumAfterDisconnect();
     distinctVotesPerBlock();

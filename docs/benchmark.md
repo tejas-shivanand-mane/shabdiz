@@ -770,6 +770,45 @@ block's separate count. Correct replicas still vote at most once per
 phase. The application verifies the batch sequence and each sender’s write
 position against the parent, including during chain recovery.
 
+### Diagnosing delayed Shabdiz views
+
+Shabdiz writes `[SHABDIZ_DELAY]` lines to the existing replica logs. From a
+GCP trial's repeat directory, collect them with
+
+```bash
+grep -hF '[SHABDIZ_DELAY]' [0-9]*.log > shabdiz-delays.txt
+```
+
+Group records by `view` and `leader`, then compare replicas. Use `unix_ms`
+and `client_start_ms` from `client.json` to locate the measurement interval.
+Startup, idle time and draining can also produce long waits. Durations use
+each replica's monotonic clock, rounded down to milliseconds. A value of
+`-1` means pending or unavailable. The trace retains eight recent views,
+so older blocks applied during catch-up may have no timing record.
+
+- `event=waiting` samples an undecided view once on the existing timer
+  after 50 ms, once voting or execution has begun.
+- `event=proposal` records a leader taking over 50 ms from view entry or
+  the previous view's local Prepare vote to proposal. `input_ms` spans
+  the first unsuccessful input lookup to success or the snapshot. An
+  immediate success takes zero wait. `last_miss=batch` means no batch was
+  returned within the input window. It can include unavailable parent data.
+- `event=commit` records over 50 ms from view entry to decision, between
+  decisions (`commit_gap_ms`), or in local application (`apply_ms`).
+  `vote_ms` runs from view entry to sending Prepare, `prepare_ms` from
+  sending Prepare to sending Commit, and `commit_ms` from sending Commit
+  to decision. The `prev_` fields refer to the preceding view number,
+  which may differ from the parent after a view change.
+- `prepare_quorum_ms` and `commit_quorum_ms` measure from the local vote
+  to the matching distinct-sender quorum, with zero for an earlier quorum.
+  Progress can occur without both local quorums, including via catch-up.
+  The `*_by` fields identify the local callback that advanced each phase.
+  For example, `proposed_by=retry` means the periodic retry produced the
+  proposal. It does not establish why progress stalled.
+- `queued_frames` and `queued_bytes` include pending replica writes and
+  writes in progress at logging time, including any just-broadcast frames.
+  `max_peer` identifies the largest queue by bytes, or zero if empty.
+
 ## Run on GCP
 
 In [RunGCP.ipynb](../RunGCP.ipynb), check `CLOUD` and `EXECUTE` in the
