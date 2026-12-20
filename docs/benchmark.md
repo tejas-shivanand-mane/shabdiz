@@ -772,13 +772,14 @@ position against the parent, including during chain recovery.
 
 ## Run on GCP
 
-[RunGCP.ipynb](../RunGCP.ipynb) previews each study by default. Review
-`CLOUD` in the selected cell and set `EXECUTE=True` to create billable
-resources. The defaults use research-488322, the tsm-sc-family image,
-tejas, default network, e2-standard-2 VMs and 20 GB balanced disks.
+In [RunGCP.ipynb](../RunGCP.ipynb), check `CLOUD` and `EXECUTE` in the
+selected cell. Use `EXECUTE=False` for an offline preview.
+`EXECUTE=True` creates billable resources. The defaults use research-488322,
+the tsm-sc-family image, tejas, default network,
+e2-standard-2 replica VMs, e2-standard-8 client VMs and 20 GB balanced disks.
 The controller uses up to 48 workers for provisioning, staging and cleanup.
-The largest default placement needs 49 replicas plus one client. Check CPU
-and disk quota, SSH access and image availability first.
+With 49 replicas and four clients, the fleet requests 130 vCPUs.
+Check CPU and disk quota, SSH access and image availability first.
 
 The controller needs gcloud authentication, a synchronized clock, Git
 and OpenSSL. Internal connections need TCP 9100 for replica/control,
@@ -903,10 +904,11 @@ but the latter doubles the number of client processes and connections.
 
 1. Each worker generates one operation at a time. The client enqueues the
    same length-prefixed `requestId|transaction` frame for all replicas.
-   Two [I/O threads](../src/client/Delivery.h) send asynchronously to
-   disjoint sets of replicas. Each `send()` carries bytes from a single
-   request, even when multiple requests are queued. Each socket advances
-   in order, resuming partial writes at the first unsent byte.
+   Each client process uses four [I/O threads](../src/client/Delivery.h)
+   to send asynchronously to disjoint sets of replicas. Each `send()` carries
+   bytes from a single request, even when multiple requests are queued.
+   Each socket advances in order, resuming partial writes at the first
+   unsent byte.
    The shared queue holds at most 256 frames or one client window,
    whichever is smaller. Queued requests already occupy window slots.
    With `k` workers across the fleet, worker `i` numbers writes

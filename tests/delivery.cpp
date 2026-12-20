@@ -79,11 +79,11 @@ void distinctConfirmations()
 
 void stalledPeer()
 {
-    // 1 and 3 share a writer. Force partial sends to 1 and leave that
-    // socket unread until both other peers have received subsequent frames.
-    Link one, two, three;
+    // 1 and 5 share a writer. Force partial sends to 1 and leave that
+    // socket unread until all other peers have received subsequent frames.
+    Link one, two, three, four, five;
     client::Delivery delivery;
-    delivery.start({-1, one.fd[0], two.fd[0], three.fd[0]}, 3,
+    delivery.start({-1, one.fd[0], two.fd[0], three.fd[0], four.fd[0], five.fd[0]}, 3,
                    [](unsigned) { assert(false); });
     std::string large;
     for (unsigned i = 0; i < 12000; ++i)
@@ -91,17 +91,18 @@ void stalledPeer()
     assert(delivery.enqueue(large));
     assert(delivery.enqueue("write1"));
     assert(delivery.enqueue("write2"));
-    two.expect(large + "write1write2");
-    three.expect(large + "write1write2");
+    for (auto peer : {&two, &three, &four, &five})
+        peer->expect(large + "write1write2");
 
     auto next = std::async(std::launch::async, [&] { return delivery.enqueue("write3"); });
     assert(next.wait_for(25ms) == std::future_status::timeout);
     one.expect(large + "write1write2");
     assert(next.get());
     assert(delivery.drain());
-    one.expect("write3");
-    two.expect("write3");
-    three.expect("write3");
+    for (auto peer : {&one, &two, &three, &four, &five})
+        peer->expect("write3");
+    delivery.join();
+    assert(delivery.stats().frames == 5 * 4);
 }
 
 void individualSends()

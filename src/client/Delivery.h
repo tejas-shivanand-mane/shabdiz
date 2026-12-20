@@ -18,7 +18,7 @@
 namespace client
 {
 // One ordered stream per replica. Store the encoded frames once, with an
-// independent FIFO cursor per socket. A slot can be reused only after both
+// independent FIFO cursor per socket. A slot can be reused only after all
 // writers have advanced past it on every surviving socket they own.
 class Delivery
 {
@@ -38,7 +38,7 @@ class Delivery
         size_t offset = 0;
         Clock::time_point blocked{};
     };
-    static constexpr unsigned lanes = 2;
+    static constexpr unsigned lanes = 4;
     std::array<std::thread, lanes> writers;
     std::array<Stats, lanes> completed{};
     uint64_t queueWaits = 0;
@@ -148,7 +148,7 @@ class Delivery
     }
 
   public:
-    // Read only after joining both writers and all producers.
+    // Read only after joining all writers and producers.
     Stats stats() const
     {
         Stats total;
@@ -167,7 +167,7 @@ class Delivery
                std::chrono::milliseconds sendTimeout = std::chrono::seconds(6))
     {
         // Bound memory even for very large client windows. No fill target:
-        // both writers are eligible to send as soon as one frame arrives.
+        // all writers are eligible to send as soon as one frame arrives.
         ring.resize(std::min(window, 256u));
         timeout = sendTimeout;
         lost = std::move(onFailure);
