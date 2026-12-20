@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <numeric>
 #include <thread>
@@ -337,6 +338,7 @@ runWorkload(Config const& config, std::set<unsigned> const& ready, unsigned inde
     if (startMs && actualStart > startMs + 1000)
         throw std::runtime_error("Missed scheduled start by over one second");
     fprintf(stderr, "[CLIENT_START] index=%u unix_ms=%llu\n", index, (unsigned long long)actualStart);
+    auto cpuStart = std::clock();
     shared.startTime = std::chrono::steady_clock::now();
     auto start = shared.startTime + std::chrono::seconds(config.warmup);
     shared.stats.measureFrom = start;
@@ -397,6 +399,14 @@ runWorkload(Config const& config, std::set<unsigned> const& ready, unsigned inde
     for (auto& t : threads)
         t.join();
     shared.delivery.join();
+    auto io = shared.delivery.stats();
+    auto cpuSeconds = double(std::clock() - cpuStart) / CLOCKS_PER_SEC;
+    auto wallSeconds = std::chrono::duration<double>(Clock::now() - shared.startTime).count();
+    fprintf(stderr, "[CLIENT_DELIVERY] index=%u frames=%llu send_calls=%llu "
+            "would_block=%llu queue_waits=%llu cpu_seconds=%.3f wall_seconds=%.3f\n", index,
+            (unsigned long long)io.frames, (unsigned long long)io.calls,
+            (unsigned long long)io.wouldBlock, (unsigned long long)io.queueWaits,
+            cpuSeconds, wallSeconds);
     // End requests on every stream. Allow late replies to drain without
     // extending the measurement or waiting for all replicas to commit.
     for (int fd : shared.sockets)

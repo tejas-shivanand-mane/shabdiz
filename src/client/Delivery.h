@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -22,6 +23,13 @@ namespace client
 // writers have advanced past it on every surviving socket they own.
 class Delivery
 {
+  public:
+    struct Stats
+    {
+        uint64_t calls = 0, frames = 0, wouldBlock = 0, queueWaits = 0;
+    };
+
+  private:
     using Clock = std::chrono::steady_clock;
     struct Cursor
     {
@@ -32,7 +40,10 @@ class Delivery
         Clock::time_point blocked{};
     };
     static constexpr unsigned lanes = 2;
+    static constexpr unsigned maxFrames = 32;
     std::array<std::thread, lanes> writers;
+    std::array<Stats, lanes> completed{};
+    uint64_t queueWaits = 0;
     std::array<uint64_t, lanes> consumed{};
     std::vector<std::string> ring;
     uint64_t published = 0;
@@ -45,17 +56,31 @@ class Delivery
 
     uint64_t oldest() const { return *std::min_element(consumed.begin(), consumed.end()); }
 
-    // A partial send resumes at exactly the unsent byte.
-    bool advance(Cursor& peer, std::string const& data)
+    // Gather only frames already published. A single request goes out
+    // immediately, and TCP framing is unchanged even across ring wrap.
+    bool advance(Cursor& peer, uint64_t end, Stats& stats)
     {
+        iovec parts[maxFrames];
+        auto count = end - peer.next;
+        for (uint64_t i = 0; i < count; ++i)
+        {
+            auto& frame = ring[(peer.next + i) % ring.size()];
+            parts[i] = {frame.data(), frame.size()};
+        }
+        parts[0].iov_base = static_cast<char*>(parts[0].iov_base) + peer.offset;
+        parts[0].iov_len -= peer.offset;
+        msghdr msg{};
+        msg.msg_iov = parts;
+        msg.msg_iovlen = count;
         ssize_t n;
         do
         {
-            n = send(peer.fd, data.data() + peer.offset, data.size() - peer.offset,
-                     MSG_NOSIGNAL | MSG_DONTWAIT);
+            ++stats.calls;
+            n = sendmsg(peer.fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
         } while (n < 0 && errno == EINTR);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
         {
+            ++stats.wouldBlock;
             auto now = Clock::now();
             if (peer.blocked == Clock::time_point{})
                 peer.blocked = now;
@@ -69,10 +94,18 @@ class Delivery
             return false;
         }
         peer.blocked = {};
-        peer.offset += n;
-        if (peer.offset == data.size())
+        // A short write can end inside any frame in this group.
+        size_t bytes = n;
+        for (uint64_t i = 0; i < count; ++i)
         {
+            if (bytes < parts[i].iov_len)
+            {
+                peer.offset += bytes;
+                break;
+            }
+            bytes -= parts[i].iov_len;
             ++peer.next;
+            ++stats.frames;
             peer.offset = 0;
         }
         return true;
@@ -80,6 +113,7 @@ class Delivery
 
     void run(unsigned lane, std::vector<Cursor> peers)
     {
+        Stats stats;
         std::vector<pollfd> blocked;
         std::unique_lock lock(mutex);
         while (!stopped)
@@ -98,21 +132,21 @@ class Delivery
             lock.unlock();
             blocked.clear();
             auto first = end;
-            // Visit every ready socket for this frame before starting the
-            // next. A stalled socket keeps its own cursor for the next pass.
-            for (auto seq = begin; seq < end; ++seq)
+            // Give each ready socket the same bounded group before
+            // moving on. A blocked peer retries from its own cursor.
+            for (auto seq = begin; seq < end; seq += maxFrames)
             {
-                auto const& frame = ring[seq % ring.size()];
+                auto limit = std::min(seq + maxFrames, end);
                 for (auto& p : peers)
                 {
-                    if (p.fd < 0 || p.next != seq)
+                    if (p.fd < 0 || p.next < seq || p.next >= limit)
                         continue;
-                    while (p.next == seq && advance(p, frame))
+                    while (p.next < limit && advance(p, limit, stats))
                     {
                     }
-                    if (p.fd >= 0 && p.next == seq)
+                    if (p.fd >= 0 && p.next < limit)
                     {
-                        first = std::min(first, seq);
+                        first = std::min(first, p.next);
                         blocked.push_back({p.fd, POLLOUT, 0});
                     }
                 }
@@ -131,9 +165,24 @@ class Delivery
                 lock.lock();
             }
         }
+        completed[lane] = stats;
     }
 
   public:
+    // Read only after joining both writers and all producers.
+    Stats stats() const
+    {
+        Stats total;
+        total.queueWaits = queueWaits;
+        for (auto const& lane : completed)
+        {
+            total.calls += lane.calls;
+            total.frames += lane.frames;
+            total.wouldBlock += lane.wouldBlock;
+        }
+        return total;
+    }
+
     void start(std::vector<int> const& sockets, unsigned window,
                std::function<void(unsigned)> onFailure,
                std::chrono::milliseconds sendTimeout = std::chrono::seconds(6))
@@ -155,6 +204,8 @@ class Delivery
     bool enqueue(std::string bytes)
     {
         std::unique_lock lock(mutex);
+        if (!stopped && published - oldest() == ring.size())
+            ++queueWaits;
         space.wait(lock, [&] { return stopped || published - oldest() < ring.size(); });
         if (stopped)
             return false;

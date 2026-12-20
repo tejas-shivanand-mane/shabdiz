@@ -904,7 +904,10 @@ but the latter doubles the number of client processes and connections.
 1. Each worker generates one operation at a time. The client enqueues the
    same length-prefixed `requestId|transaction` frame for all replicas.
    Two [I/O threads](../src/client/Delivery.h) send asynchronously to
-   disjoint sets of replicas. Each socket advances in order, resuming
+   disjoint sets of replicas. A single `sendmsg` can write up to 32 already
+   queued frames to one socket. The writer never waits to fill a group.
+   Each request retains its own length, ID, latency clock and confirmation
+   threshold. Each socket advances in order, resuming
    partial writes at the first unsent byte. The shared queue holds at
    most 256 frames or one client window, whichever is smaller. Queued
    requests already occupy window slots. With `k` workers across the
@@ -929,6 +932,16 @@ but the latter doubles the number of client processes and connections.
    connection identifies the replica. Duplicate and late replies are
    ignored. A crash leaves the threshold unchanged. At 16 replicas the
    client needs 6 replies, including when replica 1 is down.
+
+Each client logs one `[CLIENT_DELIVERY]` line at shutdown. These counters
+cover warmup through drain. Divide `frames` (complete frame copies sent
+across all sockets) by `send_calls` (including retries) to check how much
+work each call did. `would_block` counts socket backpressure events and
+`queue_waits` counts enqueue attempts that found the shared queue full.
+Divide `cpu_seconds` by `wall_seconds` to estimate CPU cores used by that
+client process. Compare these values across clients alongside the measured
+throughput and latency. Keep results from different transport revisions
+separate when comparing protocols.
 
 Synthetic reads bypass consensus and value lookup. Each replica replies
 on receipt and the client uses the same confirmation threshold. These
