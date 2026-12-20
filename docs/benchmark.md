@@ -860,7 +860,10 @@ Set `CLOUD["repo_dir"]` to the absolute path of the Shabdiz Git checkout
 on your image, by default `/home/tejas/shabdiz`. The SSH user needs write
 access. Use the `main` branch and leave `build/gcp/` absent or empty on the
 image. For a preinstalled toolchain including Git, set `install_deps=False`.
-The default installation assumes apt and passwordless sudo.
+The default installation assumes apt and passwordless sudo. If another
+process holds a package lock, the VM retries the blocked apt step every
+five seconds, with up to five minutes of waiting across update and install.
+Other errors stop provisioning immediately.
 
 The controller saves `main.bundle`, `source.tar.gz`, the revision and the
 source hash before provisioning. Each VM checks clock synchronization,

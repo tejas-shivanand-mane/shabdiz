@@ -121,8 +121,33 @@ umask 077
 mkdir -p build/gcp
 test -z "$(ls -A build/gcp)" || {{ echo "Expected an empty build/gcp" >&2; exit 1; }}
 chmod 700 build/gcp"""
-        packages = ("sudo -n apt-get update && sudo -n env DEBIAN_FRONTEND=noninteractive "
-                    "apt-get install -y git g++ make libasio-dev libssl-dev python3 || exit 1") if self.install else ""
+        # A boot-time package job can own either the lists lock or a dpkg lock.
+        # Retry only contention, with one shared wait budget per VM.
+        packages = r"""apt_waits=60
+apt_with_lock_retry() {
+    while true; do
+        if output=$(sudo -n env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "$@" 2>&1); then
+            printf '%s\n' "$output"
+            return 0
+        else
+            status=$?
+        fi
+        printf '%s\n' "$output" >&2
+        case "$output" in
+            *"Could not get lock "*"held by process"*|*"Could not get lock "*"Resource temporarily unavailable"*) ;;
+            *) return "$status" ;;
+        esac
+        if [ "$apt_waits" -eq 0 ]; then
+            echo "Package lock still busy after 300 seconds of waiting" >&2
+            return "$status"
+        fi
+        apt_waits=$((apt_waits - 1))
+        echo "Package lock busy. Retrying apt-get $1 in 5 seconds." >&2
+        sleep 5
+    done
+}
+apt_with_lock_retry update
+apt_with_lock_retry install -y git g++ make libasio-dev libssl-dev python3""" if self.install else ""
         build = f"""set -eu
 cd {self.repo_dir}
 {packages}

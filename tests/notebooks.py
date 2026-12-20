@@ -123,7 +123,52 @@ def check_gcp_source(state):
         os.chdir(original)
 
 
+def check_apt_locks(fleet_class):
+    # Exercise the actual remote shell fragment without sudo, delays or GCE.
+    with tempfile.TemporaryDirectory() as tmp, patch("shutil.which", return_value="gcloud"):
+        fleet = fleet_class(Path(tmp), project="mock", repo_dir=tmp)
+        fleet.revision = "a" * 40
+        script = fleet.checkout_commands()[1].split('test "$(git branch', 1)[0]
+        fleet.install = False
+        assert "apt-get" not in fleet.checkout_commands()[1]
+        stub = """
+sleep() { test "$1" = 5 && echo wait; }
+sudo() {
+    case "$*" in
+        *"apt-get update") step=update ;;
+        *"apt-get install -y git g++ make libasio-dev libssl-dev python3") step=install ;;
+        *) return 99 ;;
+    esac
+    echo "$step"
+    case "$mode" in
+        denied) echo "E: Could not open lock file (13: Permission denied)" >&2; return 100 ;;
+        busy) echo "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 1311 (apt-get)" >&2; return 100 ;;
+    esac
+    if [ ! -f "$step" ]; then
+        touch "$step"
+        if [ "$step" = update ]; then
+            echo "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 1311 (apt-get)" >&2
+            echo "E: Unable to lock directory /var/lib/apt/lists/" >&2
+        else
+            echo "E: Could not get lock /var/lib/dpkg/lock-frontend - open (11: Resource temporarily unavailable)" >&2
+        fi
+        return 100
+    fi
+}
+"""
+        for mode, code, waits in (("transient", 0, 2), ("denied", 100, 0), ("busy", 100, 60)):
+            run = subprocess.run(["sh", "-c", stub + f"mode={mode}\n" + script], cwd=tmp,
+                                 capture_output=True, text=True, timeout=10)
+            assert run.returncode == code, run.stderr
+            assert run.stdout.splitlines().count("wait") == waits
+            if code:
+                assert "install" not in run.stderr
+            else:
+                assert run.stdout.splitlines() == ["wait", "update", "wait", "install"]
+
+
 def check_gcp_commands(fleet_class):
+    check_apt_locks(fleet_class)
     # Exercise the actual gcloud argument lists, including the command that failed on GCE.
     def reply(value=None):
         return subprocess.CompletedProcess([], 0, json.dumps(value))
