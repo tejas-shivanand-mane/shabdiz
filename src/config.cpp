@@ -81,7 +81,8 @@ Config::load(std::string const& path)
         }
         else if (key == "protocol")
             row >> config.protocol;
-        else if (key == "iths_rotate" || key == "pipeline" || key == "catch_up" || key == "skip_failed_leaders")
+        else if (key == "iths_rotate" || key == "pipeline" || key == "catch_up" ||
+                 key == "skip_failed_leaders" || key == "shabdiz_diagnostics")
         {
             std::string mode;
             row >> mode;
@@ -89,6 +90,8 @@ Config::load(std::string const& path)
                 invalid();
             if (key == "iths_rotate")
                 config.rotateITHS = mode == "on";
+            else if (key == "shabdiz_diagnostics")
+                config.shabdizDiagnostics = mode == "on";
             else if (key == "skip_failed_leaders")
                 config.skipFailedLeaders = mode == "on";
             else
@@ -169,6 +172,8 @@ Config::load(std::string const& path)
         config.protocol != "simple_it_bracha")
         throw std::runtime_error("Choose shabdiz, iths, forget_it, tetrabft, simple_it, "
                                  "simple_it_bracha, pbft_fixed or pbft_rotating");
+    if (config.shabdizDiagnostics && config.protocol != "shabdiz")
+        throw std::runtime_error("shabdiz_diagnostics requires protocol shabdiz");
     if (config.count() < 4 || config.count() > 256 ||
         (config.protocol == "forget_it" && config.count() % 3 != 1))
         throw std::runtime_error("Use 4..256 replicas, with n=3f+1 for Forget-IT");

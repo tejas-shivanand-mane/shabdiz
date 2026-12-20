@@ -117,6 +117,8 @@ def main():
     parser.add_argument("--pbft-timeout-ms", type=int, help="PBFT initial view timeout (default 2000)")
     parser.add_argument("--pipeline", choices=["on", "off"])
     parser.add_argument("--catch-up", choices=["on", "off"])
+    parser.add_argument("--shabdiz-diagnostics", choices=["on", "off"],
+                        help="Trace Shabdiz delays and sample recovery during debugging (default off)")
     parser.add_argument("--in-flight", type=int)
     parser.add_argument("--input-window-batches", type=int, help="Active write batches per replica (default 8)")
     parser.add_argument("--crash", action="append", metavar="ID@SECOND", default=[],
@@ -127,6 +129,7 @@ def main():
     ids = replica_ids(args.config)
     overrides = {"protocol": args.protocol, "pipeline": args.pipeline,
                  "catch_up": args.catch_up, "in_flight": args.in_flight,
+                 "shabdiz_diagnostics": args.shabdiz_diagnostics,
                  "input_window_batches": args.input_window_batches,
                  "skip_failed_leaders": args.skip_failed_leaders, "delta_ms": args.delta_ms,
                  "pbft_timeout_ms": args.pbft_timeout_ms}

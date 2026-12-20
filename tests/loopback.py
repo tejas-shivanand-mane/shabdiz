@@ -11,7 +11,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=(), delay_us=0, skip=True):
+def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=(), delay_us=0,
+        skip=True, diagnostics=False):
     with socket.socket() as listener:
         listener.bind(("0.0.0.0", 0))
         port = listener.getsockname()[1]
@@ -20,11 +21,15 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
             client_port = client_listener.getsockname()[1]
     endpoints = [f"replica {i} 127.0.0.{i} {port} {client_port}" for i in range(1, replicas + 1)]
     duration = len(crashes) + 2 if crashes else 1
+    if delay_us >= 30000:
+        duration = max(duration, 2)  # Exercise the periodic recovery timer.
     failures = []
     for second, replica in enumerate(crashes, 1):
         failures.extend(["--crash", f"{replica}@{second}"])
     pbft = protocol.startswith("pbft")
     failures.extend(["--skip-failed-leaders", "on" if skip else "off"])
+    if diagnostics:
+        failures.extend(["--shabdiz-diagnostics", "on"])
     if not skip:
         failures.extend(["--delta-ms", "40"])
     if pbft and crashes and not skip:
@@ -37,19 +42,24 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
         "--catch-up", catch_up, *failures,
     ], capture_output=True, text=True, timeout=30)
     assert completed.returncode == 0, completed.stderr
-    if protocol != "shabdiz":
+    assert "[CLIENT_SEC]" in completed.stderr and "[CLIENT_DELIVERY]" in completed.stderr
+    recovery = [line for line in completed.stderr.splitlines() if "[SHABDIZ_RECOVERY]" in line]
+    if not diagnostics:
         assert "[SHABDIZ_DELAY]" not in completed.stderr
-        assert "[SHABDIZ_RECOVERY]" not in completed.stderr
+        assert all("event=final" in line for line in recovery)
+    if protocol != "shabdiz":
+        assert not recovery
     else:
-        totals = [dict(re.findall(r"(\w+)=(\w+)", line)) for line in completed.stderr.splitlines()
-                  if "[SHABDIZ_RECOVERY]" in line and "event=final" in line]
+        totals = [dict(re.findall(r"(\w+)=(\w+)", line)) for line in recovery if "event=final" in line]
         assert sorted(int(t["replica"]) for t in totals) == [
             i for i in range(1, replicas + 1) if i not in crashes], completed.stderr
         for t in totals:
+            assert int(t["diagnostics"]) == int(diagnostics)
             assert int(t["get_block_tx"]) >= int(t["retries"])
             assert int(t["block_data_rx"]) == sum(int(t[k]) for k in ("used", "ignored", "invalid"))
             assert int(t["invalid"]) == 0
-    if protocol == "shabdiz" and delay_us >= 30000:
+    if diagnostics:
+        assert any("event=sample" in line for line in recovery), completed.stderr
         logs = [line for line in completed.stderr.splitlines() if "[SHABDIZ_DELAY]" in line]
         for event in ("waiting", "proposal", "commit"):
             assert any(f"event={event} " in line and "leader=" in line and "queued_bytes=" in line
@@ -131,6 +141,7 @@ with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "test.conf"
     run(path, 4, "shabdiz", "on", 400)
     run(path, 4, "shabdiz", "on", 100, delay_us=30000)
+    run(path, 4, "shabdiz", "on", 100, delay_us=30000, diagnostics=True)
     run(path, 4, "shabdiz", "off", 400)
     run(path, 7, "shabdiz", "on", 100)
     run(path, 4, "forget_it", "off", 400)
@@ -154,6 +165,12 @@ with tempfile.TemporaryDirectory() as directory:
     for protocol in ("shabdiz", "forget_it", "tetrabft", "simple_it", "simple_it_bracha"):
         run(path, 4, protocol, "on", 400, "off", delay_us=5000)
     valid = path.read_text()
+    for protocol, flag in (("shabdiz", "invalid"), ("tetrabft", "on")):
+        path.write_text(valid.replace("protocol shabdiz", f"protocol {protocol}") +
+                        f"shabdiz_diagnostics {flag}\n")
+        rejected = subprocess.run([ROOT / "build/bench", path, "client"], text=True,
+                                  capture_output=True, timeout=3)
+        assert rejected.returncode != 0 and "shabdiz_diagnostics" in rejected.stderr
     for bad_seed in (-1, 2**32, "invalid"):
         path.write_text(valid + f"workload_seed {bad_seed}\n")
         rejected = subprocess.run([ROOT / "build/bench", path, "client"], text=True,

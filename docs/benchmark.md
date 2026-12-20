@@ -722,6 +722,7 @@ Connections fail at startup if the file contents differ.
 | `client_lead_seconds 0` | Scheduled lead time after readiness. Multiple generators require a positive value. |
 | `extra_client 10.0.0.9 12100` | Auxiliary generator listening address. Each generator gets an equal share of the worker threads. |
 | `pipeline on` | Shabdiz can propose on a prepared parent. With `off` the leader waits for local parent commit. Only Shabdiz uses this setting. |
+| `shabdiz_diagnostics off` | Enable delay traces and periodic recovery samples with `on` for Shabdiz debugging only. Defaults to `off` in both pipeline modes. |
 | `catch_up on` | Enable the paper’s Algorithm 2 for Shabdiz (default). Set `off` for Algorithm 1 alone. Independent of pipelining. |
 | `replica_delay_us 0` | Added one-way consensus delivery delay in whole microseconds, from 0 to 1,000,000. Omit for normal delivery. |
 | `batch_size 100` | Eligible writes per proposal. The serialized batch including its header must fit in 90,000 bytes. |
@@ -780,17 +781,26 @@ position against the parent, including during chain recovery.
 
 ### Recovery traffic
 
-Shabdiz logs cumulative `[SHABDIZ_RECOVERY]` counters per replica on the
-retry timer and at clean shutdown. In a GCP repeat directory, read the
-last totals with
+All protocols use the same client metrics during measurement. Standard
+local and GCP runs skip Shabdiz view timing, delay traces and periodic
+recovery logging. Dedicated memory and collection runs still record their
+experiment events.
+
+Each Shabdiz replica writes one cumulative `[SHABDIZ_RECOVERY]` summary
+at clean shutdown (`event=final`, `diagnostics=0` by default). Totals
+include warmup and drain. Killed replicas have no final summary.
+In a GCP repeat directory, read the totals with
 
 ```bash
 grep -hF '[SHABDIZ_RECOVERY]' [0-9]*.log | grep 'event=final'
 ```
 
-Use differences between `event=sample` records to locate bursts. Align
-`unix_ms` with the client clock, since final totals include warmup and drain.
-Killed replicas may only have samples.
+For a separate debugging run, set `shabdiz_diagnostics on` in the run
+configuration or use `python3 scripts/local.py --protocol shabdiz --shabdiz-diagnostics on`.
+This adds recovery samples on the retry timer and enables the delay traces
+below. Keep these runs (`diagnostics=1`) separate from performance comparisons.
+Use differences between `event=sample` records to locate bursts and align
+`unix_ms` with the client clock.
 
 | Fields | Meaning |
 |---|---|
@@ -803,8 +813,8 @@ Killed replicas may only have samples.
 
 ### Diagnosing delayed Shabdiz views
 
-Shabdiz writes `[SHABDIZ_DELAY]` lines to the existing replica logs. From a
-GCP trial's repeat directory, collect them with
+With diagnostics enabled, Shabdiz writes `[SHABDIZ_DELAY]` lines to the
+existing replica logs. From the repeat directory, collect them with
 
 ```bash
 grep -hF '[SHABDIZ_DELAY]' [0-9]*.log > shabdiz-delays.txt

@@ -15,6 +15,7 @@ struct Config
     std::string protocol;
     bool pipeline = true;
     bool catchUp = true;
+    bool shabdizDiagnostics = false;
     unsigned replicaDelayUs = 0;
     bool skipFailedLeaders = true;
     unsigned deltaMs = 1000;
