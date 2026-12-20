@@ -25,6 +25,14 @@ template <typename Node, typename Hash> class ShabdizConsensus
 {
   public:
     using View = uint64_t;
+    struct RecoveryStats
+    {
+        uint64_t requests = 0, retries = 0, suppressed = 0, cancelled = 0;
+        uint64_t buffered = 0, repliesUsed = 0, repliesIgnored = 0, repliesInvalid = 0;
+    };
+    RecoveryStats const& recoveryStats() const { return mRecovery; }
+    size_t pendingFetches() const { return mMissing.size(); }
+
     using Timing = ShabdizTiming<Node>;
     void observe(Timing& sink) { timing = &sink; }
     struct Pair
@@ -146,7 +154,17 @@ template <typename Node, typename Hash> class ShabdizConsensus
     std::set<Node> mSuspected; // local hints only, never enter a roster block
     std::map<View, std::vector<std::pair<Node, Message>>> mFuture;
     std::deque<std::pair<Node, Message>> mInbox;
-    std::set<Hash> mMissing;
+    // Index into mFuture, without a second copy of the payload. Only the
+    // current epoch's scheduled proposer can supply candidate block data.
+    std::map<Hash, std::pair<View, size_t>> mFutureData;
+    struct Fetch
+    {
+        View neededIn;
+        bool sent = false;
+    };
+    std::map<Hash, Fetch> mMissing;
+    bool mFetchDirty = false, mRetryFetches = false;
+    RecoveryStats mRecovery;
     std::vector<Outgoing> mOutgoing;
     std::vector<Block> mExecuted;
     ReadBlock mRead;
@@ -209,9 +227,68 @@ template <typename Node, typename Hash> class ShabdizConsensus
         if (h == mGenesis)
             return Block{0, mGenesis, mGenesis, {}};
         auto b = mRead(h);
-        if (!b && mMissing.insert(h).second)
-            emit(message(Kind::GetBlock, 0, Pair{0, h}));
-        return b;
+        if (b)
+            return b;
+        // Reuse only the block bytes, as if a requested BlockData arrived.
+        // Leave the proposal buffered for the ordinary view and voting rules.
+        if (useBufferedBlock(h))
+            return mRead(h);
+        auto [it, added] = mMissing.try_emplace(h, Fetch{mView});
+        if (added)
+            mFetchDirty = true;
+        else if (it->second.neededIn != mView)
+        {
+            if (it->second.neededIn)
+                ++mRecovery.suppressed;
+            it->second.neededIn = mView;
+        }
+        return {};
+    }
+    bool
+    useBufferedBlock(Hash const& h)
+    {
+        auto it = mFutureData.find(h);
+        if (it == mFutureData.end())
+            return false;
+        auto [view, index] = it->second;
+        mFutureData.erase(it);
+        auto const& m = mFuture.at(view).at(index).second;
+        if (!validBlock(m))
+            return false;
+        ++mRecovery.buffered;
+        return true;
+    }
+    void
+    flushFetches()
+    {
+        // A single drive can process many views. Recheck demand only once,
+        // after all pending proposals and reports have been processed.
+        if (!mFetchDirty && !mRetryFetches)
+            return;
+        for (auto it = mMissing.begin(); it != mMissing.end();)
+        {
+            auto& [hash, fetch] = *it;
+            bool due = !fetch.sent || mRetryFetches;
+            if (fetch.neededIn != mView || (due && mRead(hash)))
+            {
+                if (due)
+                    ++mRecovery.cancelled;
+                it = mMissing.erase(it);
+                continue;
+            }
+            if (due)
+            {
+                // The local store was just checked. Broadcast to every peer.
+                auto request = message(Kind::GetBlock, 0, Pair{0, hash});
+                request.epoch = mEpoch;
+                mOutgoing.push_back({std::move(request), {}});
+                ++mRecovery.requests;
+                mRecovery.retries += fetch.sent;
+                fetch.sent = true;
+            }
+            ++it;
+        }
+        mFetchDirty = mRetryFetches = false;
     }
     bool
     validBlock(Message const& m)
@@ -224,7 +301,13 @@ template <typename Node, typename Hash> class ShabdizConsensus
             mDigest(b.view, b.parent, b.data) != b.hash)
             return false;
         mWrite(b);
-        mMissing.erase(b.hash);
+        auto pending = mMissing.find(b.hash);
+        if (pending != mMissing.end())
+        {
+            if (!pending->second.sent || mRetryFetches)
+                ++mRecovery.cancelled;
+            mMissing.erase(pending);
+        }
         mReportsDirty = true;
         return true;
     }
@@ -296,6 +379,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         mProposePool = false;
         mViews.clear();
         mFuture.clear();
+        mFutureData.clear();
         mWishes.clear();
         mMissing.clear();
         mPS.clear();
@@ -451,7 +535,9 @@ template <typename Node, typename Hash> class ShabdizConsensus
         if (timing)
             timing->enter(v, leader(v));
         mOpen = v - 1;
-        mMissing.clear(); // rederive outstanding fetches from retained roots
+        // Retained roots renew demand in this view. Keep their outstanding
+        // requests until the normal retry instead of flooding peers on entry.
+        mFetchDirty = !mMissing.empty();
         mReportsDirty = true;
         auto& state = mViews[v];
         state.forceSlow = mForceSlow > 0 || inCollectionWindow(v);
@@ -466,9 +552,18 @@ template <typename Node, typename Hash> class ShabdizConsensus
         {
             if (it->first > v)
                 break;
-            if (it->first >= v - 1)
-                for (auto& pending : it->second)
+            for (auto& pending : it->second)
+            {
+                auto const& m = pending.second;
+                if (m.kind == Kind::FastProposal || m.kind == Kind::SlowProposal)
+                {
+                    auto data = mFutureData.find(m.value.hash);
+                    if (data != mFutureData.end() && data->second.first == it->first)
+                        mFutureData.erase(data);
+                }
+                if (it->first >= v - 1)
                     mInbox.push_back(std::move(pending));
+            }
             it = mFuture.erase(it);
         }
     }
@@ -529,8 +624,12 @@ template <typename Node, typename Hash> class ShabdizConsensus
         if (m.kind == Kind::BlockData)
         {
             // Only import requested blocks; unsolicited data is not a vote.
-            if (mMissing.count(m.value.hash))
-                validBlock(m);
+            if (!mMissing.count(m.value.hash))
+                ++mRecovery.repliesIgnored;
+            else if (!m.block || !validBlock(m))
+                ++mRecovery.repliesInvalid;
+            else
+                ++mRecovery.repliesUsed;
             return;
         }
         if (m.kind == Kind::PoolReady)
@@ -617,7 +716,17 @@ template <typename Node, typename Hash> class ShabdizConsensus
                        x.second.selected == m.selected;
             };
             if (std::none_of(pending.begin(), pending.end(), same))
+            {
                 pending.emplace_back(sender, m);
+                if ((m.kind == Kind::FastProposal || m.kind == Kind::SlowProposal) &&
+                    sender == leader(m.view) && m.block && m.value.view == m.view &&
+                    (m.kind != Kind::SlowProposal || m.selected.size() == mQuorum))
+                {
+                    mFutureData.try_emplace(m.value.hash, m.view, pending.size() - 1);
+                    if (mMissing.count(m.value.hash))
+                        useBufferedBlock(m.value.hash);
+                }
+            }
             return;
         }
         if (!retained(m.view) || !m.view)
@@ -1228,8 +1337,15 @@ template <typename Node, typename Hash> class ShabdizConsensus
             reportPool();
         if (mCatchUp && mCommitted.view)
             emit(message(Kind::Committed, 0, mCommitted));
-        for (auto const& h : mMissing)
-            emit(message(Kind::GetBlock, 0, Pair{0, h}));
+        if (!mMissing.empty())
+        {
+            // A newer report may have superseded a missing tip without a
+            // view change. Revisit all retained roots before retrying.
+            mRetryFetches = true;
+            mReportsDirty = true;
+            for (auto& entry : mMissing)
+                entry.second.neededIn = 0;
+        }
         drive();
     }
     // A common view interval lets rotating leaders run the same intervention
@@ -1257,6 +1373,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     std::vector<Outgoing>
     takeOutgoing()
     {
+        flushFetches();
         auto out = std::move(mOutgoing);
         mOutgoing.clear();
         return out;

@@ -750,6 +750,14 @@ missing-block requests and retries. Retrieval is limited to the last 100
 committed blocks held in memory. There is no persistent archive or safe
 restart from an empty process in the same trial.
 
+A replica tracks missing blocks by hash across view changes. Before sending
+requests it checks which blocks are still needed. A buffered proposal from
+the scheduled leader can supply a requested block after normal payload and
+digest validation. The proposal itself stays buffered until its view.
+Parent validation and the voting and decision thresholds are unchanged.
+Each unresolved request goes to all connected peers, with retries on the
+existing one-second timer while a retained dependency still needs it.
+
 For `n = 3f + 1`, Shabdiz targets up to `f` replica crashes with the
 client running and the surviving quorum connected. The voter set stays fixed.
 For other supported sizes the threshold is `n - floor((n-1)/3)`. A replica
@@ -769,6 +777,29 @@ weight. An equivocating sender can appear once in each conflicting
 block's separate count. Correct replicas still vote at most once per
 phase. The application verifies the batch sequence and each sender’s write
 position against the parent, including during chain recovery.
+
+### Recovery traffic
+
+Shabdiz logs cumulative `[SHABDIZ_RECOVERY]` counters per replica on the
+retry timer and at clean shutdown. In a GCP repeat directory, read the
+last totals with
+
+```bash
+grep -hF '[SHABDIZ_RECOVERY]' [0-9]*.log | grep 'event=final'
+```
+
+Use differences between `event=sample` records to locate bursts. Align
+`unix_ms` with the client clock, since final totals include warmup and drain.
+Killed replicas may only have samples.
+
+| Fields | Meaning |
+|---|---|
+| `get_block_tx`, `retries`, `get_block_rx` | Broadcasts issued, the subset that are retries, and individual requests received. Each broadcast counts once regardless of fan-out. |
+| `suppressed`, `cancelled` | Repeat requests avoided on view changes and queued requests or retries cancelled before dispatch. |
+| `buffered_hits`, `pending` | Blocks obtained from buffered proposals and the current number of unresolved hashes. |
+| `block_data_tx`, `block_data_rx` | Individual block replies issued and received. |
+| `used`, `ignored`, `invalid` | Received replies accepted for a missing block, no longer requested or unsolicited, and requested but failing block validation. These sum to `block_data_rx`. |
+| `payload_bytes_tx`, `payload_bytes_rx` | Serialized block data in replies, excluding message metadata, framing and TLS. |
 
 ### Diagnosing delayed Shabdiz views
 

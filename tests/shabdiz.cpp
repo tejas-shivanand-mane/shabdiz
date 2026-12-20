@@ -208,6 +208,190 @@ fixedQuorumAfterDisconnect()
 }
 
 void
+fetchLifecycle()
+{
+    Fixture f;
+    auto b = makeBlock(5);
+    auto report = msg(Kind::Committed, 0, {5, b.hash});
+    f.e.receive(0, report);
+    auto first = f.e.takeOutgoing();
+    assert(count(first, Kind::GetBlock) == 1 && !first.front().to);
+    // Simulate a dropped response. Rotating through views must neither
+    // rebroadcast nor forget a still-referenced block.
+    f.enter(2);
+    f.enter(3);
+    assert(f.e.pendingFetches() == 1 && f.e.recoveryStats().requests == 1);
+    assert(f.e.recoveryStats().suppressed >= 2);
+    auto data = msg(Kind::BlockData, 0, {5, b.hash});
+    data.block = b;
+    data.block->data = "corrupt";
+    f.e.receive(2, data);
+    assert(f.e.pendingFetches() == 1 && f.e.recoveryStats().repliesInvalid == 1);
+    f.e.retransmit();
+    auto retry = f.e.takeOutgoing();
+    assert(count(retry, Kind::GetBlock) == 1 && f.e.recoveryStats().retries == 1);
+    for (auto const& o : retry)
+        if (o.message.kind == Kind::GetBlock)
+            assert(!o.to && o.message.value.hash == b.hash);
+    data.block = b;
+    f.e.receive(1, data);
+    f.e.receive(2, data);
+    assert(f.e.pendingFetches() == 0 && f.e.recoveryStats().repliesUsed == 1);
+    assert(f.e.recoveryStats().repliesIgnored == 1 && f.e.committed().view == 0);
+    f.e.retransmit();
+    assert(count(f.e.takeOutgoing(), Kind::GetBlock) == 0);
+    f.e.receive(1, report);
+    assert(f.e.committed().hash == b.hash && f.e.takeExecuted().size() == 1);
+
+    // The full block can arrive while the fetch is still queued.
+    Fixture g;
+    auto a = makeBlock(1);
+    g.vote(Kind::Commit, a, {0, 1, 2});
+    g.e.receive(0, proposal(a));
+    assert(count(g.e.takeOutgoing(), Kind::GetBlock) == 0);
+    assert(g.e.recoveryStats().cancelled == 1 && g.e.committed().hash == a.hash);
+
+    // A report can be superseded within a single view. Retry only its live tip.
+    Fixture newer;
+    newer.e.receive(0, report);
+    newer.e.takeOutgoing();
+    auto later = makeBlock(6);
+    newer.e.receive(0, msg(Kind::Committed, 0, {6, later.hash}));
+    newer.e.takeOutgoing();
+    newer.e.retransmit();
+    auto current = newer.e.takeOutgoing();
+    assert(count(current, Kind::GetBlock) == 1 && current.front().message.value.hash == later.hash);
+    assert(newer.e.pendingFetches() == 1);
+
+    // A pruned vote set alone must not keep a stale request alive.
+    Fixture h;
+    h.vote(Kind::Commit, a, {0, 1, 2});
+    assert(count(h.e.takeOutgoing(), Kind::GetBlock) == 1);
+    h.enter(4);
+    h.e.retransmit();
+    assert(h.e.pendingFetches() == 0 && count(h.e.takeOutgoing(), Kind::GetBlock) == 0);
+}
+
+void
+futureBlockRecovery()
+{
+    for (bool reportFirst : {false, true})
+    {
+        Fixture f;
+        auto a = makeBlock(1), b = makeBlock(2, a.hash);
+        auto report = msg(Kind::Committed, 0, {2, b.hash});
+        if (reportFirst)
+        {
+            f.e.receive(0, report);
+            assert(count(f.e.takeOutgoing(), Kind::GetBlock) == 1);
+        }
+        f.e.receive(1, proposal(b));
+        // Future data is looked up only on demand. Never vote ahead of view.
+        if (!reportFirst)
+            assert(f.blocks.empty());
+        f.e.receive(0, report);
+        auto out = f.e.takeOutgoing();
+        assert(count(out, Kind::Prepare) == 0 && count(out, Kind::GetBlock) == 1);
+        assert(out.front().message.value.hash == a.hash);
+        assert(f.e.recoveryStats().buffered == 1 && f.e.view() == 1);
+        assert(f.e.committed().view == 0 && f.e.prepared().view == 0);
+        f.e.receive(0, proposal(a));
+        assert(f.e.committed().view == 0); // one report cannot decide
+        f.vote(Kind::Prepare, a, {0, 1});
+        assert(f.e.view() == 2 && f.e.votedForCurrentProposal());
+        assert(count(f.e.takeOutgoing(), Kind::Prepare) == 2);
+        f.e.receive(2, report);
+        assert(f.e.committed().hash == b.hash && f.e.takeExecuted().size() == 2);
+    }
+
+    // Wrong sender, wrong epoch, tampered data and malformed slow proposals
+    // cannot suppress the ordinary request. A valid reply must still work.
+    for (int bad = 0; bad < 4; ++bad)
+    {
+        Fixture f;
+        auto b = makeBlock(2);
+        auto p = proposal(b, bad == 3);
+        if (bad == 1)
+            p.epoch = 1;
+        if (bad == 2)
+            p.block->data = "tampered";
+        f.e.receive(bad == 0 ? 2 : 1, p);
+        f.vote(Kind::Committed, b, {0, 1});
+        assert(count(f.e.takeOutgoing(), Kind::GetBlock) == 1);
+        assert(f.e.recoveryStats().buffered == 0 && f.blocks.empty());
+        auto reply = msg(Kind::BlockData, 0, {2, b.hash});
+        reply.block = b;
+        f.e.receive(2, reply);
+        assert(f.e.committed().hash == b.hash);
+    }
+    Fixture g(3, false, Engine::MemoryExperiment::None, true, true,
+              [](Block const&, Block const&) { return false; });
+    auto wrong = makeBlock(2);
+    g.e.receive(1, proposal(wrong));
+    g.vote(Kind::Committed, wrong, {0, 1, 2});
+    assert(g.e.recoveryStats().buffered == 1);
+    assert(g.e.takeExecuted().empty() && g.e.committed().view == 0);
+}
+
+// One replica of a 49-member cluster observes eight consecutive views.
+// Delay the first leader's stream and stagger 14 other streams, preserving
+// FIFO order within each. The other proposals are already buffered locally.
+void
+delayedProposalReplay()
+{
+    std::map<std::string, Block> store;
+    std::vector<int> members;
+    for (int i = 1; i <= 49; ++i)
+        members.push_back(i);
+    Engine e(49, members, "g",
+             [&](auto const& hash) -> std::optional<Block> {
+                 auto it = store.find(hash);
+                 if (it == store.end())
+                     return {};
+                 return it->second;
+             },
+             [&](Block const& b) { store[b.hash] = b; }, digest,
+             [](auto const&) -> std::optional<std::string> { return {}; },
+             [](auto const& data) { return !data.empty(); });
+    e.start();
+    std::vector<std::pair<int, Message>> delayed;
+    std::vector<Block> chain;
+    auto deliver = [&](int from, Message const& m) {
+        e.receive(from, m);
+        for (auto const& out : e.takeOutgoing())
+            if (out.message.kind == Kind::GetBlock)
+            {
+                assert(!out.to && out.message.value.hash == chain.front().hash);
+                assert(!store.count(out.message.value.hash));
+            }
+    };
+    for (int v = 1; v <= 8; ++v)
+    {
+        chain.push_back(makeBlock(v, v == 1 ? "g" : chain.back().hash));
+        auto const& b = chain.back();
+        auto send = [&](int from, Message const& m) {
+            if (from == 1 || (from > 34 && v > from - 34))
+                delayed.emplace_back(from, m);
+            else
+                deliver(from, m);
+        };
+        send(v, proposal(b));
+        for (auto k : {Kind::Prepare, Kind::Commit, Kind::Committed})
+            for (int i = 1; i <= 48; ++i)
+                send(i, msg(k, k == Kind::Committed ? 0 : b.view, {b.view, b.hash}, i));
+    }
+    assert(e.committed().view == 0 && e.prepared().view == 0);
+    for (auto const& [from, m] : delayed)
+        deliver(from, m);
+    assert(e.recoveryStats().requests == 1 && e.recoveryStats().buffered == 7);
+    assert(e.pendingFetches() == 0 && e.committed().hash == chain.back().hash);
+    auto executed = e.takeExecuted();
+    assert(executed.size() == chain.size());
+    for (size_t i = 0; i < chain.size(); ++i)
+        assert(executed[i].hash == chain[i].hash);
+}
+
+void
 distinctVotesPerBlock()
 {
     Fixture f;
@@ -972,6 +1156,9 @@ main()
     permanentExclusion();
     delayTrace();
     optionalCatchUp();
+    fetchLifecycle();
+    futureBlockRecovery();
+    delayedProposalReplay();
     fixedQuorumAfterDisconnect();
     distinctVotesPerBlock();
     checkParentSequence();

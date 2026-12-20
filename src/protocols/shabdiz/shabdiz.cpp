@@ -93,10 +93,31 @@ class Shabdiz final : public Protocol
     Timing timing;
     Engine engine;
     Time lastDecision{};
+    uint64_t requestsReceived = 0, repliesSent = 0;
+    uint64_t replyBytesSent = 0, replyBytesReceived = 0;
     uint64_t generation = 0;
     Clock::time_point deadline{}, retry{}, started = Clock::now(), nextSample{};
     uint64_t firstForced = 0;
     bool complete = false;
+
+    // Cumulative counters. GetBlock counts broadcasts once, BlockData counts
+    // individual replies. Byte counts exclude framing and TLS overhead.
+    void recovery(char const* event) const
+    {
+        auto const& r = engine.recoveryStats();
+        std::ostringstream out;
+        out << "[SHABDIZ_RECOVERY] unix_ms=" << unixMs() << " replica=" << node.self
+            << " event=" << event << " view=" << engine.view() << " executed=" << node.executed
+            << " get_block_tx=" << r.requests << " retries=" << r.retries
+            << " suppressed=" << r.suppressed << " cancelled=" << r.cancelled
+            << " buffered_hits=" << r.buffered << " pending=" << engine.pendingFetches()
+            << " get_block_rx=" << requestsReceived << " block_data_tx=" << repliesSent
+            << " block_data_rx=" << r.repliesUsed + r.repliesIgnored + r.repliesInvalid
+            << " used=" << r.repliesUsed << " ignored=" << r.repliesIgnored
+            << " invalid=" << r.repliesInvalid << " payload_bytes_tx=" << replyBytesSent
+            << " payload_bytes_rx=" << replyBytesReceived << '\n';
+        std::cerr << out.str();
+    }
 
     void sample(Clock::time_point now)
     {
@@ -231,6 +252,11 @@ class Shabdiz final : public Protocol
                 if (msg.kind == Kind::SlowProposal)
                     event("proposal", msg.view);
             }
+            if (msg.kind == Kind::BlockData && out.to && *out.to != node.self)
+            {
+                ++repliesSent;
+                replyBytesSent += msg.block->data.size();
+            }
             auto bytes = encode(msg);
             if (!out.to)
                 node.network.broadcast(bytes);
@@ -303,6 +329,8 @@ class Shabdiz final : public Protocol
         engine.observe(timing);
     }
 
+    ~Shabdiz() override { recovery("final"); }
+
     void start() override
     {
         auto const& c = node.config;
@@ -332,7 +360,15 @@ class Shabdiz final : public Protocol
         case Kind::Prepare: timing.trigger = "prepare"; break;
         case Kind::Commit: timing.trigger = "commit"; break;
         case Kind::Committed: timing.trigger = "committed"; break;
-        case Kind::BlockData: timing.trigger = "block_data"; break;
+        case Kind::GetBlock:
+            ++requestsReceived;
+            timing.trigger = "get_block";
+            break;
+        case Kind::BlockData:
+            if (msg.block)
+                replyBytesReceived += msg.block->data.size();
+            timing.trigger = "block_data";
+            break;
         case Kind::Wish: timing.trigger = "wish"; break;
         default: timing.trigger = "other_message"; break;
         }
@@ -367,6 +403,7 @@ class Shabdiz final : public Protocol
         }
         if (now >= retry)
         {
+            recovery("sample");
             if (!expired)
             {
                 timing.trigger = "resend_wish";

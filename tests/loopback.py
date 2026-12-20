@@ -39,7 +39,17 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
     assert completed.returncode == 0, completed.stderr
     if protocol != "shabdiz":
         assert "[SHABDIZ_DELAY]" not in completed.stderr
-    elif delay_us >= 30000:
+        assert "[SHABDIZ_RECOVERY]" not in completed.stderr
+    else:
+        totals = [dict(re.findall(r"(\w+)=(\w+)", line)) for line in completed.stderr.splitlines()
+                  if "[SHABDIZ_RECOVERY]" in line and "event=final" in line]
+        assert sorted(int(t["replica"]) for t in totals) == [
+            i for i in range(1, replicas + 1) if i not in crashes], completed.stderr
+        for t in totals:
+            assert int(t["get_block_tx"]) >= int(t["retries"])
+            assert int(t["block_data_rx"]) == sum(int(t[k]) for k in ("used", "ignored", "invalid"))
+            assert int(t["invalid"]) == 0
+    if protocol == "shabdiz" and delay_us >= 30000:
         logs = [line for line in completed.stderr.splitlines() if "[SHABDIZ_DELAY]" in line]
         for event in ("waiting", "proposal", "commit"):
             assert any(f"event={event} " in line and "leader=" in line and "queued_bytes=" in line
