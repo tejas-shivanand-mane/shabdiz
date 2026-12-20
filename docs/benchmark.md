@@ -904,15 +904,13 @@ but the latter doubles the number of client processes and connections.
 1. Each worker generates one operation at a time. The client enqueues the
    same length-prefixed `requestId|transaction` frame for all replicas.
    Two [I/O threads](../src/client/Delivery.h) send asynchronously to
-   disjoint sets of replicas. A single `sendmsg` can write up to 32 already
-   queued frames to one socket. The writer never waits to fill a group.
-   Each request retains its own length, ID, latency clock and confirmation
-   threshold. Each socket advances in order, resuming
-   partial writes at the first unsent byte. The shared queue holds at
-   most 256 frames or one client window, whichever is smaller. Queued
-   requests already occupy window slots. With `k` workers across the
-   fleet, worker `i` numbers writes `i, i+k, i+2k, ...`. Reads consume
-   request IDs but no write IDs.
+   disjoint sets of replicas. Each `send()` carries bytes from a single
+   request, even when multiple requests are queued. Each socket advances
+   in order, resuming partial writes at the first unsent byte.
+   The shared queue holds at most 256 frames or one client window,
+   whichever is smaller. Queued requests already occupy window slots.
+   With `k` workers across the fleet, worker `i` numbers writes
+   `i, i+k, i+2k, ...`. Reads consume request IDs but no write IDs.
 2. Replicas queue pending writes in local arrival order. A leader selects
    the first eligible writes up to `batch_size`. A single sender can fill
    the batch. The proposal includes the batch sequence, the starting count
@@ -934,9 +932,9 @@ but the latter doubles the number of client processes and connections.
    client needs 6 replies, including when replica 1 is down.
 
 Each client logs one `[CLIENT_DELIVERY]` line at shutdown. These counters
-cover warmup through drain. Divide `frames` (complete frame copies sent
-across all sockets) by `send_calls` (including retries) to check how much
-work each call did. `would_block` counts socket backpressure events and
+cover warmup through drain. `frames` counts complete request copies sent
+across all sockets. `send_calls` includes retries and partial writes, so
+it can exceed `frames`. `would_block` counts socket backpressure events and
 `queue_waits` counts enqueue attempts that found the shared queue full.
 Divide `cpu_seconds` by `wall_seconds` to estimate CPU cores used by that
 client process. Compare these values across clients alongside the measured

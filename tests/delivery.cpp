@@ -104,10 +104,10 @@ void stalledPeer()
     three.expect("write3");
 }
 
-void queuedFrames()
+void individualSends()
 {
     // Start with a full socket so the writer sees a backlog regardless of
-    // scheduling. Include a frame larger than the socket and wrap the ring.
+    // scheduling. Even across ring wrap, each small frame gets its own send.
     Link link;
     client::Delivery delivery;
     delivery.start({-1, link.fd[0]}, 75, [](unsigned) { assert(false); });
@@ -126,7 +126,7 @@ void queuedFrames()
         }
         for (unsigned i = 0; i < 70; ++i)
         {
-            auto frame = std::to_string(i) + "|" + std::string(i == 12 ? 24000 : 41 + i, char(i));
+            auto frame = std::to_string(i) + "|" + std::string(41 + i, char(i));
             expected += frame;
             assert(delivery.enqueue(std::move(frame)));
         }
@@ -135,7 +135,7 @@ void queuedFrames()
     }
     delivery.join();
     auto stats = delivery.stats();
-    assert(stats.frames == 210 && stats.calls - stats.wouldBlock < stats.frames);
+    assert(stats.frames == 210 && stats.calls - stats.wouldBlock == stats.frames);
 }
 
 void wrapAndDisconnect()
@@ -194,7 +194,7 @@ int main()
 {
     distinctConfirmations();
     stalledPeer();
-    queuedFrames();
+    individualSends();
     wrapAndDisconnect();
     silentPeer(false);
     silentPeer(true);

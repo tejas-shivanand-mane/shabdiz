@@ -11,7 +11,6 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
-#include <sys/uio.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -40,7 +39,6 @@ class Delivery
         Clock::time_point blocked{};
     };
     static constexpr unsigned lanes = 2;
-    static constexpr unsigned maxFrames = 32;
     std::array<std::thread, lanes> writers;
     std::array<Stats, lanes> completed{};
     uint64_t queueWaits = 0;
@@ -56,27 +54,15 @@ class Delivery
 
     uint64_t oldest() const { return *std::min_element(consumed.begin(), consumed.end()); }
 
-    // Gather only frames already published. A single request goes out
-    // immediately, and TCP framing is unchanged even across ring wrap.
-    bool advance(Cursor& peer, uint64_t end, Stats& stats)
+    // A partial send resumes at exactly the unsent byte.
+    bool advance(Cursor& peer, std::string const& data, Stats& stats)
     {
-        iovec parts[maxFrames];
-        auto count = end - peer.next;
-        for (uint64_t i = 0; i < count; ++i)
-        {
-            auto& frame = ring[(peer.next + i) % ring.size()];
-            parts[i] = {frame.data(), frame.size()};
-        }
-        parts[0].iov_base = static_cast<char*>(parts[0].iov_base) + peer.offset;
-        parts[0].iov_len -= peer.offset;
-        msghdr msg{};
-        msg.msg_iov = parts;
-        msg.msg_iovlen = count;
         ssize_t n;
         do
         {
             ++stats.calls;
-            n = sendmsg(peer.fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+            n = send(peer.fd, data.data() + peer.offset, data.size() - peer.offset,
+                     MSG_NOSIGNAL | MSG_DONTWAIT);
         } while (n < 0 && errno == EINTR);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
         {
@@ -94,16 +80,9 @@ class Delivery
             return false;
         }
         peer.blocked = {};
-        // A short write can end inside any frame in this group.
-        size_t bytes = n;
-        for (uint64_t i = 0; i < count; ++i)
+        peer.offset += n;
+        if (peer.offset == data.size())
         {
-            if (bytes < parts[i].iov_len)
-            {
-                peer.offset += bytes;
-                break;
-            }
-            bytes -= parts[i].iov_len;
             ++peer.next;
             ++stats.frames;
             peer.offset = 0;
@@ -132,21 +111,21 @@ class Delivery
             lock.unlock();
             blocked.clear();
             auto first = end;
-            // Give each ready socket the same bounded group before
-            // moving on. A blocked peer retries from its own cursor.
-            for (auto seq = begin; seq < end; seq += maxFrames)
+            // Visit every ready socket for this frame before starting the
+            // next. A stalled socket keeps its own cursor for the next pass.
+            for (auto seq = begin; seq < end; ++seq)
             {
-                auto limit = std::min(seq + maxFrames, end);
+                auto const& frame = ring[seq % ring.size()];
                 for (auto& p : peers)
                 {
-                    if (p.fd < 0 || p.next < seq || p.next >= limit)
+                    if (p.fd < 0 || p.next != seq)
                         continue;
-                    while (p.next < limit && advance(p, limit, stats))
+                    while (p.next == seq && advance(p, frame, stats))
                     {
                     }
-                    if (p.fd >= 0 && p.next < limit)
+                    if (p.fd >= 0 && p.next == seq)
                     {
-                        first = std::min(first, p.next);
+                        first = std::min(first, seq);
                         blocked.push_back({p.fd, POLLOUT, 0});
                     }
                 }
