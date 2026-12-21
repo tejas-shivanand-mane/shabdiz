@@ -5,6 +5,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -616,6 +617,10 @@ def check_client_vms(state, analysis):
     assert len(summary) == 24 and summary.repeats.eq(2).all()
     assert summary.throughput_change_pct.dropna().tolist() == [100.0] * 16
     assert summary.loc[summary.active_clients == 2, "previous_client_vms"].isna().all()
+    capacity = []
+    with patch.dict(analysis, display=capacity.append), redirect_stdout(StringIO()):
+        analysis["show_client_capacity"](summary)
+    assert len(capacity[0]) == 4 and not capacity[0].below_5_pct.any()
     shown = []
     with patch.dict(analysis, FORMATS=(), display=shown.append, PROTOCOLS=["shabdiz"]):
         analysis["curves"](analysis["plot_rows"](summary), None, True)
@@ -624,6 +629,14 @@ def check_client_vms(state, analysis):
         ax = fig.axes[0]
         assert ax.get_xlabel() == "Client VMs"
         assert [list(item.lines[0].get_xdata()) for item in ax.containers] == [[2, 4, 8]] * 2
+
+
+def load_output(analysis, summary):
+    shown, text = [], StringIO()
+    with patch.dict(analysis, display=shown.append), redirect_stdout(text):
+        analysis["show_load_candidates"](summary)
+    choices = [ast.literal_eval(block) for block in re.findall(r"protocol_loads=(\{.*?\}),", text.getvalue(), re.S)]
+    return shown, choices, text.getvalue()
 
 
 def check_window_selection(state, analysis):
@@ -642,6 +655,17 @@ def check_window_selection(state, analysis):
     assert summary.loc[summary.load_candidate, "in_flight"].tolist() == [400, 400]
     assert summary.loc[summary.load_candidate, "slots_per_thread"].tolist() == [100, 50]
     assert summary.loc[summary.in_flight == 200, "pct_of_peak"].tolist() == [92, 92]
+    shown, choices, _ = load_output(analysis, analysis["compact_summary"](summary))
+    assert choices == [{"shabdiz": (2, 2, 100)}, {"shabdiz": (4, 2, 50)}]
+    assert all(table.peak_ops_sec.tolist() == [1000] for table in shown)
+    # Test the threshold before display rounding, including the exact boundary.
+    boundary = pd.DataFrame(rows)
+    boundary["throughput_ops_sec"] = boundary.in_flight.map({200: 949.64, 400: 950, 600: 1000})
+    assert load_output(analysis, analysis["summarize"](boundary))[1] == choices
+    # A separate revision with only one load must never contribute a choice.
+    separate = summary.iloc[:1].assign(comparison_group=2, load_candidate=False)
+    mixed = pd.concat([summary.assign(comparison_group=1), separate], ignore_index=True)
+    assert load_output(analysis, mixed)[1] == choices
 
 
 def check_four_region_calibration(state, analysis):
@@ -677,13 +701,15 @@ def check_four_region_calibration(state, analysis):
     assert selected.groupby("placement_id").in_flight.apply(list).to_dict() == {
         "alternating": [400]*3, "randomized_seed17": [600]*3}
     assert len(analysis["paired"](data)) == 24
-    choices = analysis["candidate_loads"]
     compact = analysis["compact_summary"](stats)
-    assert choices(compact) is None  # Multiple layouts.
+    _, choices, _ = load_output(analysis, compact)
+    assert choices == [{mode: (4, 2, slots) for mode in state["OPTIONS"]["protocols"]}
+                       for slots in (50, 75)]
     single = compact[compact.placement_id == "randomized_seed17"]
-    assert choices(single) == {mode: (4, 2, 75) for mode in state["OPTIONS"]["protocols"]}
-    assert choices(single.iloc[1:]) is None  # Unequal tested loads.
-    assert choices(single.assign(comparison_group=1)) is None
+    # Removing a non-candidate point leaves an uneven sweep with a warning.
+    _, uneven, text = load_output(analysis, single.iloc[1:])
+    assert uneven == choices[1:] and "repeat counts differ" in text
+    assert not load_output(analysis, single.assign(load_candidate=False))[1]
     figures = []
     with patch.dict(analysis, FORMATS=(), PROTOCOLS=["tetrabft", "shabdiz"], display=figures.append):
         analysis["curves"](analysis["plot_rows"](stats[stats.placement_id == "alternating"]), None, True)

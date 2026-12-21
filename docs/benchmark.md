@@ -174,7 +174,9 @@ clients. Postprocessing reads `results/gcp/client_vms/` and plots each
 total separately against the number of active clients. Within each build
 and deployment, `throughput_change_pct` compares median throughput to the
 next smaller tested count at that total. A blank means no smaller
-comparable count was measured.
+comparable count was measured. The additional table reports the largest
+gain across plotted protocols for each matched doubling at a fixed load.
+`below_5_pct` means every one of those gains was below 5%.
 
 For a wider check, set `client_vms=[2, 4, 8]` and `outstanding=[400, 800]`.
 If gains from doubling client VMs are small across all protocols (for
@@ -191,9 +193,13 @@ layout fixed. Alongside means and standard deviations, `summary.csv` gives
 median throughput and the median of the trial mean latencies. Within each
 matching configuration, `load_candidate` flags the smallest tested load
 reaching 95% of the highest median throughput when at least two loads are
-available. This is a screening rule. Check latency, extend a still-rising
-curve and repeat promising points before selecting a load. Copy the chosen
-`(active_clients, threads_per_client, slots_per_thread)` into later studies.
+available. Sections 1B and 3A show a compact table for the plotted protocols
+and print a copyable `protocol_loads` dictionary for each group with a choice
+for every plotted protocol. Different tested loads or repeat counts trigger a
+warning. Each choice uses that protocol's own tested loads. Check latency,
+extend a still-rising curve and repeat promising points before selecting a
+load. Copy the chosen `(active_clients, threads_per_client, slots_per_thread)`
+into later studies.
 
 Freeze the selected tuples to measure how that tuning transfers to new
 scenarios. Report the tuples on the figures. A change in replica count,
