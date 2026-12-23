@@ -126,13 +126,29 @@ def crash_checks():
     window = [dict(second=i, acked_ops=0 if i == 6 else 100) for i in range(1, 8)]
     line = "[CRASH] second=2 replica=1 unix_ms=5150 role=leader leader=1 slot=10 view=10"
     result, records = {}, {}
-    verify_crashes(trial, line, 1000, window, result, records)
+    legacy = trial.copy()
+    del legacy["crash_clock"]
+    verify_crashes(legacy, line, 1000, window, result, records)
     assert records["crashes"][0]["delay_ms"] == 2150
     assert result["post_crash_seconds"] == 2 and result["post_crash_ops_sec"] == 50
     assert result["post_crash_zero_seconds"] == 1
     for invalid in ["", line + "\n" + line, line.replace("5150", "2999"),
                     line.replace("5150", "7000"), line.replace("leader=1", "leader=2"),
                     line.replace("role=leader", "role=non_leader")]:
+        expect_rejection(lambda: verify_crashes(legacy, invalid, 1000, window, {}, {}))
+
+    # A replica wall clock 1 ms behind the deadline must not reject a real
+    # on-time exit. Client 0 may detect the disconnect in a later bucket.
+    event = line.replace("5150", "2999") + " replica_elapsed_us=2000027"
+    seen = "[CLIENT_DISCONNECT] replica=1 elapsed_us=4150000"
+    text = event + "\n" + seen
+    verify_crashes(trial, text, 1000, window, result, records)
+    e, = records["crashes"]
+    assert e["wall_elapsed_ms"] == 1999 and e["delay_ms"] == .027
+    assert e["observed_s"] == 4.15 and result["post_crash_ops_sec"] == 50
+    for invalid in (line, event, text + "\n" + seen, text.replace("2000027", "1999999"),
+                    text.replace("2000027", "6000000"), text.replace("role=leader", "role=non_leader"),
+                    text.replace("4150000", "6100000")):
         expect_rejection(lambda: verify_crashes(trial, invalid, 1000, window, {}, {}))
 
 

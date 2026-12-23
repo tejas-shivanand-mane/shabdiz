@@ -196,7 +196,7 @@ def role_trials(trials, cfg):
                     print(f"Skipping {t['mode']} {role} for {targets}. "
                           "Fixed primaries start at 1 and advance on failure.")
                 continue
-            runs.append(dict(t, trial=len(runs) + 1, crash_mode=role))
+            runs.append(dict(t, trial=len(runs) + 1, crash_mode=role, crash_clock="steady"))
     require(runs, "No eligible crash targets for the selected protocols and roles")
     return runs
 

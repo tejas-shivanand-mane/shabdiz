@@ -90,20 +90,44 @@ def verify_communication(folder, t, result):
 
 
 def verify_crashes(t, text, origin, window, r, records):
-    events = sorted(entries(text, "CRASH"), key=lambda e: e["unix_ms"])
+    events = list(entries(text, "CRASH"))
+    observed = list(entries(text, "CLIENT_DISCONNECT"))
+    targets = [node for sec, node in t["events"]]
+    monotonic = (t.get("crash_clock") == "steady" or bool(observed) or
+                 any("replica_elapsed_us" in e for e in events))
+    if monotonic:
+        # Client 0 records the first loss of each workload socket on one clock.
+        observed.sort(key=lambda d: d["elapsed_us"])
+        require([d["replica"] for d in observed] == targets,
+                f"Missing, unexpected or out-of-order client disconnects {observed}")
+        events.sort(key=lambda e: e["second"])
+    else:
+        # Preserve the original strict verifier for archived wall-clock-only logs.
+        events.sort(key=lambda e: e["unix_ms"])
     require([(e["second"], e["replica"]) for e in events] == list(map(tuple, t["events"])),
             "Missing, unexpected or out-of-order crash")
     limits = [s for s, node in t["events"][1:]] + [t["end"] - 1]
-    for e, limit in zip(events, limits):
+    for i, (e, limit) in enumerate(zip(events, limits)):
         require(e["role"] == t["crash_mode"] and 1 <= e["leader"] <= t["replicas"] and
                 (e["replica"] == e["leader"]) == (e["role"] == "leader") and
                 e["slot"] > 0 and e["view"] >= 0, f"Wrong crash role or instance {e}")
-        elapsed = e["unix_ms"] - origin
-        require(e["second"] * 1000 <= elapsed < limit * 1000, f"Crash outside its time window {e}")
-        e.update(elapsed_s=elapsed / 1000, delay_ms=elapsed - e["second"] * 1000)
+        wall_ms = e["unix_ms"] - origin
+        if monotonic:
+            # Only the target's own timer tests eligibility. VM wall clocks can differ.
+            elapsed = e.get("replica_elapsed_us")
+            require(type(elapsed) is int, f"Missing replica timer for {e}")
+            seen = observed[i]["elapsed_us"]
+        else:
+            elapsed = seen = wall_ms * 1000
+        due = e["second"] * 1_000_000
+        require(due <= elapsed < limit * 1_000_000,
+                f"Crash outside [{e['second']}, {limit}) seconds, elapsed_us={elapsed}, event={e}")
+        e.update(elapsed_s=elapsed / 1e6, delay_ms=(elapsed - due) / 1000,
+                 observed_s=seen / 1e6, wall_elapsed_ms=wall_ms,
+                 timing_source="steady" if monotonic else "legacy_wall")
     records["crashes"] = events
-    # Exclude the bucket containing the last exit, including millisecond rounding.
-    after = [s["acked_ops"] for s in window if s["second"] - 1 > events[-1]["elapsed_s"]]
+    # The workload socket can close after the target logged its exit.
+    after = [s["acked_ops"] for s in window if s["second"] - 1 > events[-1]["observed_s"]]
     require(after and sum(after), "No full post-crash bucket with progress")
     r.update(crash_mode=t["crash_mode"], post_crash_seconds=len(after),
              post_crash_zero_seconds=after.count(0), post_crash_ops_sec=sum(after) / len(after))

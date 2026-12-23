@@ -122,11 +122,12 @@ def collect(root, manifest, window):
                        zero_seconds=int((a.acked_ops==0).sum()), revision=manifest["revision"],
                        source_sha256=manifest["source_sha256"])
             if t.get("crash_mode"):
-                actual = [e["elapsed_s"] for e in records["crashes"]]
-                before = a[a.second <= actual[0]]
-                after = a[a.second - 1 > actual[-1]]
+                observed = [e["observed_s"] for e in records["crashes"]]
+                first = min(records["crashes"][0]["elapsed_s"], observed[0])
+                before = a[a.second <= first]
+                after = a[a.second - 1 > observed[-1]]
                 pre, post = before.acked_ops.mean(), after.acked_ops.mean()
-                row.update(crash_times_s=actual, pre_crash_seconds=len(before), pre_crash_ops_sec=pre,
+                row.update(crash_times_s=observed, pre_crash_seconds=len(before), pre_crash_ops_sec=pre,
                            post_crash_seconds=len(after), post_crash_ops_sec=post,
                            post_crash_zero_seconds=int((after.acked_ops == 0).sum()),
                            throughput_change_pct=100 * (post / pre - 1) if pre > 0 else None)

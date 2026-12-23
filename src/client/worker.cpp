@@ -149,6 +149,11 @@ struct Session
     std::mutex generatorMutex;
     Stats stats;
     Clock::time_point startTime, end;
+#ifdef ENABLE_CRASH_INJECTION
+    // Workload socket observations use the same clock as the ACK buckets.
+    // The control connection can report a disconnect only at drain time.
+    std::vector<std::pair<unsigned, Clock::time_point>> disconnects;
+#endif
     std::atomic<uint64_t> totalSent{0}, reads{0}, totalAcked{0};
     std::atomic<unsigned> sendersDone{0};
     std::atomic<bool> failed{false}, closing{false};
@@ -168,6 +173,10 @@ struct Session
           sockets(c.count() + 1, -1), pending(c.count()), maxAsync(c.inFlight / c.clients())
     {
         stats.clientIndex = index;
+#ifdef ENABLE_CRASH_INJECTION
+        if (!index)
+            disconnects.reserve(c.count());
+#endif
         for (unsigned id : ready)
         {
             sockets[id] = connectToReplica(c.replicas[id - 1]);
@@ -198,6 +207,10 @@ struct Session
             std::lock_guard lock(mutex);
             if (closing || !live.erase(id))
                 return;
+#ifdef ENABLE_CRASH_INJECTION
+            if (!index)
+                disconnects.emplace_back(id, Clock::now());
+#endif
             shutdown(sockets[id], SHUT_RDWR);
             if (live.size() >= config.quorum())
                 return;
@@ -413,6 +426,14 @@ runWorkload(Config const& config, std::set<unsigned> const& ready, unsigned inde
         if (fd >= 0)
             shutdown(fd, SHUT_WR);
     reader.join();
+#ifdef ENABLE_CRASH_INJECTION
+    // Defer log I/O until both the reader and the writers have stopped.
+    for (auto const& [id, when] : shared.disconnects)
+    {
+        auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(when - shared.startTime);
+        fprintf(stderr, "[CLIENT_DISCONNECT] replica=%u elapsed_us=%lld\n", id, (long long)elapsed.count());
+    }
+#endif
 
     if (failure)
         std::rethrow_exception(failure);

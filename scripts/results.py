@@ -73,7 +73,7 @@ def remaining_trials(root, trials, verify):
     """Skip complete matching configurations, keeping repetitions on one build."""
     def settings(t):
         # A resumed sweep can change trial order and the idle client pool.
-        return json.dumps({k: v for k, v in t.items() if k not in ("trial", "client_pool_zones")},
+        return json.dumps({k: v for k, v in t.items() if k not in ("trial", "client_pool_zones", "crash_clock")},
                           sort_keys=True)
 
     pending = set()

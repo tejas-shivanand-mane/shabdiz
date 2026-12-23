@@ -552,12 +552,25 @@ The standalone command without a role retains timed kills.
 
 Schedule distinct replicas at strictly increasing seconds. A target must
 exit before the next scheduled event or, for the last event, before
-`end - 1`. A missed role, unexpected exit, incorrect survivor set, early
-timestamp or lack of post-crash progress invalidates the trial. Keep VM
-clocks synchronized. The reported delay uses the replica exit timestamp
-minus client 0's start time and the scheduled offset, so clock skew can
-affect it. Check `events.csv` for the role, leader, slot, view, elapsed
-seconds and delay in milliseconds.
+`end - 1`. A missed role, unexpected exit, incorrect survivor set,
+missing or out-of-order disconnect or lack of post-crash progress
+invalidates the trial.
+
+New trials record two monotonic intervals in `events.csv`.
+
+* The target records `replica_elapsed_us` from its first client 0 request
+  to its crash decision. The verifier checks that value against the
+  exact scheduled window. `elapsed_s` expresses the interval in seconds
+  and `delay_ms` reports the wait past the target deadline.
+* Client 0 records `observed_s` when its workload socket detects the loss,
+  relative to the same start as its ACK buckets. This includes detection
+  delay. Logging takes place after the workload finishes.
+
+Keep VM clocks synchronized for workload startup. `wall_elapsed_ms`
+subtracts the client start timestamp from the replica timestamp for
+diagnostics only. A different VM clock offset cannot move the deadline
+or reorder failures. Older `legacy_wall` logs retain their original
+strict checks. Rerun failed cases to collect monotonic evidence.
 
 For a shorter local ten-replica experiment use
 
@@ -593,9 +606,10 @@ TCP disconnects can reach replicas sooner than a delayed message.
 
 The main throughput and latency plots cover the measurement window,
 including outages. Dashed lines mark requested times and colored ticks
-mark observed exits. `post_crash.csv` compares full measured buckets
-before the first observed exit and after the last. It excludes the
-one-second bucket containing each boundary and keeps zero-ACK seconds.
+mark client 0's observed disconnects. `post_crash.csv` uses full measured
+buckets ending before or at the earlier of the first target's elapsed
+time and the client's observation, and starting after the last observed
+disconnect. It retains zero-ACK seconds.
 `post_crash_zero_seconds` counts these seconds per trial. Inspect the
 per-second logs for the transition itself. These buckets do not measure
 precise recovery latency. Retain failed trials and timeouts when reporting

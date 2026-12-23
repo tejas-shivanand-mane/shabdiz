@@ -3,7 +3,9 @@
 Run after make. Replace the GitHub download and GCE commands with local
 fixtures. Each study fails once between cases, resumes, and verifies logs.
 """
+import json
 import os
+import re
 from pathlib import Path
 import shutil
 import tempfile
@@ -22,7 +24,7 @@ CASES = {
     "outstanding_four_regions": dict(protocols=["shabdiz"], outstanding=[400, 600]),
     "size_four_regions": dict(protocols=["tetrabft"], sizes=[4, 7], placements=["contiguous"], repeats=1),
     "delay": dict(protocols=["shabdiz"], delays=[0, 5], repeats=1),
-    "failure": dict(protocols=["shabdiz"], crashes=[(1, 1)], lead=4),
+    "failure": dict(protocols=["tetrabft"], loads=[(4, 2, 25)], crashes=[(1, 1)], lead=4),
     "communication": dict(protocols=["pbft_rotating", "shabdiz"]),
     "collection_rounds": dict(rounds=[0, 2], after=1),
     "collection_latency": dict(rounds=[2], after=1, remotes=["us-west1-b", "europe-west3-c"]),
@@ -62,6 +64,12 @@ def exercise(source, revision, root, runner, study):
                     assert [vm["role"] for vm in self.history if vm["state"] == "deleted"] == ["load-1"]
                 raise RuntimeError("Injected role failure")
             super().__call__(t, folder, roles)
+            if study == "failure":
+                # Simulate a GCP wall clock reporting the crash 1 ms early.
+                origin = json.loads((folder / "client.json").read_text())["client_start_ms"]
+                log = folder / "1.log"
+                log.write_text(re.sub(r"(\[CRASH\].*?unix_ms=)\d+",
+                                      lambda m: m[1] + str(origin + 999), log.read_text()))
 
     run = runner.split("# ---- Run this cell ----")[1]
     with patch.dict(state, RESULTS=root, archive_main=archive, Fleet=LocalFleet, EXECUTE=True), \
@@ -130,6 +138,8 @@ def check_reports(root):
         if study == "failure":
             events = pd.read_csv(folder / "analysis/events.csv")
             assert set(events.crash_mode) == {"non_leader", "leader"}
+            assert events.wall_elapsed_ms.eq(999).all() and events.timing_source.eq("steady").all()
+            assert (events.replica_elapsed_us >= 1_000_000).all() and (events.observed_s > 0).all()
             assert (events.role == events.crash_mode).all() and (events.delay_ms >= 0).all()
             assert (events.leader == events.replica).equals(events.role == "leader")
             assert (trials.post_crash_ops_sec > 0).all()

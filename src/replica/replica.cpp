@@ -40,11 +40,14 @@ Replica::checkCrash(bool proposing, uint64_t slot, uint64_t view, unsigned leade
     auto now = Clock::now();
     if (now < due || now >= expires)
         return;
+    // Record the very same monotonic interval used by the eligibility check.
+    auto start = due - std::chrono::seconds(crashSecond);
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - start);
     std::fprintf(stderr, "[CRASH] second=%u replica=%u unix_ms=%llu role=%s leader=%u "
-                         "slot=%llu view=%llu\n",
+                         "slot=%llu view=%llu replica_elapsed_us=%lld\n",
                  crashSecond, self, (unsigned long long)unixMs(),
                  proposing ? "leader" : "non_leader", leader,
-                 (unsigned long long)slot, (unsigned long long)view);
+                 (unsigned long long)slot, (unsigned long long)view, (long long)elapsed.count());
     std::fflush(stderr);
     std::_Exit(99);
 }
