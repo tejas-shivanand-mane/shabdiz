@@ -27,12 +27,23 @@ struct Batch
     uint64_t sequence;
     Frontier before, after;
     std::vector<Operation> ops;
+    std::vector<unsigned> retire;
 };
 
 inline std::string
-batchHeader(uint64_t sequence, Frontier const& before)
+batchHeader(uint64_t sequence, Frontier const& before,
+            std::vector<unsigned> const& retire = {})
 {
     std::string result = std::to_string(sequence) + "#";
+    // An optional, canonical delta is covered by the normal proposal digest.
+    // Ordinary batches retain their original encoding.
+    if (!retire.empty())
+    {
+        result += '!';
+        for (auto id : retire)
+            result += std::to_string(id) + ",";
+        result += '!';
+    }
     for (auto count : before)
         result += std::to_string(count) + ",";
     return result;
@@ -70,6 +81,23 @@ parseBatch(std::string_view data, size_t batchSize, size_t streams)
         !result.sequence || result.sequence > UINT64_MAX / batchSize)
         return {};
     data.remove_prefix(sep + 1);
+    if (data.starts_with('!'))
+    {
+        data.remove_prefix(1);
+        while (!data.empty() && data.front() != '!')
+        {
+            uint64_t id;
+            auto comma = data.find(',');
+            if (comma == data.npos || !parseNumber(data.substr(0, comma), id) ||
+                !id || id > 256 || (!result.retire.empty() && result.retire.back() >= id))
+                return {};
+            result.retire.push_back(id);
+            data.remove_prefix(comma + 1);
+        }
+        if (data.empty() || result.retire.empty())
+            return {};
+        data.remove_prefix(1);
+    }
     uint64_t remaining = (result.sequence - 1) * batchSize;
     for (size_t i = 0; i < streams; ++i)
     {

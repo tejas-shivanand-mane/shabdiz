@@ -116,11 +116,17 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
 
     uint32_t leader(uint64_t v) const { return (v - 1) % n + 1; }
 
+    bool excluded(uint64_t v) const
+    {
+        auto const& ids = owner.config.proposers;
+        return !ids.empty() && !std::binary_search(ids.begin(), ids.end(), leader(v));
+    }
+
     // Skip view numbers, never renumber leaders. Different local suspicions
     // can start different requests. Only a verified NEW-VIEW installs one.
     uint64_t nextLive(uint64_t target) const
     {
-        while (suspected.count(leader(target)))
+        while (excluded(target) || suspected.count(leader(target)))
             ++target;
         return target;
     }
@@ -128,7 +134,7 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
     void suspect(std::set<unsigned> const& missing)
     {
         suspected = missing;
-        if (suspected.count(leader(view)))
+        if (excluded(view) || suspected.count(leader(view)))
             change(nextLive(view + 1));
     }
 
@@ -431,7 +437,7 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
             {
                 // At least f+1 distinct members requested this view or later.
                 std::sort(ahead.begin(), ahead.end(), std::greater<uint64_t>());
-                change(ahead[faults]);
+                change(nextLive(ahead[faults]));
             }
         }
         if (!changing || view != p.view || leader(view) != self || sentNewView)
@@ -464,7 +470,7 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
     install(uint32_t sender, Packet const& p)
     {
         if (p.view <= base || p.view < view || (p.view == view && !changing) ||
-            leader(p.view) != sender || p.reports.size() != quorum)
+            excluded(p.view) || leader(p.view) != sender || p.reports.size() != quorum)
             return;
         std::set<uint32_t> seen;
         uint64_t high = 0;
@@ -531,9 +537,9 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
         // A carried-over value may have originated under a failed primary.
         // Keep the installed view (rotate from it in the scheduled policy).
         // Reconcile different commit views through the same certified handoff.
-        auto target = lastView + (rotating ? 1 : 0);
+        auto target = nextLive(lastView + (rotating ? 1 : 0));
         if (target > base)
-            change(nextLive(target));
+            change(target);
         for (auto const& [id, packets] : early)
             for (auto const& p : packets)
                 if (seq == replaySeq)
@@ -666,7 +672,7 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
         }
         if (highestSeen > seq)
             fetch();
-        if (suspected.count(leader(view)))
+        if (excluded(view) || suspected.count(leader(view)))
             change(nextLive(view + 1));
         else if (deadline != TimePoint{} && now >= deadline)
         {

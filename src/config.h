@@ -41,6 +41,14 @@ struct Config
     std::vector<Endpoint> replicas;
     std::string fingerprint;
 
+    // Runtime state derived solely from committed batches. The original
+    // replicas, members(), quorum() and TLS identities stay fixed.
+    uint64_t leaderEpoch = 0;
+    std::vector<unsigned> proposers;
+    unsigned proposer(uint64_t index) const
+    {
+        return proposers.empty() ? 1 + index % count() : proposers[index % proposers.size()];
+    }
     unsigned count() const { return replicas.size(); }
     bool pbft() const { return protocol == "pbft_fixed" || protocol == "pbft_rotating"; }
     unsigned quorum() const

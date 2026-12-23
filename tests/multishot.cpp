@@ -77,7 +77,7 @@ Config config(std::string name, unsigned n)
     return cfg;
 }
 
-void simulate(std::string const& name, unsigned n, unsigned seed, bool delayParent)
+void simulate(std::string const& name, unsigned n, unsigned seed, bool delayParent, bool reduced = false)
 {
     struct Packet
     {
@@ -89,8 +89,11 @@ void simulate(std::string const& name, unsigned n, unsigned seed, bool delayPare
     std::vector<std::unique_ptr<Node>> nodes;
     std::set<uint64_t> rounds;
     bool tetra = name == "tetrabft";
+    auto cfg = config(name, n);
+    if (reduced)
+        cfg.proposers = {2, 3, 4, 6, 7};
     for (unsigned id = 1; id <= n; ++id)
-        nodes.push_back(std::make_unique<Node>(id, config(name, n)));
+        nodes.push_back(std::make_unique<Node>(id, cfg));
 
     auto flush = [&](Node& node) {
         for (auto const& bytes : node.network.frames)
@@ -101,7 +104,7 @@ void simulate(std::string const& name, unsigned n, unsigned seed, bool delayPare
             auto round = msg.u64();
             if (!kind)
             {
-                assert(node.self == (round - 1) % n + 1);
+                assert(node.self == cfg.proposer(round - 1));
                 assert(rounds.insert(round).second);
             }
             else if (kind == Simple::Commit)
@@ -798,6 +801,7 @@ int main(int argc, char** argv)
     equivocation("simple_it_bracha");
     for (std::string name : {"tetrabft", "simple_it", "simple_it_bracha"})
     {
+        simulate(name, 7, 0, false, true); // excluded voters never propose
         for (unsigned n : {4, 7, 8, 16})
             for (unsigned seed = 0; seed < 8; ++seed)
                 simulate(name, n, seed, false);
@@ -815,7 +819,7 @@ int main(int argc, char** argv)
             for (bool hints : {false, true})
                 for (auto failure : {Failure::Staggered, Failure::LastBatch})
                     crash("tetrabft", n, seed, hints, failure);
-    std::cout << "TetraBFT and Simple-IT passed 98 healthy and 288 crash schedules, "
+    std::cout << "TetraBFT and Simple-IT passed 101 rotation and 288 crash schedules, "
                  "suffix recovery and threshold checks\n";
     return 0;
 }

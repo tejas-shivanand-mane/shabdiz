@@ -427,7 +427,7 @@ def check_size_sweep(state, analysis):
                      loads=[(2, 2, 75), (2, 2, 100), (2, 2, 150), (2, 2, 200)])
         matched = state["plan"]({**state["OPTIONS"], **sweep})
         assert matched == plan(study, "gcp", **sweep) and len(matched) == 60
-        assert all(t["input_window_batches"] == 8 for t in matched)
+        assert all(t["input_window_batches"] == 14 for t in matched)
         assert len(set(map(case_path, matched))) == 60
 
     for cls in (state["Fleet"], Fleet):
@@ -881,9 +881,9 @@ def check_load_overview(analysis):
             with redirect_stdout(StringIO()) as output:
                 mixed = analysis["analyze"](root)
         assert "Shabdiz used 2 batches at 100" in output.getvalue()
-        assert set(mixed.input_window_batches) == {2, 8}
+        assert set(mixed.input_window_batches) == {2, 14}
         assert mixed[mixed.input_window_batches == 2].real_proposals.notna().all()
-        assert mixed[mixed.input_window_batches == 8].pipeline_utilization_pct.eq(100).all()
+        assert mixed[mixed.input_window_batches == 14].pipeline_utilization_pct.eq(100).all()
         assert not mixed.loc[mixed.input_window_batches == 2, "load_candidate"].any()
         assert len(shown) == 4
         for fig in shown:
@@ -1034,7 +1034,7 @@ def check_plot_protocols(analysis, trials):
         assert set(analysis["PROTOCOLS"]) <= set(analysis["NAMES"])
     else:
         assert set(analysis["PROTOCOLS"]) == set(analysis["NAMES"])
-    counts = dict(input_window_batches=8, proposals=4, empty_proposals=3, real_proposals=1,
+    counts = dict(input_window_batches=14, proposals=4, empty_proposals=3, real_proposals=1,
                   empty_proposal_pct=75, pipeline_utilization_pct=25)
     analysis["verify_proposals"](counts, trials[0])
     for mismatch in (dict(empty_proposals=1), dict(input_window_batches=2), dict(pipeline_utilization_pct=50)):
@@ -1096,7 +1096,7 @@ def check(platform, studies):
         state = offline(run.replace("EXECUTE = True", "EXECUTE = False", 1))
         expected = expected_plan(study, platform)
         assert state["trials"] == expected, study
-        assert all(t["input_window_batches"] == 8 for t in expected)
+        assert all(t["input_window_batches"] == 14 for t in expected)
         assert state["plan"](dict(state["OPTIONS"], input_window_batches=2)) == expected_plan(
             study, platform, input_window_batches=2)
         for invalid in (0, -1, 1.5, True, 1000001):

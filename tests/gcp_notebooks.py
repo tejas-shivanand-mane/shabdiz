@@ -106,7 +106,7 @@ def check_reports(root):
         data = pd.read_csv(folder / "analysis/summary.csv")
         assert len(data) == 2 and data.comparison_group.nunique() == 2
         trials = pd.read_csv(folder / "analysis/trials.csv")
-        assert (trials.input_window_batches == 8).all() and (data.input_window_batches == 8).all()
+        assert (trials.input_window_batches == 14).all() and (data.input_window_batches == 14).all()
         assert (trials.real_proposals + trials.empty_proposals == trials.proposals).all()
         if study == "communication":
             assert (data.bytes_per_committed_txn > 0).all()

@@ -100,13 +100,16 @@ class ForgetIT final : public Protocol
     static constexpr uint64_t Window = 64;
     uint64_t lastRequest = 0;
 
-    unsigned leader(uint64_t seq) const { return members.at((seq - 1) % members.size()); }
+    unsigned leader(uint64_t seq) const { return node.config.proposer(seq - 1); }
 
     void beginInstance(uint64_t seq, Slot& slot, std::string const& data)
     {
         auto leaders = members;
-        std::rotate(leaders.begin(), leaders.begin() + (seq - 1) % leaders.size(), leaders.end());
-        slot.engine = std::make_unique<Engine>(node.self, leaders, data, nowMs(), node.config.deltaMs);
+        auto proposers = node.config.proposers;
+        auto& rotation = proposers.empty() ? leaders : proposers;
+        std::rotate(rotation.begin(), rotation.begin() + (seq - 1) % rotation.size(), rotation.end());
+        slot.engine = std::make_unique<Engine>(node.self, std::move(leaders), data, nowMs(),
+                                               node.config.deltaMs, std::move(proposers));
         for (auto const& [from, msg] : slot.early)
             slot.engine->receive(from, msg, nowMs());
         slot.early.clear();
@@ -138,6 +141,16 @@ class ForgetIT final : public Protocol
             slot.decision = engine.state().decision;
     }
 
+    bool initial(uint64_t seq, unsigned from, Message const& msg) const
+    {
+        bool proposal = msg.kind == Engine::Prepare && from == leader(seq) &&
+                        msg.guard.tag == Value::Bottom;
+        bool ingressVote = from == node.config.proposer(0) && node.self != leader(seq) &&
+            ((msg.kind == Engine::Vote1 && msg.guard.tag == Value::Bottom) ||
+             (msg.kind == Engine::Vote2 && msg.guard.tag == Value::Safe));
+        return msg.view == 1 && msg.value.tag == Value::Data && (proposal || ingressVote);
+    }
+
     // A leader proposes only after local execution of the preceding batch.
     // Followers can receive a full proposal ahead of their own client stream.
     void advance()
@@ -146,6 +159,17 @@ class ForgetIT final : public Protocol
         {
             auto seq = node.executed + 1;
             auto& slot = slots[seq];
+            if (!slot.engine && !slot.early.empty())
+            {
+                auto it = std::find_if(slot.early.begin(), slot.early.end(), [&](auto const& item) {
+                    return initial(seq, item.first, item.second);
+                });
+                if (it != slot.early.end())
+                {
+                    beginInstance(seq, slot, it->second.value.data);
+                    flush(seq, slot);
+                }
+            }
             if (!slot.engine && (node.self == leader(seq) || missing.count(leader(seq))))
             {
                 auto input = node.input(seq);
@@ -228,13 +252,9 @@ class ForgetIT final : public Protocol
         }
         if (!slot.engine)
         {
-            // Start from the initial proposal or a matching ingress vote.
-            bool proposal = msg.kind == Engine::Prepare && from == leader(seq) &&
-                            msg.guard.tag == Value::Bottom;
-            bool ingressVote = from == members.front() && node.self != leader(seq) &&
-                ((msg.kind == Engine::Vote1 && msg.guard.tag == Value::Bottom) ||
-                 (msg.kind == Engine::Vote2 && msg.guard.tag == Value::Safe));
-            if (msg.view != 1 || msg.value.tag != Value::Data || !(proposal || ingressVote))
+            // The preceding batch can change the rotation. Bind the
+            // engine only when that decision has been executed locally.
+            if (seq > node.executed + 1 || !initial(seq, from, msg))
             {
                 slot.early.emplace_back(from, std::move(msg));
                 return;

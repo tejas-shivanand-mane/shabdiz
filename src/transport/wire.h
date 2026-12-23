@@ -10,7 +10,7 @@
 // All integers use network byte order and all lengths are in bytes.
 enum class Tag : uint8_t
 {
-    Hello, Ready, Consensus, Finish, Result, Stop
+    Hello, Ready, Consensus, Finish, Result, Stop, Suspect, Epoch
 };
 
 // Distinguish a bad wire frame from a failed local invariant.

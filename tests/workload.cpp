@@ -32,7 +32,14 @@ main()
     };
     Frontier initial{0, 0};
     BatchCache cache(4, 2);
-    auto first = cache.get(propose(leader, 1, initial));
+    auto ordinary = propose(leader, 1, initial);
+    auto payload = ordinary.substr(batchHeader(1, initial).size());
+    auto marked = parseBatch(batchHeader(1, initial, {2, 4}) + payload, 4, 2);
+    assert(marked && marked->retire == std::vector<unsigned>({2, 4}));
+    assert(marked->after == Frontier({4, 0}));
+    for (std::string bad : {"!!", "!1!", "!0,!", "!1,1,!", "!2,1,!", "!01,!", "!1,"})
+        assert(!parseBatch("1#" + bad + "0,0," + payload, 4, 2));
+    auto first = cache.get(ordinary);
     auto fork = cache.get(propose(backup, 1, initial));
     assert(first && fork && first->after == Frontier({4, 0}) && fork->after == Frontier({1, 3}));
     // Exclude the actual parent's writes. A discarded branch reserves nothing.

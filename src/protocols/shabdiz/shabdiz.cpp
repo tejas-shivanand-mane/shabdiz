@@ -87,6 +87,7 @@ decode(Reader& in, unsigned members)
 class Shabdiz final : public Protocol
 {
     Replica& node;
+    uint64_t const base = node.executed;
     std::map<std::string, Block> blocks;
     std::deque<std::string> committed;
     using Timing = Engine::Timing;
@@ -161,10 +162,10 @@ class Shabdiz final : public Protocol
     // batch also updates the ingress notification threshold.
     std::optional<std::string> nextBatch(std::string const& parent)
     {
-        uint64_t seq = 1;
+        uint64_t seq = base + 1;
         std::optional<std::string> data;
         if (parent == genesis)
-            data = node.input(1);
+            data = node.input(seq);
         else
         {
             auto it = blocks.find(parent);
@@ -334,8 +335,8 @@ class Shabdiz final : public Protocol
                          Engine::isLeaderPoolBlock(parent.data))
                          return false;
                      return parent.view ? node.follows(child.data, parent.data)
-                                        : node.sequence(child.data) == 1;
-                 })
+                                        : node.sequence(child.data) == base + 1;
+                 }, node.config.proposers)
     {
         if (node.config.shabdizDiagnostics)
         {
@@ -344,7 +345,23 @@ class Shabdiz final : public Protocol
         }
     }
 
-    ~Shabdiz() override { recovery("final"); }
+    ~Shabdiz() override
+    {
+        if (node.config.leaderEpoch == base)
+            recovery("final");
+    }
+
+    std::unique_ptr<Protocol> nextEpoch() override
+    {
+        auto next = std::make_unique<Shabdiz>(node);
+        next->engine.inheritRecoveryStats(engine.recoveryStats());
+        next->requestsReceived = requestsReceived;
+        next->repliesSent = repliesSent;
+        next->replyBytesSent = replyBytesSent;
+        next->replyBytesReceived = replyBytesReceived;
+        next->started = started;
+        return next;
+    }
 
     void start() override
     {

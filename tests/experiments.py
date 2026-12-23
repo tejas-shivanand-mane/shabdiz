@@ -79,7 +79,7 @@ def plans():
     assert plan("outstanding_four_regions", "gcp", regions=zones) == calibration
     expect_rejection(lambda: plan("outstanding_four_regions", "gcp", regions=zones[:2]))
     for t in pilot + cloud["delay"]:
-        assert (t["replicas"], t["in_flight"], t["input_window_batches"]) == (16, 600, 8)
+        assert (t["replicas"], t["in_flight"], t["input_window_batches"]) == (16, 600, 14)
         assert (t["start"], t["end"], t["duration"], t["lead"]) == (90, 150, 160, 45)
         assert t["client_zones"] == ["us-central1-c"] * (4 if t["study"] == "size_four_regions" else 2)
     assert [t["replica_delay_us"] for t in cloud["delay"][:16:2]] == [0,5000,10000,15000,15000,10000,5000,0]

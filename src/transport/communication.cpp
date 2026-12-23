@@ -112,9 +112,12 @@ Communication::completed(std::string_view frame)
     Reader in(frame);
     if (in.u32() != frame.size() - 4)
         throw FrameError("Invalid outbound frame length");
-    if (in.u8() != static_cast<unsigned>(Tag::Consensus))
+    auto tag = static_cast<Tag>(in.u8());
+    if (tag == Tag::Epoch)
+        in.u64();
+    else if (tag != Tag::Consensus && tag != Tag::Suspect)
         return;
-    switch (classify(in))
+    switch (tag == Tag::Suspect ? Kind::Control : classify(in))
     {
     case Kind::Proposal: proposal += frame.size(); break;
     case Kind::Vote: voting += frame.size(); break;

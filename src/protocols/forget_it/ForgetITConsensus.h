@@ -1,6 +1,8 @@
 // Adapted for this benchmark. See NOTICE for attribution and changes.
 #pragma once
 
+#include "protocols/Proposers.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -146,7 +148,7 @@ template <class Node> class ForgetITConsensus
         std::array<std::map<Node, std::set<Value>>, 3> echoes;
     };
     Node mSelf;
-    std::vector<Node> mLeaders;
+    std::vector<Node> mMembers, mProposers;
     size_t mF, mQ;
     uint64_t mDelta, mEntered = 0;
     Persistent mState;
@@ -462,21 +464,24 @@ template <class Node> class ForgetITConsensus
 
   public:
     ForgetITConsensus(Node self, std::vector<Node> leaders, std::string input,
-                      uint64_t now, uint64_t delta)
+                      uint64_t now, uint64_t delta,
+                      std::vector<Node> proposers = {})
         : mSelf(self)
-        , mLeaders(std::move(leaders))
-        , mF((mLeaders.size() - 1) / 3)
-        , mQ(mLeaders.size() - mF)
+        , mMembers(std::move(leaders))
+        , mProposers(std::move(proposers))
+        , mF((mMembers.size() - 1) / 3)
+        , mQ(mMembers.size() - mF)
         , mDelta(delta)
     {
-        if (mLeaders.size() < 4 || mLeaders.size() != 3 * mF + 1 || !delta ||
+        if (mMembers.size() < 4 || mMembers.size() != 3 * mF + 1 || !delta ||
             delta > UINT64_MAX / 4 ||
-            std::find(mLeaders.begin(), mLeaders.end(), self) ==
-                mLeaders.end() ||
-            std::set<Node>(mLeaders.begin(), mLeaders.end()).size() !=
-                mLeaders.size())
+            std::find(mMembers.begin(), mMembers.end(), self) ==
+                mMembers.end() ||
+            std::set<Node>(mMembers.begin(), mMembers.end()).size() !=
+                mMembers.size())
             throw std::invalid_argument(
                 "Invalid Forget-IT membership or delta");
+        checkProposers(mMembers, mProposers, mQ);
         mState.input = std::move(input);
         enter(1, Value::safe(), false, now);
         process(now);
@@ -484,7 +489,8 @@ template <class Node> class ForgetITConsensus
     Node const&
     leader(uint64_t view) const
     {
-        return mLeaders.at((view - 1) % mLeaders.size());
+        auto const& rotation = mProposers.empty() ? mMembers : mProposers;
+        return rotation.at((view - 1) % rotation.size());
     }
     Persistent const&
     state() const
@@ -494,8 +500,8 @@ template <class Node> class ForgetITConsensus
     void
     receive(Node const& sender, Message const& msg, uint64_t now)
     {
-        if (std::find(mLeaders.begin(), mLeaders.end(), sender) ==
-                mLeaders.end() ||
+        if (std::find(mMembers.begin(), mMembers.end(), sender) ==
+                mMembers.end() ||
             !msg.view || msg.view == UINT64_MAX || msg.kind < Prepare ||
             msg.kind > Echo3 || !msg.value.valid() || !msg.guard.valid() ||
             (msg.view < mState.view && mState.view - msg.view > 2))

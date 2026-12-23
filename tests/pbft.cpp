@@ -343,7 +343,18 @@ void skipFailed(bool rotating)
     for (auto id : {4, 5, 6, 7})
         c.state(id).suspect(c.stopped);
     c.drain();
-    for (unsigned seq = 1; seq <= 20; ++seq)
+    // Once committed, even a cleared transport hint cannot restore a
+    // retired primary. Existing certificates still use the original IDs.
+    for (auto id : {3, 4, 5, 6, 7})
+    {
+        auto& engine = c.state(id);
+        engine.owner.config.proposers = {3, 4, 5, 6, 7};
+        engine.suspect({});
+        assert(engine.nextLive(8) == 10);
+    }
+    c.supply(30);
+    c.drain();
+    for (unsigned seq = 1; seq <= 30; ++seq)
     {
         unsigned expected = rotating ? 3 + (seq - 1) % 5 : 3;
         assert(c.primaries[seq] == std::set<unsigned>{expected});

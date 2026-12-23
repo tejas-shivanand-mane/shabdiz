@@ -15,6 +15,7 @@ class ITHS final : public Protocol
     struct Slot
     {
         uint64_t epoch = 0, readyAt = 0;
+        std::map<unsigned, uint64_t> starts;
         std::vector<std::pair<unsigned, Message>> pending;
     };
     Replica& node;
@@ -24,24 +25,28 @@ class ITHS final : public Protocol
     uint64_t offset = 0;
     unsigned const delta;
 
-    unsigned first(uint64_t seq) const
+    uint64_t index(uint64_t seq) const
     {
-        return node.config.rotateITHS ? 1 + (seq - 1) % node.config.count() : 1;
+        return node.config.rotateITHS ? seq - 1 : 0;
     }
 
     unsigned announcer(uint64_t seq) const
     {
-        unsigned id = first(seq);
-        while (missing.count(id))
-            id = id % node.config.count() + 1;
-        return id;
+        auto i = index(seq);
+        while (missing.count(node.config.proposer(i)))
+            ++i;
+        return node.config.proposer(i);
     }
 
     void start(uint64_t seq, Slot& slot, std::string const& data, uint64_t now)
     {
         if (!slot.readyAt)
             slot.readyAt = now;
-        if (!slot.epoch && node.self == announcer(seq))
+        // START may precede our decision on the previous rotation.
+        auto sender = announcer(seq);
+        if (!slot.epoch && slot.starts.count(sender))
+            slot.epoch = slot.starts.at(sender);
+        if (!slot.epoch && node.self == sender)
         {
             slot.epoch = now;
             Writer out(Tag::Consensus);
@@ -58,10 +63,12 @@ class ITHS final : public Protocol
         if (!slot.epoch)
             return;
         auto leaders = node.config.members();
-        std::rotate(leaders.begin(), leaders.begin() + first(seq) - 1, leaders.end());
+        auto proposers = node.config.proposers;
+        auto& rotation = proposers.empty() ? leaders : proposers;
+        std::rotate(rotation.begin(), rotation.begin() + index(seq) % rotation.size(), rotation.end());
         offset = 0;
         core = std::make_unique<Core>(node.self, std::move(leaders), data,
-                                      slot.epoch, now, delta);
+                                      slot.epoch, now, delta, std::move(proposers));
         for (auto const& [id, msg] : slot.pending)
             core->receive(id, msg, now);
         slot.pending.clear();
@@ -157,8 +164,8 @@ class ITHS final : public Protocol
         {
             auto epoch = in.u64();
             in.finish();
-            if (!slot.epoch && from == announcer(seq) && epoch && epoch <= unixMs() + delta)
-                slot.epoch = epoch;
+            if (!slot.epoch && epoch && epoch <= unixMs() + delta)
+                slot.starts.emplace(from, epoch);
         }
         else
         {

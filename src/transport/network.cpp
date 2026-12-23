@@ -18,13 +18,23 @@ using Frame = std::shared_ptr<std::string const>;
 constexpr unsigned maxFrame = 1024 * 1024;
 
 Frame
-pack(std::string const& payload)
+pack(std::string const& payload, uint64_t epoch = 0)
 {
-    if (payload.empty() || payload.size() > maxFrame)
+    bool wrap = epoch && !payload.empty() && payload.front() == static_cast<char>(Tag::Consensus);
+    auto size = payload.size() + (wrap ? 8 : 0);
+    if (payload.empty() || size > maxFrame)
         throw std::runtime_error("Invalid outgoing frame length");
     Writer out;
-    out.u32(payload.size());
-    out.bytes += payload;
+    out.bytes.reserve(4 + size);
+    out.u32(size);
+    if (wrap)
+    {
+        out.u8(static_cast<unsigned>(Tag::Epoch));
+        out.u64(epoch);
+        out.bytes.append(payload, 1);
+    }
+    else
+        out.bytes += payload;
     return std::make_shared<std::string const>(std::move(out.bytes));
 }
 }
@@ -45,6 +55,8 @@ struct Network::Impl
     bool closing = false;
     bool reported = false;
     bool active = false;
+    uint64_t epoch = 0;
+
     Clock::time_point quorumSince{};
     Clock::time_point started = Clock::now();
 
@@ -154,9 +166,10 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
                         else
                         {
                             auto tag = static_cast<Tag>(input.u8());
-                            if (net.self && id && tag != Tag::Consensus)
+                            if (net.self && id && tag != Tag::Consensus &&
+                                tag != Tag::Suspect && tag != Tag::Epoch)
                                 return disconnected(asio::error::invalid_argument);
-                            if (net.self && id && tag == Tag::Consensus && net.config.replicaDelayUs)
+                            if (net.self && id && net.config.replicaDelayUs)
                             {
                                 delayedBytes += body.size();
                                 if (delayedBytes > 64 * 1024 * 1024)
@@ -412,15 +425,21 @@ void
 Network::send(unsigned to, std::string const& data)
 {
     if (auto it = impl->peers.find(to); it != impl->peers.end())
-        it->second->write(pack(data));
+        it->second->write(pack(data, impl->epoch));
     else if (!to)
         throw std::runtime_error("No connection to peer " + std::to_string(to));
 }
 
 void
+Network::beginEpoch(uint64_t sequence)
+{
+    impl->epoch = sequence;
+}
+
+void
 Network::broadcast(std::string const& data)
 {
-    auto frame = pack(data);
+    auto frame = pack(data, impl->epoch);
     for (auto const& [id, link] : impl->peers)
         if (id != 0)
             link->write(frame);

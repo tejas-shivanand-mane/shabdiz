@@ -1,13 +1,15 @@
 #pragma once
 
 #include "ingress.h"
+#include "LeaderPool.h"
 #include "protocols/protocol.h"
 #include "workload/Batch.h"
+#include <deque>
 #include <unordered_map>
 
 struct Replica : Network::Handler
 {
-    Config const& config;
+    Config config;
     unsigned const self;
     Network& network;
     uint64_t executed = 0;
@@ -22,16 +24,7 @@ struct Replica : Network::Handler
 #endif
     void ready() override;
     void receive(unsigned from, Tag tag, Reader& frame) override;
-    void unavailable(std::set<unsigned> const& missing) override
-    {
-        // A disconnect is a local suspicion, never a membership change.
-        if (!resultSent && config.skipFailedLeaders)
-            protocol->unavailable(missing.size() <= config.count() - config.quorum()
-                                      ? missing : std::set<unsigned>{});
-#ifdef ENABLE_CRASH_INJECTION
-        checkRole();
-#endif
-    }
+    void unavailable(std::set<unsigned> const& missing) override;
     void tick() override;
 
     std::optional<std::string> input(uint64_t seq, std::string const& parent = {});
@@ -51,6 +44,22 @@ struct Replica : Network::Handler
             protocol->checkFollower();
     }
 #endif
+    LeaderPool pool;
+    std::set<unsigned> missing;
+    // Single-shot protocols already isolate messages by batch sequence.
+    uint64_t activeEpoch = 0;
+    std::unique_ptr<Protocol> nextProtocol;
+    struct EarlyFrame
+    {
+        uint64_t epoch;
+        unsigned from;
+        std::string data;
+    };
+    std::deque<EarlyFrame> future;
+    size_t futureBytes = 0;
+    bool validChange(workload::Batch const& data) const;
+    void afterStep();
+    void consensus(unsigned from, uint64_t epoch, Reader& frame);
     std::unique_ptr<Protocol> protocol;
     workload::Frontier committed;
     std::unordered_map<std::string, std::string> values;

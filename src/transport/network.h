@@ -28,6 +28,7 @@ class Network
     ~Network();
     void run(Handler& handler);
     void send(unsigned to, std::string const& data);
+    void beginEpoch(uint64_t sequence);
     void broadcast(std::string const& data);
     void post(std::function<void()> callback);
 #ifdef ENABLE_CRASH_INJECTION

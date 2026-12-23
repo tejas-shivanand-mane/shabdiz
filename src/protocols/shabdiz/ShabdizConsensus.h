@@ -1,6 +1,8 @@
 // Adapted for this benchmark. See NOTICE for attribution and changes.
 #pragma once
 
+#include "protocols/Proposers.h"
+
 #include "ShabdizTiming.h"
 #include <algorithm>
 #include <cstdint>
@@ -31,6 +33,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         uint64_t buffered = 0, repliesUsed = 0, repliesIgnored = 0, repliesInvalid = 0;
     };
     RecoveryStats const& recoveryStats() const { return mRecovery; }
+    void inheritRecoveryStats(RecoveryStats const& stats) { mRecovery = stats; }
     size_t pendingFetches() const { return mMissing.size(); }
 
     using Timing = ShabdizTiming<Node>;
@@ -1139,7 +1142,8 @@ template <typename Node, typename Hash> class ShabdizConsensus
                      TakeData takeData, ValidateData validate,
                      bool keepPrepareHistory = false,
                      bool fastPathOnly = false, bool preparedPipeline = true,
-                     bool catchUpExtension = true, ValidateChild validateChild = {})
+                     bool catchUpExtension = true, ValidateChild validateChild = {},
+                     std::vector<Node> proposers = {})
         : mSelf(self)
         , mMembers(std::move(members))
         , mGenesis(genesis)
@@ -1164,13 +1168,17 @@ template <typename Node, typename Hash> class ShabdizConsensus
             throw std::invalid_argument("Invalid Shabdiz membership");
         if (mMembers.size() > 256)
             throw std::invalid_argument("Shabdiz supports up to 256 members");
-        mLeaders = mMembers;
         mDesiredPool.assign(1, '\0');
         mF = (mMembers.size() - 1) / 3;
         // n-f equals 2f+1 for the paper's n=3f+1. For larger memberships,
         // it preserves quorum intersection >= f+1 and availability with f
         // absent.
         mQuorum = mMembers.size() - mF;
+        checkProposers(mMembers, proposers, mQuorum);
+        mLeaders = proposers.empty() ? mMembers : std::move(proposers);
+        for (auto const& id : mMembers)
+            if (std::find(mLeaders.begin(), mLeaders.end(), id) == mLeaders.end())
+                mExcluded.insert(id);
         mPS.insert(mPrepared);
         if (mCatchUp)
             for (auto const& n : mMembers)

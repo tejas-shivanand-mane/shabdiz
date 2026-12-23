@@ -91,7 +91,7 @@ def settings(study, platform):
         raise ValueError("Choose local or gcp")
     slow = study.startswith("collection_") or study == "memory"
     defaults = dict(sizes=[10 if cloud else 4], protocols=["shabdiz"], loads=[ONE],
-                    duration=210 if cloud else 6, repeats=1, batch=100, input_window_batches=8, delta_ms=1000,
+                    duration=210 if cloud else 6, repeats=1, batch=100, input_window_batches=14, delta_ms=1000,
                     iths_delta_ms=1000, iths_rotate=False, pbft_timeout_ms=2000,
                     catch_up=True, hints=True, start=150 if cloud and not slow else 0,
                     lead=45 if cloud and not slow else 0, zone=CENTRAL if cloud else "local")
@@ -217,7 +217,7 @@ def plan(study, platform, **overrides):
     if "client_vms" in cfg:
         require(not cfg.get("protocol_loads"), "Use the same calibration loads for every protocol")
         cfg["loads"] = calibration_loads(cfg, study == "client_vms")
-    window_batches = cfg.get("input_window_batches", 8)
+    window_batches = cfg.get("input_window_batches", 14)
     require(type(window_batches) is int and 1 <= window_batches <= 1000000,
             "Use 1..1000000 input_window_batches")
     start, duration = cfg["start"], cfg["duration"]

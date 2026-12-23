@@ -32,13 +32,17 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
 
     Node& node;
     unsigned const n, q, f;
+    std::vector<unsigned> const proposers = node.config.proposers;
     bool const optimistic;
     std::map<uint64_t, Slot> slots;
     std::set<unsigned> missing;
     uint64_t current = 1, finalized = 0;
     typename Timer::time_point entered = Timer::now();
 
-    unsigned leader(uint64_t r) const { return (r - 1) % n + 1; }
+    unsigned leader(uint64_t r) const
+    {
+        return proposers.empty() ? (r - 1) % n + 1 : proposers[(r - 1) % proposers.size()];
+    }
 
     static std::string hash(uint64_t r, uint64_t parent, std::string const& data)
     {
@@ -204,10 +208,16 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
     }
 
   public:
+    std::unique_ptr<Protocol> nextEpoch() override
+    {
+        return std::make_unique<SimpleIT>(node);
+    }
+
     explicit SimpleIT(Node& replica)
         : node(replica), n(node.config.count()), q(node.config.quorum()), f(n - q),
           optimistic(node.config.protocol == "simple_it")
     {
+        slots[0].batches = node.executed;
         slots[0].safe = true;
     }
     // Connection setup is outside the first round's time budget.

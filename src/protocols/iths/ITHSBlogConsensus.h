@@ -1,6 +1,8 @@
 // Adapted for this benchmark. See NOTICE for attribution and changes.
 #pragma once
 
+#include "protocols/Proposers.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -62,7 +64,7 @@ template <class Node> class ITHSBlogConsensus
         bool proposed = false;
     };
     Node mSelf;
-    std::vector<Node> mLeaders;
+    std::vector<Node> mMembers, mProposers;
     size_t mF, mQ;
     uint64_t mEpoch, mDelta, mView = 0;
     Locked mLock;
@@ -225,28 +227,32 @@ template <class Node> class ITHSBlogConsensus
 
   public:
     ITHSBlogConsensus(Node self, std::vector<Node> leaders, std::string input,
-                      uint64_t epoch, uint64_t now, uint64_t delta)
+                      uint64_t epoch, uint64_t now, uint64_t delta,
+                      std::vector<Node> proposers = {})
         : mSelf(self)
-        , mLeaders(std::move(leaders))
-        , mF((mLeaders.size() - 1) / 3)
-        , mQ(mLeaders.size() - mF)
+        , mMembers(std::move(leaders))
+        , mProposers(std::move(proposers))
+        , mF((mMembers.size() - 1) / 3)
+        , mQ(mMembers.size() - mF)
         , mEpoch(epoch)
         , mDelta(delta)
         , mLock{0, std::move(input)}
     {
-        if (mLeaders.size() < 4 || !delta || delta > UINT64_MAX / 10 ||
-            std::find(mLeaders.begin(), mLeaders.end(), self) ==
-                mLeaders.end() ||
-            std::set<Node>(mLeaders.begin(), mLeaders.end()).size() !=
-                mLeaders.size())
+        if (mMembers.size() < 4 || !delta || delta > UINT64_MAX / 10 ||
+            std::find(mMembers.begin(), mMembers.end(), self) ==
+                mMembers.end() ||
+            std::set<Node>(mMembers.begin(), mMembers.end()).size() !=
+                mMembers.size())
             throw std::invalid_argument(
                 "Invalid IT-HS blog membership or Delta");
+        checkProposers(mMembers, mProposers, mQ);
         process(now);
     }
     Node const&
     leader(uint64_t view) const
     {
-        return mLeaders.at((view - 1) % mLeaders.size());
+        auto const& rotation = mProposers.empty() ? mMembers : mProposers;
+        return rotation.at((view - 1) % rotation.size());
     }
     uint64_t
     view() const
@@ -277,8 +283,8 @@ template <class Node> class ITHSBlogConsensus
     receive(Node const& sender, Message const& msg, uint64_t now)
     {
         if (mDecision ||
-            std::find(mLeaders.begin(), mLeaders.end(), sender) ==
-                mLeaders.end() ||
+            std::find(mMembers.begin(), mMembers.end(), sender) ==
+                mMembers.end() ||
             msg.kind < Suggest || msg.kind > Commit)
             return;
         if (msg.kind == Commit)

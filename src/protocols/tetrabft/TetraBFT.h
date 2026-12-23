@@ -45,6 +45,7 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
     };
     Node& node;
     unsigned const n, q, f;
+    std::vector<unsigned> const proposers = node.config.proposers;
     std::set<unsigned> missing;
     std::map<uint64_t, Slot> slots;
     uint64_t notarized = 0, finalized = 0;
@@ -55,7 +56,8 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
         // Normal slots rotate. Give a recovery view one deterministic
         // coordinator across its suffix, rotating on further failures.
         // With n=4 a four-slot retry must not require all four leaders.
-        return view ? view % n + 1 : (r - 1) % n + 1;
+        auto index = view ? view : r - 1;
+        return proposers.empty() ? index % n + 1 : proposers[index % proposers.size()];
     }
 
     static std::string hash(uint64_t r, std::string const& parent, std::string const& data)
@@ -417,9 +419,15 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
     }
 
   public:
+    std::unique_ptr<Protocol> nextEpoch() override
+    {
+        return std::make_unique<TetraBFT>(node);
+    }
+
     explicit TetraBFT(Node& replica)
         : node(replica), n(node.config.count()), q(node.config.quorum()), f(n - q)
     {
+        slots[0].batches = node.executed;
         slots[0].notarizedBlock.hash.assign(SHA256_DIGEST_LENGTH, '\0');
         slots[1].entered = Timer::now();
     }

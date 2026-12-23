@@ -47,12 +47,18 @@ jupyter lab
 | Google Cloud | Client VM count, outstanding requests, single- and four-region scaling, crashes, reads, collection, memory, one-way delay | [RunGCP.ipynb](RunGCP.ipynb) | [PostProcessGCP.ipynb](PostProcessGCP.ipynb) |
 
 Each experiment is one self-contained cell. Review `OPTIONS` and run that cell.
-Every protocol defaults to `input_window_batches=8` per replica. The client
+Both run notebooks default to `input_window_batches=14` per replica for
+every protocol. Standalone configuration files still default to 8. The client
 load sets a separate limit on outstanding requests. Each client broadcasts
 individual YCSB operations over persistent replica connections. Benchmark 12
 [counts a completion](docs/benchmark.md#read-the-results) after replies from
 `f + 1` distinct replicas (6 at 16 replicas). Rerun load calibration after
 upgrading. Postprocessing keeps older single-reply measurements separate.
+
+Failure runs with `hints=True` remove crashed proposers from future
+rotation after an agreed batch. Voting and client thresholds stay fixed.
+See [failure comparisons](docs/benchmark.md#failure-comparisons) for the
+timer-only control and the crash-stop assumptions.
 
 To reproduce the **pipelining comparison**, run section 5 of `RunLocal.ipynb`.
 It compares pipelining on and off with 0, 5, and 10 ms of added one-way delay

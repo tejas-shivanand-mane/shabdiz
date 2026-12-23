@@ -239,7 +239,7 @@ Keep the total at least one batch. Clients can contribute unequal numbers
 of writes. Forget-IT requires n = 3f + 1.
 
 Section 3B uses `loads=[(4, 2, 75)]` by default. With batches of 100,
-600 outstanding requests can fill six batches. Keep `input_window_batches=8`
+600 outstanding requests can fill six batches. Keep `input_window_batches=14`
 for every protocol. The replica window bounds how many unexecuted write batches a leader
 can propose along one chain. It does not increase client load.
 
@@ -311,7 +311,7 @@ four-region measurements. Neither experiment measures RTT.
 
 Run section 7 locally or section 5 on GCP. Both preview by default. Each
 uses one client with two threads, 150 slots per thread, batches of 100
-writes and eight speculative batches. All nine modes use the same load.
+writes and a 14-batch replica input window. All nine modes use the same load.
 The GCP cell reuses one fleet. The new study writes under
 `results/<platform>/communication/`. Existing read trials are untouched.
 
@@ -517,6 +517,39 @@ quorum. For `f = floor((n-1)/3)`, the runner accepts up to `f` crashes.
 All protocols keep the same membership and quorum of `n-f`. A disconnect
 is a local suspicion. Each protocol still requires its own quorum evidence.
 
+With `hints=True`, each replica broadcasts its current suspicions over the
+authenticated peer connections. A proposer includes an exclusion in the
+next available write batch after `n-f` distinct replicas report the same
+missing ID. The batch digest covers the change. A withdrawal can cancel
+a pending suspicion. Once the batch commits, the excluded ID stays out
+of the proposer rotation for the rest of that run. Up to `f` IDs can be
+excluded. For example, with 10 replicas and failures of 5, 6 and 7, the
+eligible IDs become 1, 2, 3, 4, 8, 9 and 10. The voting threshold remains 7.
+Each survivor logs the batch sequence, cumulative exclusions, eligible
+count and quorum in `[LEADER_POOL]`.
+
+The reporting threshold is a proposer-side rule for crash-stop trials.
+Receivers validate the IDs and limit on exclusions, then adopt the ordered
+decision even if their local reports are behind. The reports provide no
+transferable proof of a crash. This policy assumes connected survivors and
+honest reporting. It does not address partitions or malicious proposers.
+
+* Shabdiz, both Simple-IT variants and TetraBFT stop speculative writes
+  at a change. Empty descendants can still finalize the last write. The
+  next instance starts with the committed application state and only
+  eligible leaders. Peer messages carry the boundary sequence so votes
+  from the previous instance cannot be reused.
+* Forget-IT and IT-HS select the initial leader and recovery leaders for
+  each subsequent batch from the committed list. Fixed IT-HS uses its
+  first eligible replica.
+* Both PBFT variants skip views belonging to excluded primaries. They
+  retain the original view numbers for verifying signed certificates.
+  A healthy fixed primary stays in place.
+
+The table below describes recovery while a removal is still pending.
+A change may briefly interrupt pipelining. The remaining voters must
+still reach the original quorum, so throughput can fall after a failure.
+
 Local section 2 uses four replicas and `crashes=[(12, 1)]`. GCP section 4
 uses ten replicas and `crashes=[(100, 5), (120, 6), (140, 7)]`. Each
 pair specifies the earliest client second and the exact target replica.
@@ -580,7 +613,7 @@ OPTIONS.update(sizes=[10], loads=[(1, 2, 200)], start=10, end=60, duration=60,
 ```
 
 Run a matched control with `hints=False`. This disables
-disconnect hints to consensus in **every** mode. The client confirmation rule
+disconnect hints and ordered proposer exclusions in **every** mode. The client confirmation rule
 and the protocols' own timers remain active. The equivalent CLI flag is
 `--skip-failed-leaders off`. To set the delay bound use `--delta-ms`.
 The experimental protocol timers have different multipliers. A common
@@ -601,7 +634,7 @@ for timed views, up to 180 seconds. Drain ACKs stay outside the window.
 
 The hints save timeout waits. They do not eliminate recovery messages.
 Report these runs as **disconnect-assisted** and keep the timer-only
-results separate. The delay injector delays consensus frames only.
+results separate. The delay injector covers consensus frames and suspicion reports.
 TCP disconnects can reach replicas sooner than a delayed message.
 
 The main throughput and latency plots cover the measurement window,
@@ -617,8 +650,8 @@ availability. A missing result cannot be treated as a successful run.
 
 For comparisons, keep the same loads, batch size, hardware, delays and
 crash schedule. Include a healthy control, vary which IDs fail and repeat
-each setting. Keep roles separate. A follower at the time of failure can
-still miss future leadership turns. The role-based plots exclude older
+each setting. Keep roles separate. A failed follower can still have a scheduled
+turn before the exclusion commits or in a timer-only run. The role-based plots exclude older
 time-only trials.
 
 To check all nine settings with two crashes, run the optional matrix
@@ -626,6 +659,8 @@ after building. It uses seven replicas, 2 ms injected delay, 400 outstanding
 writes, and failures of replicas 1 and 2 after client seconds 1 and 2.
 Each setting runs once with hints and once without. The script requires
 matching histories from replicas 3 through 7 and some ACKs in seconds 4–9.
+It checks that every survivor installs the same exclusions with hints on
+and preserves the original rotation with hints off.
 Inspect zero-ACK seconds even for passing runs. Files are retained under
 `results/crash-matrix-*/`. Use the longer experiments for performance claims.
 
@@ -817,7 +852,7 @@ Both retain recent rounds for late messages and limit lookahead to 64
 rounds. All protocols share the same individual client requests and
 configurable replica input window. With the previous two-batch limit,
 TetraBFT could need empty descendants even under high client concurrency.
-The default of eight allows a chain of four data blocks to form while
+The notebook default of 14 allows a chain of four data blocks to form while
 additional batches wait for proposal. Empty descendants still permit
 progress when clients supply too few writes to fill the chain.
 
@@ -830,7 +865,7 @@ Connections fail at startup if the file contents differ.
 | --- | --- |
 | `protocol shabdiz` | Choose `shabdiz`, `iths`, `forget_it`, `tetrabft`, `simple_it`, `simple_it_bracha`, `pbft_fixed` or `pbft_rotating`. |
 | `pbft_timeout_ms 2000` | Initial PBFT view timeout in milliseconds, from 1 to 600,000. |
-| `skip_failed_leaders on` | Allow disconnect hints to expedite consensus recovery. Set `off` for the timer-only control. |
+| `skip_failed_leaders on` | Use disconnect hints for recovery and ordered exclusion from future leadership. Set `off` for the timer-only control. |
 | `delta_ms 1000` | Delay bound Δ in milliseconds for IT-HS, Forget-IT, TetraBFT and Simple-IT, from 1 to 600,000. This setting does not inject delay. |
 | `iths_rotate off` | Rotate the first leader for each IT-HS instance when enabled. |
 | `workload_seed 1` | Unsigned 32-bit seed. Experiment plans use the repetition number, starting at 1. |
@@ -844,7 +879,7 @@ Connections fail at startup if the file contents differ.
 | `catch_up on` | Enable the paper’s Algorithm 2 for Shabdiz (default). Set `off` for Algorithm 1 alone. Independent of pipelining. |
 | `replica_delay_us 0` | Added one-way consensus delivery delay in whole microseconds, from 0 to 1,000,000. Omit for normal delivery. |
 | `batch_size 100` | Eligible writes per proposal. The serialized batch including its header must fit in 90,000 bytes. |
-| `input_window_batches 8` | Maximum active write batches per replica, from 1 to 1,000,000. Use `--input-window-batches 2` with `scripts/local.py` to reproduce the earlier limit. |
+| `input_window_batches 8` | Maximum active write batches per replica, from 1 to 1,000,000. Both run notebooks explicitly set 14. Use `--input-window-batches 2` with `scripts/local.py` to reproduce the earlier limit. |
 | `in_flight 400` | Total window split equally across client processes. Use at least one batch, up to 1,000,000 writes. |
 | `client_threads 2` | Worker count, from 1 to 256. The total window must divide evenly across these workers. |
 | `warmup_seconds 2` | Time to run before counting ACKs. Zero skips warmup. |

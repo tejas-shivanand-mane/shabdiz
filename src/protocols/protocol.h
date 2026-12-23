@@ -12,6 +12,9 @@ struct Replica;
 struct Protocol
 {
     virtual ~Protocol() = default;
+    // Multi-shot protocols start an isolated instance from the committed
+    // boundary. Single-shot protocols already use distinct batch numbers.
+    virtual std::unique_ptr<Protocol> nextEpoch() { return {}; }
     virtual void start() {}
     virtual void inputAvailable() = 0;
     virtual void workloadFinished(uint64_t) {}
