@@ -91,7 +91,8 @@ def check_reports(root):
         folder = root / "gcp" / study
         figures = []
         namespace = offline(cell.replace('RESULTS = "results"', 'RESULTS = "no-results"'))
-        with patch.dict(namespace, FORMATS=(), display=figures.append, PROTOCOLS=list(namespace["NAMES"])):
+        formats = ("png", "pdf") if study == "communication" else ()
+        with patch.dict(namespace, FORMATS=formats, display=figures.append, PROTOCOLS=list(namespace["NAMES"])):
             summary = namespace["analyze"](folder)
         assert len(summary) == 2
         data = pd.read_csv(folder / "analysis/summary.csv")
@@ -127,9 +128,13 @@ def check_reports(root):
         seconds = pd.read_csv(folder / "analysis/seconds.csv")
         assert trials.trial.is_unique and set(seconds.trial) == set(trials.trial) == {1, 2}
         assert list(seconds.groupby("trial").size()) == [4, 4]
-        assert len(figures) == {"memory": 6, "communication": 4, "outstanding": 3, "outstanding_four_regions": 3}.get(study, 2)
+        assert len(figures) == {"memory": 6, "outstanding": 3, "outstanding_four_regions": 3}.get(study, 2)
         if study == "communication":
-            assert all(fig.axes[0].patches for fig in figures)
+            assert all(len(fig.axes[0].get_yticklabels()) == 2 for fig in figures)
+            plots = {p.relative_to(folder / "analysis").as_posix() for p in (folder / "analysis").rglob("*")
+                     if p.suffix in (".pdf", ".png")}
+            assert plots == {f"{metric}_per_committed_txn.{ext}"
+                             for metric in ("bytes", "messages") for ext in formats}
         elif study in ("client_vms", "outstanding", "size", "size_four_regions", "outstanding_four_regions", "delay"):
             assert all(len(fig.axes[0].lines) == 1 and len(fig.axes[0].lines[0].get_xdata()) == 2
                        for fig in figures)
