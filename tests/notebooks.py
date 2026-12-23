@@ -1040,6 +1040,24 @@ def check_plot_protocols(analysis, trials):
     data = pd.DataFrame(trials)
     with patch.dict(analysis, PROTOCOLS=[]):
         assert analysis["plot_rows"](data).empty
+    if analysis["STUDY"] == "communication":
+        rows = data.iloc[:2].copy()
+        rows["comparison_group"] = [1, 2]
+        for i, kind in enumerate(analysis["CATEGORIES"], 1):
+            rows[kind + "_bytes_per_committed_txn"] = [i, 2 * i]
+        rows["bytes_per_committed_txn"] = [10, 20]
+        rows["messages_per_committed_txn"] = [1.25, 2.5]
+        shown = []
+        with patch.dict(analysis, FORMATS=(), display=shown.append):
+            analysis["communication_plots"](rows, None, True)
+        fig, = shown
+        byte_ax, message_ax = fig.axes
+        assert byte_ax.get_shared_y_axes().joined(byte_ax, message_ax)
+        assert len(byte_ax.get_yticklabels()) == 2 and byte_ax.yaxis_inverted()
+        assert len(byte_ax.containers) == 4
+        assert [sum(bars[i].get_width() for bars in byte_ax.containers) for i in range(2)] == [10, 20]
+        assert [bar.get_width() for bar in message_ax.patches] == [1.25, 2.5]
+        return
     if analysis["PLATFORM"] != "local" or analysis["STUDY"] not in ("throughput", "failure"):
         return
     data = data.assign(analysis_start=data.start, analysis_end=data.end)

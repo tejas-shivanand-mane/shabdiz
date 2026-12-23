@@ -349,9 +349,11 @@ numbers of writes in the same time.
 The matching postprocessing cell writes per-trial measurements to
 `analysis/trials.csv` and means and sample standard deviations to
 `analysis/summary.csv`. It normalizes each repetition before averaging.
-The figures show stacked bytes per committed transaction
-(`bytes_per_committed_txn`) and messages per committed transaction
-(`messages_per_committed_txn`) for the selected `PROTOCOLS`. The tables
+Both postprocessing notebooks display the summary table and a single
+figure for the selected `PROTOCOLS`. Panel (a) shows bytes per committed
+transaction stacked by category. Panel (b) shows messages per committed
+transaction in the same row order. The figure is saved as
+`analysis/communication_per_committed_txn.pdf` and `.png`. The tables
 retain raw totals for every verified mode. With `RESUME=False`, GCP section 5
 replaces each selected configuration when its first repetition starts.
 Use `RESUME=True` to skip matching, fully verified configurations.

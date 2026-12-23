@@ -103,8 +103,7 @@ def check_reports(root):
         if study == "communication":
             assert (data.bytes_per_committed_txn > 0).all()
             assert (data.messages_per_committed_txn - data.total_messages / data.committed_transactions).abs().max() < 1e-9
-            assert {fig.axes[0].get_xlabel() for fig in figures} == {
-                "Bytes per committed transaction", "Messages per committed transaction"}
+            assert [ax.get_xlabel() for ax in figures[0].axes] == ["(a) Bytes", "(b) Messages"]
             assert (data.total_bytes == data.proposal_bytes + data.voting_bytes +
                     data.recovery_bytes + data.control_bytes).all()
         if study == "client_vms":
@@ -128,13 +127,12 @@ def check_reports(root):
         seconds = pd.read_csv(folder / "analysis/seconds.csv")
         assert trials.trial.is_unique and set(seconds.trial) == set(trials.trial) == {1, 2}
         assert list(seconds.groupby("trial").size()) == [4, 4]
-        assert len(figures) == {"memory": 6, "outstanding": 3, "outstanding_four_regions": 3}.get(study, 2)
+        assert len(figures) == {"communication": 1, "memory": 6, "outstanding": 3, "outstanding_four_regions": 3}.get(study, 2)
         if study == "communication":
             assert all(len(fig.axes[0].get_yticklabels()) == 2 for fig in figures)
             plots = {p.relative_to(folder / "analysis").as_posix() for p in (folder / "analysis").rglob("*")
                      if p.suffix in (".pdf", ".png")}
-            assert plots == {f"{metric}_per_committed_txn.{ext}"
-                             for metric in ("bytes", "messages") for ext in formats}
+            assert plots == {f"communication_per_committed_txn.{ext}" for ext in formats}
         elif study in ("client_vms", "outstanding", "size", "size_four_regions", "outstanding_four_regions", "delay"):
             assert all(len(fig.axes[0].lines) == 1 and len(fig.axes[0].lines[0].get_xdata()) == 2
                        for fig in figures)
