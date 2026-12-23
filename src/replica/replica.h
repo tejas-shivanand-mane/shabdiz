@@ -16,6 +16,10 @@ struct Replica : Network::Handler
     uint64_t early = 0;
 
     Replica(Config const& config, unsigned id, Network& network, std::string const& keyDir);
+#ifdef ENABLE_CRASH_INJECTION
+    void scheduleCrash(std::string const& role, unsigned second, unsigned cutoff);
+    void checkCrash(bool proposing, uint64_t slot, uint64_t view, unsigned leader) const;
+#endif
     void ready() override;
     void receive(unsigned from, Tag tag, Reader& frame) override;
     void unavailable(std::set<unsigned> const& missing) override
@@ -24,6 +28,9 @@ struct Replica : Network::Handler
         if (!resultSent && config.skipFailedLeaders)
             protocol->unavailable(missing.size() <= config.count() - config.quorum()
                                       ? missing : std::set<unsigned>{});
+#ifdef ENABLE_CRASH_INJECTION
+        checkRole();
+#endif
     }
     void tick() override;
 
@@ -34,6 +41,16 @@ struct Replica : Network::Handler
     bool valid(std::string const& batch);
 
   private:
+#ifdef ENABLE_CRASH_INJECTION
+    bool targetLeader = false, waitingForFollower = false;
+    unsigned crashSecond = 0;
+    Clock::time_point due{}, expires{};
+    void checkRole() const
+    {
+        if (waitingForFollower)
+            protocol->checkFollower();
+    }
+#endif
     std::unique_ptr<Protocol> protocol;
     workload::Frontier committed;
     std::unordered_map<std::string, std::string> values;

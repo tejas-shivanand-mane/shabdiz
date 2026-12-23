@@ -17,6 +17,10 @@ struct Protocol
     virtual void workloadFinished(uint64_t) {}
     virtual void receive(unsigned from, Reader& message) = 0;
     virtual void unavailable(std::set<unsigned> const&) {}
+#ifdef ENABLE_CRASH_INJECTION
+    // Inspect the local active instance on the consensus event loop.
+    virtual void checkFollower() const = 0;
+#endif
     virtual void tick() = 0;
 };
 

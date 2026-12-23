@@ -10,7 +10,7 @@ from scripts.analysis import analyze
 from scripts.experiments import run
 from scripts.results import case_path, prepare_run, results_folder
 from scripts.studies import BASELINES, GCP, LOCAL, plan, config
-from scripts.records import verify_communication
+from scripts.records import verify_communication, verify_crashes
 
 
 def expect_rejection(action):
@@ -24,7 +24,7 @@ def expect_rejection(action):
 def plans():
     cloud = {s:plan(s,"gcp") for s in GCP}
     assert {k:len(v) for k,v in cloud.items()} == dict(client_vms=8,outstanding=24,size=10,
-        outstanding_four_regions=9, size_four_regions=3,failure=1,communication=9,
+        outstanding_four_regions=9, size_four_regions=3,failure=2,communication=9,
         collection_rounds=1,collection_latency=5,collection_size=4,memory=4,delay=32)
     vm, sweep = cloud["client_vms"], cloud["outstanding"]
     assert [t["active_clients"] for t in vm] == [8]*4 + [4]*4
@@ -101,6 +101,12 @@ def plans():
                     dict(placement_seed=-1), dict(placement_seed=True)]:
         expect_rejection(lambda:plan("size_two_regions","gcp",**invalid))
     assert [t["replicas"] for t in cloud["collection_size"]] == [24,16,8,4]
+    assert [t["crash_mode"] for t in cloud["failure"]] == ["non_leader", "leader"]
+    assert len(set(map(case_path, cloud["failure"]))) == 2
+    for bad in ([], [(1, 1), (1, 2)], [(2, 1), (1, 2)], [(1, 1), (2, 1)]):
+        expect_rejection(lambda: plan("failure", "gcp", crashes=bad))
+    for bad in ([], ["unknown"], ["leader", "leader"]):
+        expect_rejection(lambda: plan("failure", "local", crash_modes=bad))
     assert cloud["failure"][0]["events"] == [(100,5),(120,6),(140,7)]
     assert {(t["start"],t["end"],t["duration"]) for t in cloud["communication"]} == {(110,150,210)}
     assert all(t["replica_zones"]==["us-west1-b"]*5+[t["remote"]]*5 for t in cloud["collection_latency"])
@@ -112,6 +118,22 @@ def plans():
     assert plan("load","local",loads=[(3,1,100)])[0]["active_clients"] == 3
     expect_rejection(lambda:plan("reads","gcp",ratios=[101]))
     print(f"Verified {sum(map(len,cloud.values()))} GCP trial definitions and all local plans")
+
+
+def crash_checks():
+    trial = plan("failure", "local", protocols=["shabdiz"], crashes=[(2, 1)],
+                 start=0, duration=7, crash_modes=["leader"])[0]
+    window = [dict(second=i, acked_ops=0 if i == 6 else 100) for i in range(1, 8)]
+    line = "[CRASH] second=2 replica=1 unix_ms=5150 role=leader leader=1 slot=10 view=10"
+    result, records = {}, {}
+    verify_crashes(trial, line, 1000, window, result, records)
+    assert records["crashes"][0]["delay_ms"] == 2150
+    assert result["post_crash_seconds"] == 2 and result["post_crash_ops_sec"] == 50
+    assert result["post_crash_zero_seconds"] == 1
+    for invalid in ["", line + "\n" + line, line.replace("5150", "2999"),
+                    line.replace("5150", "7000"), line.replace("leader=1", "leader=2"),
+                    line.replace("role=leader", "role=non_leader")]:
+        expect_rejection(lambda: verify_crashes(trial, invalid, 1000, window, {}, {}))
 
 
 def path_checks():
@@ -195,14 +217,14 @@ def process_checks():
         summary = analyze("failure",results=tmp,show=False)
         assert (summary.post_crash_ops_sec>0).all()
         assert (path/"analysis/post_crash.csv").exists() and (path/"analysis/paired.csv").exists()
-        folder = path/"iths"/"n4_load300_2x2x75_crash1at1"/"repeat-01"
+        folder = path/"iths"/"n4_load300_2x2x75_crash1at1_leader"/"repeat-01"
         result = json.loads((folder/"verified.json").read_text())
         assert result["verified_ids"]=="2,3,4" and result["active_clients"]==2
         assert result["post_crash_ops_sec"]==json.loads((folder/"client.json").read_text())["post_crash_ops_sec"]
         first = {p: p.stat().st_mtime_ns for p in folder.iterdir()}
         run("failure",execute=True,results=tmp,protocols=["shabdiz"],sizes=[4],
             crashes=[(1,1)],duration=4,iths_delta_ms=20,loads=[(2,2,75)])
-        assert len(analyze("failure", results=tmp, show=False)) == 2
+        assert len(analyze("failure", results=tmp, show=False)) == 3
         assert (path/"analysis/paired.csv").exists()
         assert all(p.stat().st_mtime_ns == m for p, m in first.items())
         log = folder/"local.log"
@@ -230,6 +252,7 @@ def process_checks():
 
 if __name__=="__main__":
     plans()
+    crash_checks()
     communication_checks()
     path_checks()
     process_checks()

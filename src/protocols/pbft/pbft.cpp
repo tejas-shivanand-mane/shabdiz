@@ -15,6 +15,13 @@ class PBFT final : public Protocol
     PBFT(Replica& node, std::string const& keyDir)
         : engine(node, Keys::load(node.self, node.config.count(), keyDir)) {}
 
+#ifdef ENABLE_CRASH_INJECTION
+    void checkFollower() const override
+    {
+        if (!engine.changing)
+            engine.owner.checkCrash(false, engine.seq, engine.view, engine.leader(engine.view));
+    }
+#endif
     void inputAvailable() override { engine.input(); }
     void unavailable(std::set<unsigned> const& missing) override { engine.suspect(missing); }
     void tick() override { engine.tick(); }

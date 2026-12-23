@@ -124,6 +124,10 @@ class ForgetIT final : public Protocol
         }
         for (auto const& msg : engine.takeOutgoing())
         {
+#ifdef ENABLE_CRASH_INJECTION
+            if (msg.kind == Engine::Prepare && seq == node.executed + 1)
+                node.checkCrash(true, seq, msg.view, engine.leader(msg.view));
+#endif
             if (msg.kind == Engine::Prepare)
                 ++node.proposals;
             for (auto id : members)
@@ -166,6 +170,18 @@ class ForgetIT final : public Protocol
     explicit ForgetIT(Replica& replica)
         : node(replica), members(node.config.members()) {}
 
+#ifdef ENABLE_CRASH_INJECTION
+    void checkFollower() const override
+    {
+        auto seq = node.executed + 1;
+        auto it = slots.find(seq);
+        if (it == slots.end() || !it->second.engine)
+            return node.checkCrash(false, seq, 1, leader(seq));
+        auto& engine = *it->second.engine;
+        auto v = engine.state().view;
+        node.checkCrash(false, seq, v, engine.leader(v));
+    }
+#endif
     void inputAvailable() override { advance(); }
 
     void unavailable(std::set<unsigned> const& suspects) override

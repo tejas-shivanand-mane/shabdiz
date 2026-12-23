@@ -92,6 +92,10 @@ class ITHS final : public Protocol
             for (auto const& out : core->takeOutgoing())
             {
                 auto const& m = out.message;
+#ifdef ENABLE_CRASH_INJECTION
+                if (m.kind == Core::Propose)
+                    node.checkCrash(true, seq, m.view, core->leader(m.view));
+#endif
                 node.proposals += m.kind == Core::Propose;
                 Writer w(Tag::Consensus);
                 w.u64(seq);
@@ -114,6 +118,13 @@ class ITHS final : public Protocol
 
   public:
     explicit ITHS(Replica& n) : node(n), delta(n.config.deltaMs) {}
+#ifdef ENABLE_CRASH_INJECTION
+    void checkFollower() const override
+    {
+        if (core && core->view())
+            node.checkCrash(false, node.executed + 1, core->view(), core->leader(core->view()));
+    }
+#endif
     void inputAvailable() override { drive(); }
     void unavailable(std::set<unsigned> const& suspects) override
     {

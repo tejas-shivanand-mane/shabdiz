@@ -11,12 +11,21 @@ main(int argc, char** argv)
     std::signal(SIGPIPE, SIG_IGN);
     try
     {
+#ifdef ENABLE_CRASH_INJECTION
+        bool inject = argc == 7;
+        if (inject)
+            argc = 4;
+#endif
         if (argc < 3 || argc > 4)
             throw std::runtime_error("Usage: bench CONFIG client|load-INDEX|REPLICA_ID [KEYS_ROOT]");
         auto config = Config::load(argv[1]);
         std::string_view role = argv[2];
         unsigned id = 0;
         std::string root = argc == 4 ? argv[3] : "keys";
+#ifdef ENABLE_CRASH_INJECTION
+        if (inject && (role == "client" || role.starts_with("load-")))
+            throw std::runtime_error("Only replicas can be crash targets");
+#endif
         if (role.starts_with("load-"))
         {
             auto last = role.data() + role.size();
@@ -43,6 +52,10 @@ main(int argc, char** argv)
         else
         {
             Replica replica(config, id, network, keyDir);
+#ifdef ENABLE_CRASH_INJECTION
+            if (inject)
+                replica.scheduleCrash(argv[4], std::stoul(argv[5]), std::stoul(argv[6]));
+#endif
             network.run(replica);
         }
         return 0;

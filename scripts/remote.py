@@ -7,13 +7,19 @@ import sys
 import time
 
 
-def main(role, start, crash, timeout):
+def main(role, start, crash, timeout, *options):
     if start:
         with Path("build/gcp/run.conf").open("a") as stream:
             stream.write(f"start_unix_ms {start}\n")
-    child = subprocess.Popen(["build/bench", "build/gcp/run.conf", role, "build/gcp/keys"])
+    binary = "build/bench_failure" if options else "build/bench"
+    child = subprocess.Popen([binary, "build/gcp/run.conf", role, "build/gcp/keys", *options[1:]])
     try:
         print("[BOOT]", role, file=sys.stderr, flush=True)
+        if options:
+            code = child.wait(timeout=timeout)
+            if code != (99 if crash else 0):
+                raise RuntimeError(f"Unexpected exit {code} for {role}")
+            return 0
         if not crash:
             return child.wait(timeout=timeout)
         due = start / 1000 + crash
@@ -37,4 +43,4 @@ def main(role, start, crash, timeout):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1], *map(int, sys.argv[2:])))
+    sys.exit(main(sys.argv[1], *map(int, sys.argv[2:5]), *sys.argv[5:]))

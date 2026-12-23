@@ -83,7 +83,12 @@ def check_local_study(study, state, analysis):
     assert state["TIMELINE"] == analysis["TIMELINE"]
     if study in ("throughput", "failure"):
         assert state["TIMELINE"]
-        assert [t["mode"] for t in trials] == BASELINES
+        if study == "failure":
+            assert [t["mode"] for t in trials if t["crash_mode"] == "leader"] == BASELINES
+            assert [t["mode"] for t in trials if t["crash_mode"] == "non_leader"] == [
+                m for m in BASELINES if m not in ("iths", "pbft_fixed")]
+        else:
+            assert [t["mode"] for t in trials] == BASELINES
         for t in trials:
             assert t["events"] == ([(12, 1)] if study == "failure" else [])
             assert (t["in_flight"], t["start"], t["end"]) == (400, 2, 23)
@@ -389,7 +394,7 @@ def check_layouts(state, analysis):
     for fig in figures:
         ax = fig.axes[0]
         assert len(ax.patches) == 2 and ax.get_xticklabels()[0].get_text().startswith("TetraBFT")
-        assert all(z in ax.get_title() for z in zones)
+        assert ax.get_title() == ""  # Deployment details are now in the caption.
 
 
 def check_size_sweep(state, analysis):
@@ -725,12 +730,12 @@ def check_four_region_calibration(state, analysis):
     assert uneven == choices[1:] and "repeat counts differ" in text
     assert not load_output(analysis, single.assign(load_candidate=False))[1]
     figures = []
-    with patch.dict(analysis, FORMATS=(), PROTOCOLS=["tetrabft", "shabdiz"], display=figures.append):
+    with patch.dict(analysis, LABEL_LOADS=True, FORMATS=(), PROTOCOLS=["tetrabft", "shabdiz"], display=figures.append):
         analysis["curves"](analysis["plot_rows"](stats[stats.placement_id == "alternating"]), None, True)
     assert len(figures) == 3
     for fig in figures:
         ax = fig.axes[0]
-        assert all(z in ax.get_title() for z in options["regions"])
+        assert ax.get_title() == ""  # Deployment details are now in the caption.
         assert len(ax.get_legend_handles_labels()[1]) == 2
     for fig in figures[:2]:
         assert [list(c.lines[0].get_xdata()) for c in fig.axes[0].containers] == [[400, 600, 800]] * 2
@@ -801,7 +806,7 @@ def check_load_overview(analysis):
             assert all(len(line.get_xdata()) == 6 for line in ax.lines)
             assert len({line.get_color() for line in ax.lines}) == 7
             labels = [text.get_text() for text in ax.get_legend().get_texts()]
-            assert sorted(labels) == sorted(f"{analysis['NAMES'][mode]} · n=16 · VMs=1 · threads/VM=2" for mode in modes)
+            assert sorted(labels) == sorted(analysis["LEGEND"][mode] for mode in modes)
         for figure in shown[:2]:
             ax = figure.axes[0]
             assert list(ax.get_xticks()) == expected
@@ -825,7 +830,7 @@ def check_load_overview(analysis):
         for figure in shown:
             ax = figure.axes[0]
             assert len(ax.lines) == 2 and all(len(line.get_xdata()) == 6 for line in ax.lines)
-            assert [t.get_text() for t in ax.get_legend().get_texts()] == ["Shabdiz · n=16 · VMs=1 · threads/VM=2", "Forget-IT · n=16 · VMs=1 · threads/VM=2"]
+            assert [t.get_text() for t in ax.get_legend().get_texts()] == ["Shabdiz", "Forget-IT"]
         pd.testing.assert_frame_equal(filtered, summary)
         assert {p: p.read_bytes() for p in out.rglob("*.csv")} == csvs
         assert json.loads((out / "settings.json").read_text())["plot_protocols"] == selected
@@ -836,7 +841,7 @@ def check_load_overview(analysis):
         # An additional layout at one load must not split every other load.
         extra = saved[saved.in_flight == 150].assign(active_clients=2, threads_per_client=1)
         duplicate = pd.concat([saved, extra], ignore_index=True)
-        segments = analysis["curve_segments"](duplicate)
+        segments = analysis["curve_segments"](duplicate, "in_flight")
         assert sum(len(points) for points, _ in segments) == 49
         lines = [points for points, style in segments if style.get("linestyle") != "none"]
         assert len(lines) == 7
@@ -873,7 +878,9 @@ def check_load_overview(analysis):
         save(client, raw)
         shown.clear()
         with patch.dict(analysis, FORMATS=(), display=shown.append, PROTOCOLS=["shabdiz"], PLOT_UTILIZATION=True):
-            mixed = analysis["analyze"](root)
+            with redirect_stdout(StringIO()) as output:
+                mixed = analysis["analyze"](root)
+        assert "Shabdiz used 2 batches at 100" in output.getvalue()
         assert set(mixed.input_window_batches) == {2, 8}
         assert mixed[mixed.input_window_batches == 2].real_proposals.notna().all()
         assert mixed[mixed.input_window_batches == 8].pipeline_utilization_pct.eq(100).all()
@@ -883,7 +890,6 @@ def check_load_overview(analysis):
             ax = fig.axes[0]
             assert len(ax.lines) == 1 and len(ax.lines[0].get_xdata()) == 6
             assert len(ax.get_legend().get_texts()) == 1
-            assert any("Shabdiz used 2 batches at 100" in text.get_text() for text in ax.texts)
         assert list(shown[0].axes[0].lines[0].get_xdata()) == expected
         assert list(shown[2].axes[0].lines[0].get_ydata()) == [100] * 6
         assert len(pd.read_csv(out/"group-01/paired.csv")) == 29
@@ -1061,16 +1067,22 @@ def check_plot_protocols(analysis, trials):
     if analysis["PLATFORM"] != "local" or analysis["STUDY"] not in ("throughput", "failure"):
         return
     data = data.assign(analysis_start=data.start, analysis_end=data.end)
+    if analysis["STUDY"] == "failure":
+        data["crash_times_s"] = [[12.25]] * len(data)
     times = pd.DataFrame([dict(trial=t["trial"], second=s, acked_ops=100)
                           for t in trials for s in (1, 2)])
     shown = []
     with patch.dict(analysis, PROTOCOLS=["forget_it", "shabdiz"], FORMATS=(), display=shown.append):
         analysis["timelines"](analysis["plot_rows"](data), times, None, True, None)
+    if analysis["STUDY"] == "failure":
+        assert len(shown) == 1 and len(shown[0].axes) == 2
+        for panel in shown[0].axes:
+            assert panel.get_legend_handles_labels()[1] == ["Forget-IT", "Shabdiz"]
+            assert any(list(line.get_xdata()) == [12.25] for line in panel.lines)
+        return
     assert len(shown) == 1 and len(shown[0].axes) == 1  # No separate IT-HS panel.
     labels = shown[0].axes[0].get_legend_handles_labels()[1]
     assert [label for label in labels if label in analysis["NAMES"].values()] == ["Forget-IT", "Shabdiz"]
-    if analysis["STUDY"] == "failure":
-        assert "R1 stopped at 12 s" in labels
 
 
 def check(platform, studies):
@@ -1106,8 +1118,8 @@ def check(platform, studies):
             check_gcp_source(state)
             check_gcp_commands(state["Fleet"])
         analysis = offline(report)
-        assert analysis["FIGSIZE"] == (12, 8) and analysis["DPI"] == 150
-        assert abs(analysis["BASE_FONT_SIZE"] - 28.8) < 1e-8
+        assert analysis["DPI"] == 150 and all(x > 0 for x in analysis["FIGSIZE"])
+        assert "STYLE" in analysis and "# ---- Edit the plots here ----" in report
         if platform == "gcp":
             assert set(analysis["PROTOCOLS"]) <= set(analysis["NAMES"])
             analysis["PROTOCOLS"] = list(analysis["NAMES"])

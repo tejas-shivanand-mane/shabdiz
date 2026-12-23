@@ -291,6 +291,10 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
         round.proposal = std::move(b);
         ++node.proposals;
         node.emptyProposals += round.proposal.data.empty();
+#ifdef ENABLE_CRASH_INJECTION
+        if (r > finalized)
+            node.checkCrash(true, r, s.view, leader(r, s.view));
+#endif
         send(s.view ? Retry : Proposal, r, s.view, round.proposal);
     }
 
@@ -429,6 +433,22 @@ template <class Node, class Timer = Clock> class TetraBFT final : public Protoco
     // Connection setup is outside the first round's time budget.
     void start() override { slots.at(1).entered = Timer::now(); }
     void tick() override { drive(true); }
+#ifdef ENABLE_CRASH_INJECTION
+    void checkFollower() const override
+    {
+        auto r = notarized + 1;
+        auto slot = slots.find(r);
+        if (slot == slots.end())
+            return;
+        // The pipelined child can already be active before notarization.
+        auto child = slots.find(r + 1);
+        if (child != slots.end() && child->second.entered &&
+            leader(r + 1, child->second.view) == node.self)
+            return;
+        auto v = slot->second.view;
+        node.checkCrash(false, r, v, leader(r, v));
+    }
+#endif
     void inputAvailable() override { drive(); }
     void unavailable(std::set<unsigned> const& suspects) override
     {

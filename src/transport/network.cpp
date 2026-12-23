@@ -432,6 +432,17 @@ Network::post(std::function<void()> callback)
     asio::post(impl->io, std::move(callback));
 }
 
+#ifdef ENABLE_CRASH_INJECTION
+void
+Network::at(Clock::time_point when, std::function<void()> callback)
+{
+    auto timer = std::make_shared<asio::steady_timer>(impl->io, when);
+    timer->async_wait([timer, callback = std::move(callback)](asio::error_code ec) {
+        if (!ec)
+            callback();
+    });
+}
+#endif
 Network::DelayStats
 Network::delayStats() const
 {

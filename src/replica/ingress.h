@@ -30,6 +30,9 @@ class Ingress
     void readWorker();
 
   public:
+#ifdef ENABLE_CRASH_INJECTION
+    std::function<void(uint64_t, Clock::time_point)> firstRequest;
+#endif
     workload::ClientOpWindow window;
     uint64_t received = 0;
     unsigned closed = 0;

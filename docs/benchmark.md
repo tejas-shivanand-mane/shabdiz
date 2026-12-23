@@ -84,7 +84,7 @@ The run cells build, execute, verify and plot when `EXECUTE=True`. Use
 | Cell | Default run | Main outputs |
 | --- | --- | --- |
 | 1. Throughput over time | All eight modes, 400 outstanding writes, 23 s per mode | Confirmed operations per second, `throughput_by_second.csv` |
-| 2. One crash | Same workload, stop replica 1 at 12 s, verify replicas 2–4 | Timeline with crash marker, before and after rates in `post_crash.csv` |
+| 2. Role-based crashes | Same workload, target replica 1 from 12 s, verify replicas 2–4 | Non-leader and leader panels, observed exits in `events.csv`, rates in `post_crash.csv` |
 | 3. Collection | Shabdiz, 300 outstanding, force 0, 5, 50, 100 or 300 rounds after 5 s | Throughput, latency and collection events |
 | 4. Memory | Shabdiz, 200 outstanding, sample replica 2 in four pruning and vote scenarios | Resident memory and retained ballots by elapsed time and view |
 | 5. Pipelining | Shabdiz on and off, 400 outstanding, 0, 5 and 10 ms added one-way delay, three repetitions | Throughput, latency and paired gains by delay in `pipeline_summary.csv` |
@@ -94,8 +94,8 @@ The run cells build, execute, verify and plot when `EXECUTE=True`. Use
 The first two cells cover Shabdiz, IT-HS, both PBFT primary policies,
 TetraBFT, both Simple-IT variants and Forget-IT. They exclude the first
 two seconds from the summary and show the entire timeline. The failure
-table compares [2, 12) with [13, 23), excluding the second containing the
-crash. Each surviving replica must verify the same history.
+table compares [2, 12) with [13, 23) if the exit occurs during second
+[12, 13). A later exit shifts the analysis boundaries. Each surviving replica must verify the same history.
 
 Cell 5 alternates the first mode and reverses the delay order on
 even repetitions. It matches on and off trials within each repetition.
@@ -369,7 +369,7 @@ Both local and GCP runs store data under
 `results/<platform>/<study>/<protocol>/<configuration>/repeat-01/`.
 A configuration includes the replica count, total load, client layout
 and the study's varying settings. Examples include read percentage,
-crash schedule, collection rounds, memory scenario, zones and delay.
+crash schedule and role, collection rounds, memory scenario, zones and delay.
 Pipeline modes use separate `shabdiz` and `shabdiz_off` folders.
 
 To retry one point in GCP section 1B, keep the original timing and place
@@ -514,17 +514,56 @@ python3 scripts/local.py --protocol pbft_rotating
 
 The experiment models **crash-stop** faults with a connected surviving
 quorum. For `f = floor((n-1)/3)`, the runner accepts up to `f` crashes.
-All protocols keep the same membership and quorum of `n-f`. The supervisor
-kills processes at the requested client seconds. It gives the replicas no
-advance notice of whom it will kill. Dropping a connection to a peer is a
-local suspicion. Each protocol still requires its own quorum evidence.
+All protocols keep the same membership and quorum of `n-f`. A disconnect
+is a local suspicion. Each protocol still requires its own quorum evidence.
 
-The local failure cell defaults to one crash in four replicas. For a separate
-ten-replica experiment with three crashes, use the following settings.
+Local section 2 uses four replicas and `crashes=[(12, 1)]`. GCP section 4
+uses ten replicas and `crashes=[(100, 5), (120, 6), (140, 7)]`. Each
+pair specifies the earliest client second and the exact target replica.
+Use `crash_modes=["non_leader", "leader"]` for both trials or keep one
+entry. Each starts fresh processes. The GCP runner reuses the fleet.
+The order reverses on even repetitions. Each role has its own result
+folder, replacement and resume identity.
+
+* **Non-leader.** The target exits when its local state identifies another
+  leader at or after the deadline. TetraBFT also checks for leadership
+  of an active child slot. PBFT waits for an installed view.
+* **Leader.** The target exits immediately before sending its first eligible
+  proposal at or after the deadline. If it already sent that proposal, it
+  waits for another opportunity. This measures losing a proposer before
+  dissemination. The recorded role is local to the target.
+
+PBFT fixed and IT-HS with `iths_rotate=False` start with primary 1.
+The planner explicitly skips non-leader schedules containing 1 and
+leader schedules that do not start at 1 and proceed in succession.
+For a four-node non-leader trial of these modes use `crashes=[(12, 2)]`.
+The planner never substitutes a replica or changes the rotation policy.
+
+Only the failure cells build `build/bench_failure` with
+`ENABLE_CRASH_INJECTION`. The target starts a monotonic timer on receipt
+of its first request from client 0. This includes initial client dispatch
+and network delay relative to the recorded client start. The process
+logs the event and calls `std::_Exit(99)` without cleanup. No crash-time
+SSH, polling of client logs or consensus messages are needed. The normal
+`build/bench` excludes the checks. For a local command-line trial use
+`make -j4 build/bench_failure` and add `--crash-mode leader` or
+`--crash-mode non_leader` to a `scripts/local.py --crash 1@4` invocation.
+The standalone command without a role retains timed kills.
+
+Schedule distinct replicas at strictly increasing seconds. A target must
+exit before the next scheduled event or, for the last event, before
+`end - 1`. A missed role, unexpected exit, incorrect survivor set, early
+timestamp or lack of post-crash progress invalidates the trial. Keep VM
+clocks synchronized. The reported delay uses the replica exit timestamp
+minus client 0's start time and the scheduled offset, so clock skew can
+affect it. Check `events.csv` for the role, leader, slot, view, elapsed
+seconds and delay in milliseconds.
+
+For a shorter local ten-replica experiment use
 
 ```python
 OPTIONS.update(sizes=[10], loads=[(1, 2, 200)], start=10, end=60, duration=60,
-               crashes=[(20, 1), (30, 2), (40, 3)], hints=True)
+               crashes=[(20, 5), (30, 6), (40, 7)], hints=True)
 ```
 
 Run a matched control with `hints=False`. This disables
@@ -553,10 +592,10 @@ results separate. The delay injector delays consensus frames only.
 TCP disconnects can reach replicas sooner than a delayed message.
 
 The main throughput and latency plots cover the measurement window,
-including outages. `post_crash.csv` reports throughput separately after
-the last scheduled kill. It excludes the one-second bucket immediately
-after that boundary because the supervisor acts on the client's completed
-second. It excludes warmup and includes subsequent seconds with zero ACKs.
+including outages. Dashed lines mark requested times and colored ticks
+mark observed exits. `post_crash.csv` compares full measured buckets
+before the first observed exit and after the last. It excludes the
+one-second bucket containing each boundary and keeps zero-ACK seconds.
 `post_crash_zero_seconds` counts these seconds per trial. Inspect the
 per-second logs for the transition itself. These buckets do not measure
 precise recovery latency. Retain failed trials and timeouts when reporting
@@ -564,9 +603,9 @@ availability. A missing result cannot be treated as a successful run.
 
 For comparisons, keep the same loads, batch size, hardware, delays and
 crash schedule. Include a healthy control, vary which IDs fail and repeat
-each setting. A scheduled ID
-may be a leader in one protocol and a follower in another. Separate
-targeted leader failures from fixed-ID experiments in the analysis.
+each setting. Keep roles separate. A follower at the time of failure can
+still miss future leadership turns. The role-based plots exclude older
+time-only trials.
 
 To check all nine settings with two crashes, run the optional matrix
 after building. It uses seven replicas, 2 ms injected delay, 400 outstanding

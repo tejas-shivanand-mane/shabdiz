@@ -53,6 +53,7 @@ class Loopback(Fleet):
         cmd = flag("command").replace(self.repo_dir, str(work))
         if "timedatectl" in cmd:
             return
+        cmd = cmd.replace("make -B -j2 build/bench_failure", "cp " + str(ROOT/"build/bench_failure") + " build/")
         cmd = cmd.replace("make -B -j2", "cp " + str(ROOT/"build/bench") + " build/")
         if "tar xzf" in cmd:
             assert not (work/"build/gcp/keys").exists()
@@ -116,7 +117,7 @@ def exercise(study_root, trials, revision):
                 checkout = root/vm["name"]/"shabdiz"
                 assert git(checkout, "rev-parse", "HEAD") == current == vm["revision"]
                 assert git(checkout, "branch", "--show-current") == "main"
-                assert (checkout/"build/bench").is_file()
+                assert (checkout / "build" / ("bench_failure" if t.get("crash_mode") else "bench")).is_file()
                 assert not list((checkout/"build/gcp").glob("*.tgz"))
                 assert not (checkout/"build/gcp/keys").exists()
             print("Verified", t["study"], t["mode"], t["active_clients"], t["events"])

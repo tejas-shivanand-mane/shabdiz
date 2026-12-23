@@ -22,7 +22,7 @@ CASES = {
     "outstanding_four_regions": dict(protocols=["shabdiz"], outstanding=[400, 600]),
     "size_four_regions": dict(protocols=["tetrabft"], sizes=[4, 7], placements=["contiguous"], repeats=1),
     "delay": dict(protocols=["shabdiz"], delays=[0, 5], repeats=1),
-    "failure": dict(protocols=["shabdiz", "pbft_fixed"], crashes=[(1, 1)], lead=4),
+    "failure": dict(protocols=["shabdiz"], crashes=[(1, 1)], lead=4),
     "communication": dict(protocols=["pbft_rotating", "shabdiz"]),
     "collection_rounds": dict(rounds=[0, 2], after=1),
     "collection_latency": dict(rounds=[2], after=1, remotes=["us-west1-b", "europe-west3-c"]),
@@ -127,6 +127,15 @@ def check_reports(root):
         seconds = pd.read_csv(folder / "analysis/seconds.csv")
         assert trials.trial.is_unique and set(seconds.trial) == set(trials.trial) == {1, 2}
         assert list(seconds.groupby("trial").size()) == [4, 4]
+        if study == "failure":
+            events = pd.read_csv(folder / "analysis/events.csv")
+            assert set(events.crash_mode) == {"non_leader", "leader"}
+            assert (events.role == events.crash_mode).all() and (events.delay_ms >= 0).all()
+            assert (events.leader == events.replica).equals(events.role == "leader")
+            assert (trials.post_crash_ops_sec > 0).all()
+            # The simulated resume uses a new image. Keep both comparisons separate.
+            assert len(figures) == 4 and all(len(fig.axes) == 1 for fig in figures)
+            continue
         assert len(figures) == {"communication": 1, "memory": 6, "outstanding": 3, "outstanding_four_regions": 3}.get(study, 2)
         if study == "communication":
             assert all(len(fig.axes[0].get_yticklabels()) == 2 for fig in figures)

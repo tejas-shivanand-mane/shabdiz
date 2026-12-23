@@ -140,6 +140,10 @@ Ingress::readWorker()
         if (sep == std::string::npos || data.find('|', sep + 1) != std::string::npos)
             throw std::runtime_error("Expected one requestId|transaction frame");
         auto requestId = std::stoull(data.substr(0, sep));
+#ifdef ENABLE_CRASH_INJECTION
+        if (!count && firstRequest)
+            firstRequest(requestId, Clock::now());
+#endif
         auto txn = Transaction::deserialize(data.substr(sep + 1));
         std::istringstream payload(txn.payload);
         std::string op;

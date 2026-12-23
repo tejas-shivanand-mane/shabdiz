@@ -242,6 +242,9 @@ template <class Node, class Clock = std::chrono::steady_clock> struct Engine
         p.value = required ? required->value : candidate;
         p.digest = valueDigest(p.valueView, p.value);
         p.proof.push_back(sign(Proposal, view, p.digest));
+#ifdef ENABLE_CRASH_INJECTION
+        owner.checkCrash(true, seq, view, leader(view));
+#endif
         ++owner.proposals;
         send(p);
         normal(self, p);

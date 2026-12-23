@@ -30,6 +30,9 @@ class Network
     void send(unsigned to, std::string const& data);
     void broadcast(std::string const& data);
     void post(std::function<void()> callback);
+#ifdef ENABLE_CRASH_INJECTION
+    void at(Clock::time_point when, std::function<void()> callback);
+#endif
     // Local timing of the delay injected before consensus delivery.
     struct DelayStats
     {

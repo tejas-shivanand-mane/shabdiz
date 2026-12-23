@@ -177,6 +177,9 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
                     s.hash = hash(current, parent, s.data);
                     ++node.proposals;
                     node.emptyProposals += s.data.empty();
+#ifdef ENABLE_CRASH_INJECTION
+                    node.checkCrash(true, current, current, owner);
+#endif
                     send(Proposal, current, s);
                     notify(current, s);
                 }
@@ -210,6 +213,12 @@ template <class Node, class Timer = Clock> class SimpleIT final : public Protoco
     // Connection setup is outside the first round's time budget.
     void start() override { entered = Timer::now(); }
     void tick() override { drive(current, true); }
+#ifdef ENABLE_CRASH_INJECTION
+    void checkFollower() const override
+    {
+        node.checkCrash(false, current, current, leader(current));
+    }
+#endif
     void inputAvailable() override { drive(current); }
     void unavailable(std::set<unsigned> const& suspects) override
     {

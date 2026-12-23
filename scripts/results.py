@@ -27,6 +27,8 @@ def case_path(t):
     if t["events"]:
         schedule = "-".join(f"{node}at{sec}" for sec, node in sorted(t["events"]))
         name += "_crash" + (schedule if len(schedule) <= 48 else hashlib.sha256(schedule.encode()).hexdigest()[:16])
+        if t.get("crash_mode"):
+            name += "_" + t["crash_mode"]
     if t["platform"] == "gcp":
         zones = t["replica_zones"]
         name += "_" + "_".join(t.get("placement_zones", zones[:1]))
@@ -191,6 +193,9 @@ def result_groups(root, platform, study):
         data = json.loads(path.read_text())
         require(data["platform"] == platform and data["study"] == study and
                 data["benchmark_version"] in (9, 10, 11, 12) and data["trials"], f"Unexpected manifest at {case}")
+        if study == "failure" and "crash_mode" not in data["trials"][0]:
+            print("Excluded earlier time-only failure study", case)
+            continue
         version = data["benchmark_version"]
         versions.add(version)
         require(all(("workload_seed" in t) == (version >= 10) and

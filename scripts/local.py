@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "build" / "bench"
 
 
-def run(config, ids, keys, crashes, warmup, duration, replica_log_dir=None):
+def run(config, ids, keys, crashes, warmup, duration, replica_log_dir=None, targets=None):
+    binary = BINARY.with_name("bench_failure") if targets else BINARY
     schedule = dict(crashes)
     samples = {}
     processes = {}
@@ -23,7 +24,7 @@ def run(config, ids, keys, crashes, warmup, duration, replica_log_dir=None):
     stopped = set()
     try:
         for role in reversed(ids):
-            cmd = [BINARY, config, str(role), keys]
+            cmd = [binary, config, str(role), keys, *(targets or {}).get(str(role), [])]
             if replica_log_dir is None:
                 processes[role] = subprocess.Popen(cmd)
             else:
@@ -35,9 +36,9 @@ def run(config, ids, keys, crashes, warmup, duration, replica_log_dir=None):
             # CLIENT_SEC records together even in a failure-free trial.
             aux_logs.append(keys.parent / (role + ".log"))
             with aux_logs[-1].open("w") as log:
-                processes[role] = subprocess.Popen([BINARY, config, role, keys], stderr=log)
+                processes[role] = subprocess.Popen([binary, config, role, keys], stderr=log)
         client = processes["client"] = subprocess.Popen(
-            [BINARY, config, "client", keys], stdout=subprocess.PIPE,
+            [binary, config, "client", keys], stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if crashes else None, text=True)
         # The client clock starts when the replicas are ready. Use its completed
         # seconds, including warmup, so startup time cannot shift the failures.
@@ -67,7 +68,11 @@ def run(config, ids, keys, crashes, warmup, duration, replica_log_dir=None):
                 code = process.poll()
                 if code is None:
                     continue
-                if code != 0:
+                if targets and str(role) in targets:
+                    if code != 99:
+                        raise SystemExit(f"Expected a role crash for {role}, got {code}")
+                    stopped.add(role)
+                elif code != 0:
                     if role not in stopped or code != -signal.SIGKILL:
                         raise SystemExit(f"{role} exited with code {code}")
                     print(f"Replica {role} exited with code {code}", file=sys.stderr)
@@ -82,8 +87,10 @@ def run(config, ids, keys, crashes, warmup, duration, replica_log_dir=None):
         verified = set(map(int, result["verified_ids"].split(",")))
         if verified != expected:
             raise SystemExit(f"Expected survivors {sorted(expected)}, verified {sorted(verified)}")
+        if targets:
+            schedule = {int(i): int(args[1]) for i, args in targets.items()}
         result["crashes"] = ",".join(f"{i}@{s}" for i, s in schedule.items()) or "none"
-        if schedule:
+        if schedule and not targets:
             for path in aux_logs:
                 for line in path.read_text().splitlines():
                     if line.startswith("[CLIENT_SEC] "):
@@ -131,9 +138,11 @@ def main():
     parser.add_argument("--input-window-batches", type=int, help="Active write batches per replica (default 8)")
     parser.add_argument("--crash", action="append", metavar="ID@SECOND", default=[],
                         help="Stop a local replica after a client second. Repeat up to f times.")
+    parser.add_argument("--crash-mode", choices=["leader", "non_leader"])
     args = parser.parse_args()
-    if not BINARY.is_file():
-        raise SystemExit("Run make -j4 first")
+    binary = BINARY.with_name("bench_failure") if args.crash_mode else BINARY
+    if not binary.is_file():
+        raise SystemExit(f"Run make -j4 build/{binary.name} first")
     ids = replica_ids(args.config)
     overrides = {"protocol": args.protocol, "pipeline": args.pipeline,
                  "catch_up": args.catch_up, "in_flight": args.in_flight,
@@ -168,12 +177,22 @@ def main():
         crashes[role] = second
     if len(crashes) > budget:
         parser.error(f"This configuration tolerates {budget} replica crashes")
+    targets = None
+    if args.crash_mode:
+        from studies import crash_args
+        end = duration - int(settings.get("cooldown_seconds", 0))
+        seconds = list(crashes.values())
+        if not seconds or seconds != sorted(set(seconds)) or seconds[-1] >= end - 1:
+            parser.error("Use increasing crash times and leave one full second after the last exit")
+        targets = crash_args(dict(events=[(s, i) for i, s in crashes.items()], end=end,
+                                  crash_mode=args.crash_mode))
+        crashes = {}
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "run.conf"
         config.write_text("\n".join(lines) + "\n")
         keys = Path(tmp) / "keys"
         generate(ids, keys, pbft=pbft, extra=extra_clients(config))
-        run(config, ids, keys, crashes, int(settings.get("warmup_seconds", 2)), duration, args.replica_log_dir)
+        run(config, ids, keys, crashes, int(settings.get("warmup_seconds", 2)), duration, args.replica_log_dir, targets)
 
 
 if __name__ == "__main__":

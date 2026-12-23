@@ -1,10 +1,62 @@
 #include "replica.h"
 
+#ifdef ENABLE_CRASH_INJECTION
+#include <cstdio>
+#include <cstdlib>
+
+void
+Replica::scheduleCrash(std::string const& role, unsigned second, unsigned cutoff)
+{
+    if ((role != "leader" && role != "non_leader") || !second || second >= cutoff)
+        throw std::invalid_argument("Invalid crash schedule");
+    targetLeader = role == "leader";
+    crashSecond = second;
+    // Request IDs interleave the global YCSB worker IDs. Only the first
+    // frame on client zero's connection starts the local monotonic clock.
+    ingress.firstRequest = [this, second, cutoff](uint64_t request, Clock::time_point start) {
+        if (request % config.clientThreads >= config.clientThreads / config.clients())
+            return;
+        network.post([this, second, cutoff, start] {
+            due = start + std::chrono::seconds(second);
+            expires = start + std::chrono::seconds(cutoff);
+            if (!targetLeader)
+                network.at(due, [this] {
+                    waitingForFollower = true;
+                    checkRole();
+                });
+            network.at(expires, [] {
+                throw std::runtime_error("Missed requested crash role");
+            });
+        });
+    };
+}
+
+void
+Replica::checkCrash(bool proposing, uint64_t slot, uint64_t view, unsigned leader) const
+{
+    if (!crashSecond || proposing != targetLeader || proposing != (leader == self) ||
+        !leader || due == Clock::time_point{})
+        return;
+    auto now = Clock::now();
+    if (now < due || now >= expires)
+        return;
+    std::fprintf(stderr, "[CRASH] second=%u replica=%u unix_ms=%llu role=%s leader=%u "
+                         "slot=%llu view=%llu\n",
+                 crashSecond, self, (unsigned long long)unixMs(),
+                 proposing ? "leader" : "non_leader", leader,
+                 (unsigned long long)slot, (unsigned long long)view);
+    std::fflush(stderr);
+    std::_Exit(99);
+}
+#endif
 Replica::Replica(Config const& cfg, unsigned id, Network& transport, std::string const& keyDir)
     : config(cfg), self(id), network(transport),
       committed(cfg.clientThreads), cache(cfg.batchSize, cfg.clientThreads),
       ingress(cfg, transport, [this] {
           protocol->inputAvailable();
+#ifdef ENABLE_CRASH_INJECTION
+          checkRole();
+#endif
       })
 {
     protocol = makeProtocol(*this, keyDir);
@@ -129,6 +181,9 @@ Replica::receive(unsigned from, Tag tag, Reader& frame)
     }
     else
         throw std::runtime_error("Unexpected replica message");
+#ifdef ENABLE_CRASH_INJECTION
+    checkRole();
+#endif
     reportIfFinished();
 }
 
@@ -138,6 +193,9 @@ Replica::tick()
     if (!resultSent)
     {
         protocol->tick();
+#ifdef ENABLE_CRASH_INJECTION
+        checkRole();
+#endif
         reportIfFinished();
     }
 }

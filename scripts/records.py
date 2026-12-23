@@ -89,6 +89,26 @@ def verify_communication(folder, t, result):
     return rows
 
 
+def verify_crashes(t, text, origin, window, r, records):
+    events = sorted(entries(text, "CRASH"), key=lambda e: e["unix_ms"])
+    require([(e["second"], e["replica"]) for e in events] == list(map(tuple, t["events"])),
+            "Missing, unexpected or out-of-order crash")
+    limits = [s for s, node in t["events"][1:]] + [t["end"] - 1]
+    for e, limit in zip(events, limits):
+        require(e["role"] == t["crash_mode"] and 1 <= e["leader"] <= t["replicas"] and
+                (e["replica"] == e["leader"]) == (e["role"] == "leader") and
+                e["slot"] > 0 and e["view"] >= 0, f"Wrong crash role or instance {e}")
+        elapsed = e["unix_ms"] - origin
+        require(e["second"] * 1000 <= elapsed < limit * 1000, f"Crash outside its time window {e}")
+        e.update(elapsed_s=elapsed / 1000, delay_ms=elapsed - e["second"] * 1000)
+    records["crashes"] = events
+    # Exclude the bucket containing the last exit, including millisecond rounding.
+    after = [s["acked_ops"] for s in window if s["second"] - 1 > events[-1]["elapsed_s"]]
+    require(after and sum(after), "No full post-crash bucket with progress")
+    r.update(crash_mode=t["crash_mode"], post_crash_seconds=len(after),
+             post_crash_zero_seconds=after.count(0), post_crash_ops_sec=sum(after) / len(after))
+
+
 def verify(folder, t):
     records = {}
     r = json.loads((folder / "client.json").read_text())
@@ -161,7 +181,9 @@ def verify(folder, t):
     require(ops > 0 and ops == r["acked_ops"] and abs(avg-r["mean_latency_ms"]) < .00006 and
             abs(ops/len(window)-r["throughput_ops_sec"]) < .00006, "Client measurement mismatch")
     records["seconds"] = seconds
-    if t["events"]:
+    if t.get("crash_mode"):
+        verify_crashes(t, text, origin, window, r, records)
+    elif t["events"]:
         after = [s["acked_ops"] for s in window if s["second"] > max(e[0] for e in t["events"])+1]
         r.update(post_crash_seconds=len(after), post_crash_zero_seconds=after.count(0),
                  post_crash_ops_sec=sum(after)/len(after) if after else None)

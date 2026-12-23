@@ -22,7 +22,9 @@ def local_trial(t, folder):
     path = folder/"run.conf"
     path.write_text(config(t, ips, extra))
     args = [sys.executable, ROOT/"scripts/local.py", path]
-    if t["study"] == "communication":
+    if t.get("crash_mode"):
+        args.extend(["--crash-mode", t["crash_mode"]])
+    if t["study"] == "communication" or t.get("crash_mode"):
         args.extend(["--replica-log-dir", folder])
     for second, node in t["events"]:
         args.extend(["--crash",f"{node}@{second}"])
@@ -88,7 +90,7 @@ def preview(trials, results=None):
         return df[["trial", "action", "repeat", "mode", "replicas", "active_clients", "threads_per_client",
                    "slots_per_thread", "in_flight", "max_async_per_client", "confirmations_required",
                    "input_window_batches", "duration", "start", "end"]]
-    return df[["trial","action","repeat","mode","replicas","active_clients","threads_per_client","in_flight",
+    return df[["trial","action","repeat","mode", *(["crash_mode"] if "crash_mode" in df else []), "replicas","active_clients","threads_per_client","in_flight",
                "max_async_per_client", "confirmations_required", "input_window_batches", "duration","start","end","read_percent","replica_delay_us","remote","events",
                "collection_rounds","memory_scenario"]]
 
@@ -125,7 +127,7 @@ def run(study, platform="local", *, execute=False, resume=False, cloud=None, res
     root = results_folder(results or ROOT/"results", platform, study)
     if platform == "local":
         from contextlib import nullcontext
-        subprocess.run(["make",f"-j{jobs}"], cwd=ROOT, check=True)
+        subprocess.run(["make", f"-j{jobs}", "build/bench_failure" if study == "failure" else "build/bench"], cwd=ROOT, check=True)
         revision, modified, source_hash = local_source()
         work = prepare_run(root, trials)
         runner = nullcontext(local_trial)
@@ -157,6 +159,9 @@ def run(study, platform="local", *, execute=False, resume=False, cloud=None, res
                 else:
                     launch(t, folder)
                 result = check(folder, t)
+                if platform == "local" and t.get("crash_mode"):
+                    # Keep the CLI report consistent with the observed exit times.
+                    save(folder / "client.json", result)
             except BaseException as e:
                 save(folder/"failed.json", {"error":str(e), "kind":type(e).__name__})
                 print(f"Failed trial saved in {folder}. Set resume=True to keep completed configurations.",

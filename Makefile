@@ -15,6 +15,15 @@ all: build/bench
 build/bench: $(OBJECTS) Makefile
 	$(CXX) $(LDFLAGS) $(OBJECTS) $(LDLIBS) -o $@
 
+# Keep crash instrumentation out of the normal executable, even across incremental builds.
+FAILURE_OBJECTS := $(patsubst src/%.cpp,build/failure/%.o,$(SOURCES))
+build/bench_failure: $(FAILURE_OBJECTS) Makefile
+	$(CXX) $(LDFLAGS) $(FAILURE_OBJECTS) $(LDLIBS) -o $@
+
+build/failure/%.o: src/%.cpp Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) -DENABLE_CRASH_INJECTION $(CXXFLAGS) -MMD -MP -c $< -o $@
+
 build/%.o: src/%.cpp Makefile
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
@@ -33,4 +42,4 @@ test: build/bench $(TESTS)
 clean:
 	rm -rf build
 
--include $(OBJECTS:.o=.d) $(TESTS:=.d)
+-include $(OBJECTS:.o=.d) $(FAILURE_OBJECTS:.o=.d) $(TESTS:=.d)

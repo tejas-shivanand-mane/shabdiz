@@ -246,6 +246,9 @@ class Shabdiz final : public Protocol
             auto const& msg = out.message;
             if (msg.kind == Kind::FastProposal || msg.kind == Kind::SlowProposal)
             {
+#ifdef ENABLE_CRASH_INJECTION
+                node.checkCrash(true, msg.view, msg.view, engine.leader(msg.view));
+#endif
                 ++node.proposals;
                 node.early += msg.kind == Kind::FastProposal &&
                               engine.committed().view < msg.view - 1;
@@ -355,6 +358,14 @@ class Shabdiz final : public Protocol
         retry = Clock::now() + std::chrono::seconds(1);
     }
 
+#ifdef ENABLE_CRASH_INJECTION
+    void checkFollower() const override
+    {
+        auto v = engine.view();
+        if (v)
+            node.checkCrash(false, v, v, engine.leader(v));
+    }
+#endif
     void inputAvailable() override
     {
         if (timing)

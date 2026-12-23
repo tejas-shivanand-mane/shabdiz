@@ -13,7 +13,7 @@ import time
 
 from .keys import generate
 from .records import save
-from .studies import config, require
+from .studies import config, crash_args, require
 
 REPO_URL = "https://github.com/tejas-shivanand-mane/shabdiz.git"
 
@@ -49,6 +49,8 @@ def parallel(workers, function, items):
 
 class Fleet:
     """No machine is adopted by name. Only this run's labeled instances are deleted."""
+
+    failure = False
 
     def __init__(self, root, *, project, image_project=None,
                  image_family="tsm-sc-family", user="tejas", network="default",
@@ -159,7 +161,7 @@ test "$(git rev-parse FETCH_HEAD)" = {self.revision}
 git merge --ff-only --no-overwrite-ignore FETCH_HEAD
 test "$(git rev-parse HEAD)" = {self.revision} || {{ echo "VM main is ahead of this run" >&2; exit 1; }}
 rm build/gcp/main.bundle
-make -B -j{self.jobs}"""
+make -B -j{self.jobs}{' build/bench_failure' if self.failure else ''}"""
         return prepare, build
 
     def provision(self, vm):
@@ -238,6 +240,7 @@ make -B -j{self.jobs}"""
         self.retire(list(self.fleet))
 
     def placement(self, t):
+        self.failure = bool(t.get("crash_mode"))
         # Cycle physical slots in region order. Every smaller fleet is a prefix.
         slots = t["replica_zones"]
         if "placement_strategy" in t:
@@ -339,13 +342,15 @@ make -B -j{self.jobs}"""
         start = time.time_ns()//1_000_000 + t["lead"]*1000 if t["events"] else 0
         if start:
             path.write_text(conf+f"start_unix_ms {start}\n")
+        targets = crash_args(t) if t.get("crash_mode") else {}
         kills = {str(i): sec for sec,i in t["events"]}
         limit = t["lead"] + t["duration"] + 390
 
         def launch(role):
+            args = " ".join(["failure", *targets.get(role, [])]) if targets else ""
             cmd = (f"set -eu; cd {self.repo_dir}; umask 077; "
                    f"tar xzf build/gcp/{role}.tgz -C build/gcp; rm build/gcp/{role}.tgz; "
-                   f"exec python3 scripts/remote.py {role} {start} {kills.get(role,0)} {limit}")
+                   f"exec python3 scripts/remote.py {role} {start} {kills.get(role,0)} {limit} {args}")
             self.run_role(folder, role, cmd, limit + 60, vm=hosts[role])
 
         # Start the coordinator last, after all listeners have launched. This

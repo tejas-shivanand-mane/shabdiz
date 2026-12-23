@@ -32,7 +32,7 @@ GCP = {
     "outstanding_four_regions": dict(**FOUR_REGIONS, client_vms=4, threads_per_client=2,
                                      outstanding=[400, 600, 800]),
     "size_four_regions": dict(**FOUR_REGIONS, loads=[(4, 2, 75)], protocol_loads={}),
-    "failure": dict(start=0, crashes=[(100, 5), (120, 6), (140, 7)]),
+    "failure": dict(crash_modes=["non_leader", "leader"], start=0, crashes=[(100, 5), (120, 6), (140, 7)]),
     "communication": dict(protocols=BASELINES + ["shabdiz_off"], sizes=[10], start=110, end=150,
                   loads=[(1, 2, 150)], zone="us-central1-a"),
     "collection_rounds": dict(rounds=[50], after=90, duration=180),
@@ -61,7 +61,7 @@ EXTRA_GCP = {
 # The first five RunLocal cells use four replicas. Section 6 combines two delay plans below.
 LOCAL = {
     "throughput": dict(protocols=BASELINES, loads=[(1, 2, 200)], start=2, duration=23),
-    "failure": dict(protocols=BASELINES, loads=[(1, 2, 200)], start=2, duration=23,
+    "failure": dict(crash_modes=["non_leader", "leader"], protocols=BASELINES, loads=[(1, 2, 200)], start=2, duration=23,
                     crashes=[(12, 1)]),
     "collection_rounds": dict(after=5, rounds=[0, 5, 50, 100, 300], duration=15,
                               loads=[(1, 2, 150)]),
@@ -174,6 +174,38 @@ def calibration_loads(cfg, vary_clients):
                     f"{total} outstanding must divide evenly among {clients} VMs × {threads} threads")
             loads.append((clients, threads, total // workers))
     return loads
+
+
+def role_trials(trials, cfg):
+    roles = cfg["crash_modes"]
+    require(isinstance(roles, (list, tuple)) and roles and
+            all(r in ("non_leader", "leader") for r in roles) and len(set(roles)) == len(roles),
+            "Choose one or both distinct crash_modes from non_leader and leader")
+    events = cfg["crashes"]
+    seconds = [s for s, node in events]
+    require(seconds and seconds == sorted(set(seconds)), "Use strictly increasing crash times")
+    targets = [node for s, node in events]
+    runs = []
+    for t in trials:
+        fixed = t["mode"] == "pbft_fixed" or (t["mode"] == "iths" and not t["iths_rotate"])
+        # Avoid relying on unrelated timeouts to change a fixed primary.
+        for role in roles if t["repeat"] % 2 else reversed(roles):
+            if fixed and ((role == "non_leader" and 1 in targets) or
+                          (role == "leader" and targets != list(range(1, len(targets) + 1)))):
+                if t["repeat"] == 1:
+                    print(f"Skipping {t['mode']} {role} for {targets}. "
+                          "Fixed primaries start at 1 and advance on failure.")
+                continue
+            runs.append(dict(t, trial=len(runs) + 1, crash_mode=role))
+    require(runs, "No eligible crash targets for the selected protocols and roles")
+    return runs
+
+
+def crash_args(t):
+    # One private schedule per target. A missed role must not reorder failures.
+    deadlines = [s for s, node in t["events"][1:]] + [t["end"] - 1]
+    return {str(node): [t["crash_mode"], str(second), str(limit)]
+            for (second, node), limit in zip(t["events"], deadlines)}
 
 
 def plan(study, platform, **overrides):
@@ -302,7 +334,7 @@ def plan(study, platform, **overrides):
         pool = max((t["client_zones"] for t in trials), key=len)
         for t in trials:
             t["client_pool_zones"] = pool
-    return trials
+    return role_trials(trials, cfg) if study == "failure" else trials
 
 
 def config(t, replica_ips, extra_ips, peer_port=9100, client_port=12000, load_port=12100):

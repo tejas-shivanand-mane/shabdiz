@@ -50,6 +50,8 @@ def size_fields(t):
 
 def label(t, study, timeline):
     parts = [NAMES[t["mode"]]]
+    if t.get("crash_mode"):
+        parts.append(t["crash_mode"])
     if timeline or study not in ("size", "size_two_regions", "size_four_regions"):
         parts.append(f"n={t['replicas']}")
     if "per_thread" in t and study != "outstanding_four_regions":
@@ -82,7 +84,7 @@ def label(t, study, timeline):
 
 
 def factors(trials):
-    return FACTORS + [k for k in ("placement_id", "zone_order") if k in trials]
+    return FACTORS + [k for k in ("placement_id", "zone_order", "crash_mode") if k in trials]
 
 
 def collect(root, manifest, window):
@@ -119,7 +121,16 @@ def collect(root, manifest, window):
                        mean_latency_ms=a.latency_sum_us.sum()/(1000*total),
                        zero_seconds=int((a.acked_ops==0).sum()), revision=manifest["revision"],
                        source_sha256=manifest["source_sha256"])
-            if t["events"]:
+            if t.get("crash_mode"):
+                actual = [e["elapsed_s"] for e in records["crashes"]]
+                before = a[a.second <= actual[0]]
+                after = a[a.second - 1 > actual[-1]]
+                pre, post = before.acked_ops.mean(), after.acked_ops.mean()
+                row.update(crash_times_s=actual, pre_crash_seconds=len(before), pre_crash_ops_sec=pre,
+                           post_crash_seconds=len(after), post_crash_ops_sec=post,
+                           post_crash_zero_seconds=int((after.acked_ops == 0).sum()),
+                           throughput_change_pct=100 * (post / pre - 1) if pre > 0 else None)
+            elif t["events"]:
                 after = a[a.second > max(sec for sec,node in t["events"])+1]
                 row.update(post_crash_seconds=len(after),post_crash_zero_seconds=int((after.acked_ops==0).sum()),
                            post_crash_ops_sec=after.acked_ops.mean())
@@ -128,6 +139,8 @@ def collect(root, manifest, window):
             row["series"] = label(row, t["study"], False)
             row["trace"] = label(row, t["study"], True)
             tags = dict(trial=index, repeat=t["repeat"], trace=row["trace"], mode=t["mode"])
+            if t.get("crash_mode"):
+                tags["crash_mode"] = t["crash_mode"]
             times.append(d.assign(**tags))
             if t["study"]=="memory":
                 mem = pd.DataFrame(records["memory"])
@@ -173,7 +186,7 @@ def paired(trials):
 def summarize(trials):
     # Proposal diagnostics cover the whole trial, including warmup and drain.
     metrics = [*METRICS, "observed_delay_ms", "proposals", "real_proposals", "empty_proposals",
-               "empty_proposal_pct", "pipeline_utilization_pct", "early_proposal_pct","post_crash_ops_sec","observed_rounds",
+               "empty_proposal_pct", "pipeline_utilization_pct", "early_proposal_pct","pre_crash_ops_sec","throughput_change_pct","post_crash_zero_seconds","post_crash_ops_sec","observed_rounds",
                "peak_rss_mib","peak_retained_ballots"]
     metrics += [*COUNTERS, "committed_transactions", "bytes_per_committed_txn", "messages_per_committed_txn",
                 *(k + "_bytes_per_committed_txn" for k in CATEGORIES)]
@@ -354,6 +367,8 @@ def curves(study, summary, out, show):
 def timelines(study, trials, times, out, show, normalize):
     # Keep repetitions separate. Averages can hide outages and shift event times.
     groups = ["repeat"]
+    if "crash_mode" in trials:
+        groups.append("crash_mode")
     if study in ("load", "outstanding", "client_vms", "outstanding_four_regions"):
         groups.append("in_flight")
     elif study in ("size", "size_two_regions", "size_four_regions"):
@@ -383,6 +398,9 @@ def timelines(study, trials, times, out, show, normalize):
                     require(scale>0, "Zero baseline")
                     y = y/scale
                 line, = ax.plot(d.second,y,label=r.trace,linewidth=1.3,marker="." if len(d)<30 else None)
+                if hasattr(r, "crash_times_s"):
+                    for actual in r.crash_times_s:
+                        ax.axvline(actual, lw=1, color=line.get_color(), alpha=.5)
                 if r.collection_rounds:
                     ax.axvline(r.first_collect_s,ls=":",lw=1,color=line.get_color())
             first = rows.iloc[0]
@@ -460,7 +478,12 @@ def write_report(study, out, frames, window, normalize, timeline, show, settings
         if data is not None and not data.empty:
             data.to_csv(out / (name + ".csv"), index=False)
     trials, times, summary = frames["trials"], frames["seconds"], frames["summary"]
-    if "post_crash_ops_sec" in trials:
+    if "crash_mode" in trials:
+        trials[["trial", "mode", "crash_mode", "replicas", "in_flight", "repeat", "events",
+                "crash_times_s", "verified_ids", "pre_crash_seconds", "pre_crash_ops_sec",
+                "post_crash_seconds", "post_crash_ops_sec", "throughput_change_pct", "post_crash_zero_seconds"]].to_csv(
+                    out / "post_crash.csv", index=False)
+    elif "post_crash_ops_sec" in trials:
         trials[["trial", "mode", "replicas", "in_flight", "repeat", "events", "verified_ids",
                 "post_crash_seconds", "post_crash_ops_sec", "post_crash_zero_seconds"]].to_csv(
                     out / "post_crash.csv", index=False)
