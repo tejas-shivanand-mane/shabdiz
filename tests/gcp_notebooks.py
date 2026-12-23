@@ -101,6 +101,9 @@ def check_reports(root):
         assert (trials.real_proposals + trials.empty_proposals == trials.proposals).all()
         if study == "communication":
             assert (data.bytes_per_committed_txn > 0).all()
+            assert (data.messages_per_committed_txn - data.total_messages / data.committed_transactions).abs().max() < 1e-9
+            assert {fig.axes[0].get_xlabel() for fig in figures} == {
+                "Bytes per committed transaction", "Messages per committed transaction"}
             assert (data.total_bytes == data.proposal_bytes + data.voting_bytes +
                     data.recovery_bytes + data.control_bytes).all()
         if study == "client_vms":

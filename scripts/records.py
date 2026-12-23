@@ -81,6 +81,7 @@ def verify_communication(folder, t, result):
         rows.append(row)
     result.update({k: sum(row[k] for row in rows) for k in COUNTERS})
     result["committed_transactions"] = committed
+    result["messages_per_committed_txn"] = result["total_messages"] / committed
     # Normalize each trial before computing means over repetitions.
     for k in ("total", *CATEGORIES):
         name = "" if k == "total" else k + "_"

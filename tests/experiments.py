@@ -160,6 +160,7 @@ def communication_checks():
             log.write_text(report)
         assert len(verify_communication(folder, t, r)) == 10
         assert r["total_messages"] == 100 and r["total_bytes"] == 10000
+        assert r["messages_per_committed_txn"] == 1
         assert r["bytes_per_committed_txn"] == 100 and r["voting_bytes_per_committed_txn"] == 70
         for bad in ("", report * 2, report.replace("=60", "=59"), report.replace("replica=10", "replica=1")):
             log.write_text(bad)
@@ -175,7 +176,10 @@ def process_checks():
         result = json.loads(next(path.glob("*/*/repeat-01/verified.json")).read_text())
         assert result["bytes_per_committed_txn"] == result["total_bytes"] / result["executed_ops"]
         assert len(next(path.rglob("communication.csv")).read_text().splitlines()) == 5
+        assert result["messages_per_committed_txn"] == result["total_messages"] / result["executed_ops"]
         assert (path / "analysis/bytes_per_committed_txn.pdf").is_file()
+        assert (path / "analysis/messages_per_committed_txn.pdf").is_file()
+        assert not (path / "analysis/total_messages.pdf").exists()
         previous = results/"local/failure/analysis/old.csv"
         previous.parent.mkdir(parents=True)
         previous.touch()

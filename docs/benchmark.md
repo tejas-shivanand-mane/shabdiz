@@ -340,8 +340,8 @@ view changes and can be nonzero in healthy runs.
 Each trial requires one final `[COMMUNICATION]` record from every replica.
 `communication.csv` contains the per-replica counts. `verified.json` stores
 their sums. The four byte categories must add up to `total_bytes`.
-Divide that sum by the single verified `executed_ops` count for the full
-run, including warmup, cooldown and drain. This excludes incomplete tail
+Divide both `total_bytes` and `total_messages` by the verified `executed_ops`
+count for the full run, including warmup, cooldown and drain. This excludes incomplete tail
 batches from the denominator. The ACK window only affects performance
 metrics. Compare normalized costs because protocols can complete different
 numbers of writes in the same time.
@@ -349,8 +349,12 @@ numbers of writes in the same time.
 The matching postprocessing cell writes per-trial measurements to
 `analysis/trials.csv` and means and sample standard deviations to
 `analysis/summary.csv`. It normalizes each repetition before averaging.
-The stacked byte chart and message count chart use the selected
-`PROTOCOLS`. The tables include every verified mode.
+The figures show stacked bytes per committed transaction
+(`bytes_per_committed_txn`) and messages per committed transaction
+(`messages_per_committed_txn`) for the selected `PROTOCOLS`. The tables
+retain raw totals for every verified mode. With `RESUME=False`, GCP section 5
+replaces each selected configuration when its first repetition starts.
+Use `RESUME=True` to skip matching, fully verified configurations.
 
 ### Data and figures
 

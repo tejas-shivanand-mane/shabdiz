@@ -175,7 +175,7 @@ def summarize(trials):
     metrics = [*METRICS, "observed_delay_ms", "proposals", "real_proposals", "empty_proposals",
                "empty_proposal_pct", "pipeline_utilization_pct", "early_proposal_pct","post_crash_ops_sec","observed_rounds",
                "peak_rss_mib","peak_retained_ballots"]
-    metrics += [*COUNTERS, "committed_transactions", "bytes_per_committed_txn",
+    metrics += [*COUNTERS, "committed_transactions", "bytes_per_committed_txn", "messages_per_committed_txn",
                 *(k + "_bytes_per_committed_txn" for k in CATEGORIES)]
     stats = {"repeats":("repeat","size")}
     for k in metrics:
@@ -419,9 +419,10 @@ def communication_plots(summary, out, show):
         labels = [NAMES[m] for m in rows["mode"]]
         colors = ["#2878B5", "#EA9134", "#B54D61", "#369986"]
         for name, xlabel in [("bytes_per_committed_txn", "Bytes per committed transaction"),
-                             ("total_messages", "Replica messages sent")]:
+                             ("messages_per_committed_txn", "Messages per committed transaction")]:
             fig, ax = plt.subplots(figsize=(12, 8))
-            if name == "total_messages":
+            messages = name == "messages_per_committed_txn"
+            if messages:
                 ax.barh(labels, rows[name], color=colors[0])
             else:
                 left = 0
@@ -430,13 +431,14 @@ def communication_plots(summary, out, show):
                     ax.barh(labels, values, left=left, label=kind.title(), color=color)
                     left = left + values
                 ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=2, frameon=False)
-            ax.margins(x=0.18)
+            ax.margins(x=0.22)
             for label, value in zip(labels, rows[name]):
-                ax.annotate(f"{value:,.0f}", (value, label), xytext=(5, 0),
+                text = f"{value:,.2f}" if messages else f"{value:,.0f}"
+                ax.annotate(text, (value, label), xytext=(5, 0),
                             textcoords="offset points", va="center", fontsize=14)
             ax.invert_yaxis()
             ax.set_xlabel(xlabel)
-            ax.xaxis.set_major_locator(plt.MaxNLocator(5, integer=True))
+            ax.xaxis.set_major_locator(plt.MaxNLocator(6, integer=not messages))
             ax.xaxis.set_major_formatter(lambda x, _: f"{x/1e6:g}M" if x >= 1e6 else
                                          f"{x/1000:g}k" if x >= 1000 else f"{x:g}")
             if len(panels) > 1:
