@@ -16,7 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("MPLBACKEND", "Agg")
-from scripts.studies import BASELINES, GCP, LOCAL, config, plan
+from scripts.studies import BASELINES, GCP, LOCAL, config, plan, settings
 from scripts.cloud import Fleet
 from scripts.results import case_path, remaining_trials, result_groups
 
@@ -28,7 +28,6 @@ def cells(filename):
     for cell in book["cells"]:
         if cell["cell_type"] != "code":
             continue
-        assert not cell["outputs"] and cell["execution_count"] is None
         source = "".join(cell["source"])
         assert "scripts/" not in source and "sys.path" not in source
         for node in ast.walk(ast.parse(source)):
@@ -36,6 +35,18 @@ def cells(filename):
                 assert node.level == 0 and node.module.split(".")[0] != "scripts"
             if isinstance(node, ast.Import):
                 assert all(name.name.split(".")[0] != "scripts" for name in node.names)
+        # Saved interactive runs can have execution enabled and customized loads.
+        # Exercise the checked-in cells with reproducible, offline study defaults.
+        if filename == "RunGCP.ipynb" and cell["outputs"]:
+            study = next(line.split('"')[1] for line in source.splitlines() if line.startswith("STUDY = "))
+            # Also preview and validate the saved plan before testing the reference options.
+            saved = offline(source.replace("EXECUTE = True", "EXECUTE = False", 1)
+                                  .replace("RESUME = True", "RESUME = False", 1))
+            assert saved["trials"] == plan(study, "gcp", **saved["OPTIONS"])
+            opts = settings(study, "gcp")
+            opts.setdefault("end", opts["duration"])
+            source = source.replace("# ---- Run this cell ----",
+                                    f"EXECUTE = RESUME = False\nOPTIONS = {opts!r}\n# ---- Run this cell ----")
         yield source
 
 
@@ -64,6 +75,9 @@ def check_local_study(study, state, analysis):
     trials = state["trials"]
     if study == "delay":
         check_delay(state, analysis)
+        return
+    if study == "communication":
+        assert all(t["replicas"] == 10 and t["in_flight"] == 300 for t in trials)
         return
     assert all(t["replicas"] == 4 for t in trials)
     assert state["TIMELINE"] == analysis["TIMELINE"]
@@ -1047,8 +1061,8 @@ def check(platform, studies):
     reports = cells(f"PostProcess{label}.ipynb")
     count = 0
     for study, run, report in zip(studies, runs, reports, strict=True):
-        if platform == "gcp":
-            assert "EXECUTE = False" in run
+        if platform == "gcp" or study == "communication":
+            assert "EXECUTE = False" in run or "EXECUTE = RESUME = False" in run
         state = offline(run.replace("EXECUTE = True", "EXECUTE = False", 1))
         expected = expected_plan(study, platform)
         assert state["trials"] == expected, study
@@ -1074,6 +1088,11 @@ def check(platform, studies):
             check_gcp_source(state)
             check_gcp_commands(state["Fleet"])
         analysis = offline(report)
+        assert analysis["FIGSIZE"] == (12, 8) and analysis["DPI"] == 150
+        assert abs(analysis["BASE_FONT_SIZE"] - 28.8) < 1e-8
+        if platform == "gcp":
+            assert set(analysis["PROTOCOLS"]) <= set(analysis["NAMES"])
+            analysis["PROTOCOLS"] = list(analysis["NAMES"])
         assert (analysis["STUDY"], analysis["PLATFORM"]) == (study, platform)
         assert analysis["summary"] is None  # The temporary directory has no sessions.
         check_plot_protocols(analysis, expected)
@@ -1103,7 +1122,7 @@ if __name__ == "__main__":
         try:
             os.chdir(tmp)
             assert list(LOCAL) == ["throughput", "failure", "collection_rounds", "memory", "pipeline"]
-            check("local", [*LOCAL, "delay"])
+            check("local", [*LOCAL, "delay", "communication"])
             check_gcp_commands(Fleet)
             check("gcp", GCP)
             assert not list(Path(tmp).iterdir())

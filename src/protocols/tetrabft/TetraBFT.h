@@ -15,7 +15,11 @@ namespace consensus
 template <class Node, class Timer = Clock> class TetraBFT final : public Protocol
 {
     using Block = tetra::Block;
+
+  public:
     enum Kind : unsigned { Proposal = 0, Vote = 6, Change, Evidence, Retry, Revote };
+
+  private:
     static constexpr uint64_t Window = 64;
     static constexpr uint64_t Finality = 4;
     struct Round

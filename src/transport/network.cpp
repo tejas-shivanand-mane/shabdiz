@@ -1,4 +1,5 @@
 #include "network.h"
+#include "communication.h"
 
 #include <asio.hpp>
 #include <asio/ssl.hpp>
@@ -40,6 +41,7 @@ struct Network::Impl
     std::map<unsigned, std::shared_ptr<Link>> peers;
     Handler* handler = nullptr;
     DelayStats stats;
+    Communication communication;
     bool closing = false;
     bool reported = false;
     bool active = false;
@@ -47,7 +49,7 @@ struct Network::Impl
     Clock::time_point started = Clock::now();
 
     Impl(Config const& cfg, unsigned id, std::string const& dir)
-        : config(cfg), self(id)
+        : config(cfg), self(id), communication(cfg)
     {
         tls.load_verify_file(dir + "/trust.pem");
         tls.use_certificate_chain_file(dir + "/cert.pem");
@@ -271,6 +273,8 @@ struct Network::Impl::Link : std::enable_shared_from_this<Link>
             [this, keep = shared_from_this()](asio::error_code ec, size_t bytes) {
                 if (ec)
                     return disconnected(ec);
+                if (net.communication.classify && net.self && id)
+                    net.communication.completed(*outgoing.front());
                 if (lost)
                     return;
                 queuedBytes -= bytes;
@@ -400,6 +404,8 @@ Network::run(Handler& handler)
         impl->connect(id);
     impl->checkTimer();
     impl->io.run();
+    if (impl->self && impl->communication.classify)
+        impl->communication.report(std::cerr, impl->self);
 }
 
 void

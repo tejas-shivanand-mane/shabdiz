@@ -58,6 +58,36 @@ def verify_placement(folder, t, r):
             "Active replica or client hosts differ from the planned placement")
 
 
+CATEGORIES = ("proposal", "voting", "recovery", "control")
+COUNTERS = ("total_bytes", "total_messages", *(k + "_bytes" for k in CATEGORIES))
+
+
+def verify_communication(folder, t, result):
+    """Use one validated full-run execution count, independent of the ACK window."""
+    committed = result["executed_ops"]
+    require(not t["events"] and not t["read_percent"] and committed > 0,
+            "Communication requires a complete write-only run with all replicas")
+    rows = []
+    for replica in range(1, t["replicas"] + 1):
+        log = (folder / f"{replica}.log").read_text(errors="replace")
+        reports = list(entries(log, "COMMUNICATION"))
+        require(len(reports) == 1 and reports[0].get("replica") == replica,
+                f"Expected one communication report from replica {replica}")
+        row = reports[0]
+        require(all(type(row.get(k)) is int and row[k] >= 0 for k in COUNTERS)
+                and 0 < row["total_messages"] <= row["total_bytes"] // 5
+                and row["total_bytes"] == sum(row[k + "_bytes"] for k in CATEGORIES),
+                f"Invalid communication totals from replica {replica}")
+        rows.append(row)
+    result.update({k: sum(row[k] for row in rows) for k in COUNTERS})
+    result["committed_transactions"] = committed
+    # Normalize each trial before computing means over repetitions.
+    for k in ("total", *CATEGORIES):
+        name = "" if k == "total" else k + "_"
+        result[name + "bytes_per_committed_txn"] = result[k + "_bytes"] / committed
+    return rows
+
+
 def verify(folder, t):
     records = {}
     r = json.loads((folder / "client.json").read_text())
@@ -179,6 +209,8 @@ def verify(folder, t):
             require(rows[-1][counter] > 0, f"No {counter} observed. Check the view window")
         r.update(last_sampled_view=rows[-1]["view"], dropped_votes=rows[-1]["dropped_votes"],
                  skipped_prunes=rows[-1]["skipped_prunes"])
+    if t["study"] == "communication":
+        records["communication"] = verify_communication(folder, t, r)
     return r, records
 
 

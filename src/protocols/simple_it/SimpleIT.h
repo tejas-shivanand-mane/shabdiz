@@ -13,7 +13,11 @@ namespace consensus
 template <class Node, class Timer = Clock> class SimpleIT final : public Protocol
 {
     using RBC = SimpleITNormal<unsigned, std::string>;
+
+  public:
     static constexpr unsigned Proposal = 0, Timeout = 7, Accept = 8, Relay = 9, Fetch = 10;
+
+  private:
     static constexpr uint64_t Window = 64;
     struct Slot
     {

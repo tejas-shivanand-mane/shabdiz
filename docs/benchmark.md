@@ -76,10 +76,10 @@ default notebook plans and configurations with the command-line code.
 ### Local experiments
 
 [RunLocal.ipynb](../RunLocal.ipynb) and [PostProcessLocal.ipynb](../PostProcessLocal.ipynb)
-have the same six studies in the same order. The first five default to four replicas.
-The run cells build, execute, verify and plot. Set `EXECUTE=False` to
-inspect a plan. All six cells together schedule 133 trials and 1,031 seconds
-of workload, plus 36 seconds of launch lead, build, setup, drain and plotting time.
+have the same seven studies in the same order. The first five default to four replicas.
+The run cells build, execute, verify and plot when `EXECUTE=True`. Use
+`EXECUTE=False` to inspect a plan. All seven plans together schedule
+142 trials and 1,238 seconds of workload, plus 36 seconds of launch lead, build, setup, drain and plotting time.
 
 | Cell | Default run | Main outputs |
 | --- | --- | --- |
@@ -89,6 +89,7 @@ of workload, plus 36 seconds of launch lead, build, setup, drain and plotting ti
 | 4. Memory | Shabdiz, 200 outstanding, sample replica 2 in four pruning and vote scenarios | Resident memory and retained ballots by elapsed time and view |
 | 5. Pipelining | Shabdiz on and off, 400 outstanding, 0, 5 and 10 ms added one-way delay, three repetitions | Throughput, latency and paired gains by delay in `pipeline_summary.csv` |
 | 6. One-way delay | Shabdiz, TetraBFT and Forget-IT at 4 and 16 replicas, three repetitions | Throughput, mean completion latency, observed delay and empty proposals in `summary.csv` |
+| 7. Replica communication | Nine modes, 10 replicas, 300 outstanding writes, 23 s per mode | Bytes per committed transaction, category breakdown and message counts |
 
 The first two cells cover Shabdiz, IT-HS, both PBFT primary policies,
 TetraBFT, both Simple-IT variants and Forget-IT. They exclude the first
@@ -130,8 +131,9 @@ IT-HS delay bound, use long windows covering many batches for actual comparisons
 
 ### GCP study coverage
 
-[RunGCP.ipynb](../RunGCP.ipynb) defines twelve studies. The defaults run 117
-trials. Section 10 uses four repetitions. Other sections use one.
+[RunGCP.ipynb](../RunGCP.ipynb) defines twelve studies. The reference plans
+in [studies.py](../scripts/studies.py) run 110 trials. Preview the notebook
+settings before launching because saved selections can differ. Section 10 uses four repetitions. Other sections use one.
 Intervals use elapsed client seconds.
 Collection and memory summaries use the full workload.
 
@@ -143,7 +145,7 @@ Collection and memory summaries use the full workload.
 | 3A. Outstanding requests across four regions | Shabdiz, Forget-IT and TetraBFT, n=16, 4 client VMs, 400 / 600 / 800 outstanding | 160 s, [90, 150) | 9 |
 | 3B. Size across four regions | Shabdiz, Forget-IT and TetraBFT, four replicas per region, 600 outstanding, one seeded layout | 160 s, [90, 150) | 3 |
 | Crashes | Shabdiz, n=10, stop replicas 5, 6, 7 at 100, 120, 140 s | 210 s, [0, 210) | 1 |
-| Reads | Eight modes including IT-HS, n=10, 300 outstanding, 10% and 40% reads | 210 s, [110, 150) | 16 |
+| Replica communication | Nine modes, n=10, 300 outstanding writes | 210 s, full run for traffic, [110, 150) for ACKs | 9 |
 | Collection rounds | n=10, force 50 views after 90 s | 180 s | 1 |
 | Collection by placement | n=10, five replicas and client in us-west1-b, five replicas in each selected zone, 5 views after 100 s | 210 s | 5 |
 | Collection by size | n=24 / 16 / 8 / 4, 50 views after 90 s | 180 s | 4 |
@@ -305,7 +307,57 @@ The observed value includes scheduling overhead over the whole trial and
 excludes network transit. Report this experiment separately from real
 four-region measurements. Neither experiment measures RTT.
 
+### Replica communication
+
+Run section 7 locally or section 5 on GCP. Both preview by default. Each
+uses one client with two threads, 150 slots per thread, batches of 100
+writes and eight speculative batches. All nine modes use the same load.
+The GCP cell reuses one fleet. The new study writes under
+`results/<platform>/communication/`. Existing read trials are untouched.
+
+Only these cells set `communication_counters on`. On a standalone run,
+use that configuration line or `scripts/local.py --communication-counters on`.
+The transport counts each completed consensus frame once per remote
+destination, including its four-byte length prefix, tag, value and proofs.
+A broadcast to nine connected peers therefore counts nine messages if
+all writes succeed. Counts exclude self-delivery, clients, handshakes,
+incomplete writes and transport overhead such as TLS, TCP or retransmissions.
+A successful local write does not establish that a peer processed the frame.
+
+Each frame belongs to one category by its wire type. Replays of ordinary
+proposals and votes retain their category. Recovery includes scheduled
+view changes and can be nonzero in healthy runs.
+
+| Mode | Proposal | Voting | Recovery | Control |
+| --- | --- | --- | --- | --- |
+| Shabdiz, either pipeline setting | Fast and slow proposals | Prepare, Commit | Collection (Collect, Send, Echo, Ready), Wish, GetBlock, BlockData | Committed, LeaderPool, PoolReady |
+| Forget-IT | Prepare | Vote1, Vote2 | Echo1–3, catch-up requests | — |
+| IT-HS | Propose | Echo, Accept, Lock, Commit | — | Start, Suggest |
+| TetraBFT | Proposal, Retry | Vote, Revote | Change, Evidence | — |
+| Simple-IT, either variant | Proposal | Echo, Vote, Ack, Ready, Commit | Timeout, Accept, Fetch, Relay | — |
+| PBFT, either primary policy | Proposal | Prepare, Commit | ViewChange, NewView, Fetch, Decision | Status |
+
+Each trial requires one final `[COMMUNICATION]` record from every replica.
+`communication.csv` contains the per-replica counts. `verified.json` stores
+their sums. The four byte categories must add up to `total_bytes`.
+Divide that sum by the single verified `executed_ops` count for the full
+run, including warmup, cooldown and drain. This excludes incomplete tail
+batches from the denominator. The ACK window only affects performance
+metrics. Compare normalized costs because protocols can complete different
+numbers of writes in the same time.
+
+The matching postprocessing cell writes per-trial measurements to
+`analysis/trials.csv` and means and sample standard deviations to
+`analysis/summary.csv`. It normalizes each repetition before averaging.
+The stacked byte chart and message count chart use the selected
+`PROTOCOLS`. The tables include every verified mode.
+
 ### Data and figures
+
+The notebooks use 12 × 8 inch figures at 150 DPI with a 28.8 pt base font,
+24.48 pt ticks, 21.6 pt legends and 30.24 pt titles. Tight export bounds
+include external legends and can change the saved image dimensions.
+
 
 Both local and GCP runs store data under
 `results/<platform>/<study>/<protocol>/<configuration>/repeat-01/`.
@@ -369,8 +421,8 @@ with numbered trial folders, set `SESSION` to its original study folder.
 The new layout does not import numbered trials.
 
 For **all GCP studies**, the overview directly under `analysis/` covers
-verified cases across launches. Both calibration and size studies, uniform delay and
-read fraction connect measured points in axis order for each series. Multiple
+verified cases across launches. Calibration, size and uniform delay
+plots connect measured points in axis order for each series. Multiple
 measurements at the same coordinate appear as separate markers. Timelines
 and memory plots keep each trial's samples together and repetitions
 separate. Different crash schedules get separate plots.
@@ -723,6 +775,7 @@ Connections fail at startup if the file contents differ.
 | `delta_ms 1000` | Delay bound Δ in milliseconds for IT-HS, Forget-IT, TetraBFT and Simple-IT, from 1 to 600,000. This setting does not inject delay. |
 | `iths_rotate off` | Rotate the first leader for each IT-HS instance when enabled. |
 | `workload_seed 1` | Unsigned 32-bit seed. Experiment plans use the repetition number, starting at 1. |
+| `communication_counters off` | Enable per-replica consensus frame totals with `on`. Disabled by default. |
 | `read_percent 0` | Integer read percentage from 0 to 100. Replicas reply immediately. Clients count f + 1 distinct replies. |
 | `cooldown_seconds 0` | Continue traffic after the measurement interval. |
 | `client_lead_seconds 0` | Scheduled lead time after readiness. Multiple generators require a positive value. |

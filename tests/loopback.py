@@ -43,6 +43,7 @@ def run(config, replicas, protocol, pipeline, in_flight, catch_up="on", crashes=
     ], capture_output=True, text=True, timeout=30)
     assert completed.returncode == 0, completed.stderr
     assert "[CLIENT_SEC]" in completed.stderr and "[CLIENT_DELIVERY]" in completed.stderr
+    assert "[COMMUNICATION]" not in completed.stderr
     recovery = [line for line in completed.stderr.splitlines() if "[SHABDIZ_RECOVERY]" in line]
     if not diagnostics:
         assert "[SHABDIZ_DELAY]" not in completed.stderr

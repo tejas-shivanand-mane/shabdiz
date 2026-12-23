@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "build" / "bench"
 
 
-def run(config, ids, keys, crashes, warmup, duration):
+def run(config, ids, keys, crashes, warmup, duration, replica_log_dir=None):
     schedule = dict(crashes)
     samples = {}
     processes = {}
@@ -23,7 +23,12 @@ def run(config, ids, keys, crashes, warmup, duration):
     stopped = set()
     try:
         for role in reversed(ids):
-            processes[role] = subprocess.Popen([BINARY, config, str(role), keys])
+            cmd = [BINARY, config, str(role), keys]
+            if replica_log_dir is None:
+                processes[role] = subprocess.Popen(cmd)
+            else:
+                with (replica_log_dir / f"{role}.log").open("w") as log:
+                    processes[role] = subprocess.Popen(cmd, stderr=log)
         for i in range(1, extra_clients(config) + 1):
             role = f"load-{i}"
             # Isolate concurrent writers. A shared stderr can splice two
@@ -119,6 +124,9 @@ def main():
     parser.add_argument("--catch-up", choices=["on", "off"])
     parser.add_argument("--shabdiz-diagnostics", choices=["on", "off"],
                         help="Trace Shabdiz delays and sample recovery during debugging (default off)")
+    parser.add_argument("--communication-counters", choices=["on", "off"],
+                        help="Report completed replica consensus frames at shutdown (default off)")
+    parser.add_argument("--replica-log-dir", type=Path, help="Write replica logs separately in this directory")
     parser.add_argument("--in-flight", type=int)
     parser.add_argument("--input-window-batches", type=int, help="Active write batches per replica (default 8)")
     parser.add_argument("--crash", action="append", metavar="ID@SECOND", default=[],
@@ -130,6 +138,7 @@ def main():
     overrides = {"protocol": args.protocol, "pipeline": args.pipeline,
                  "catch_up": args.catch_up, "in_flight": args.in_flight,
                  "shabdiz_diagnostics": args.shabdiz_diagnostics,
+                 "communication_counters": args.communication_counters,
                  "input_window_batches": args.input_window_batches,
                  "skip_failed_leaders": args.skip_failed_leaders, "delta_ms": args.delta_ms,
                  "pbft_timeout_ms": args.pbft_timeout_ms}
@@ -164,7 +173,7 @@ def main():
         config.write_text("\n".join(lines) + "\n")
         keys = Path(tmp) / "keys"
         generate(ids, keys, pbft=pbft, extra=extra_clients(config))
-        run(config, ids, keys, crashes, int(settings.get("warmup_seconds", 2)), duration)
+        run(config, ids, keys, crashes, int(settings.get("warmup_seconds", 2)), duration, args.replica_log_dir)
 
 
 if __name__ == "__main__":

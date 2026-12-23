@@ -82,7 +82,8 @@ Config::load(std::string const& path)
         else if (key == "protocol")
             row >> config.protocol;
         else if (key == "iths_rotate" || key == "pipeline" || key == "catch_up" ||
-                 key == "skip_failed_leaders" || key == "shabdiz_diagnostics")
+                 key == "skip_failed_leaders" || key == "shabdiz_diagnostics" ||
+                 key == "communication_counters")
         {
             std::string mode;
             row >> mode;
@@ -90,6 +91,8 @@ Config::load(std::string const& path)
                 invalid();
             if (key == "iths_rotate")
                 config.rotateITHS = mode == "on";
+            else if (key == "communication_counters")
+                config.communicationCounters = mode == "on";
             else if (key == "shabdiz_diagnostics")
                 config.shabdizDiagnostics = mode == "on";
             else if (key == "skip_failed_leaders")

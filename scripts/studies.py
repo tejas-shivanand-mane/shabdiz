@@ -33,7 +33,7 @@ GCP = {
                                      outstanding=[400, 600, 800]),
     "size_four_regions": dict(**FOUR_REGIONS, loads=[(4, 2, 75)], protocol_loads={}),
     "failure": dict(start=0, crashes=[(100, 5), (120, 6), (140, 7)]),
-    "reads": dict(protocols=BASELINES, ratios=[10, 40], start=110, end=150,
+    "communication": dict(protocols=BASELINES + ["shabdiz_off"], sizes=[10], start=110, end=150,
                   loads=[(1, 2, 150)], zone="us-central1-a"),
     "collection_rounds": dict(rounds=[50], after=90, duration=180),
     "collection_latency": dict(rounds=[5], after=100, zone=WEST, remotes=[
@@ -48,6 +48,8 @@ GCP = {
 
 # Keep earlier studies available to existing CLI callers.
 EXTRA_GCP = {
+    "reads": dict(protocols=BASELINES, ratios=[10, 40], start=110, end=150,
+                  loads=[(1, 2, 150)], zone="us-central1-a"),
     "load": dict(protocols=["shabdiz"], loads=[(1, 1, 100), (1, 2, 75), ONE,
                                               (2, 2, 75), (2, 2, 100), (2, 2, 125)]),
     "size_two_regions": dict(protocols=["shabdiz", "tetrabft"], sizes=[16], loads=[(2, 2, 150)],
@@ -70,6 +72,8 @@ LOCAL = {
 
 # Retain the earlier sweeps for scripts that call plan() directly.
 EXTRA_LOCAL = {
+    "communication": dict(protocols=BASELINES + ["shabdiz_off"], sizes=[10], loads=[(1, 2, 150)],
+                          start=2, duration=23),
     "load": dict(protocols=COMPARISON, loads=[ONE, (1, 2, 200)], start=1, duration=4, repeats=3),
     "delay": dict(protocols=COMPARISON, delays=[0, .5, 1, 5, 10, 25],
                   loads=[(1, 2, 200)], start=1, duration=4, repeats=3),
@@ -199,6 +203,8 @@ def plan(study, platform, **overrides):
             require(cfg[key] and len(set(map(str, cfg[key]))) == len(cfg[key]), f"Check {key}")
     modes = cfg["protocols"]
     require(set(modes) <= set(BASELINES + ["shabdiz_off"]), "Unknown protocol")
+    if study == "communication":
+        require(not cfg.get("crashes"), "Communication requires reports from all replicas")
     if study == "pipeline":
         require(set(modes) <= {"shabdiz", "shabdiz_off"} and not cfg.get("protocol_loads"),
                 "Compare pipeline on and off with the same loads")
@@ -309,6 +315,8 @@ def config(t, replica_ips, extra_ips, peer_port=9100, client_port=12000, load_po
             "pbft_timeout_ms", "replica_delay_us", "collect_after_seconds", "collection_rounds",
             "memory_scenario", "measured_replica", "window_start", "window_period", "window_length")
     lines = [f"{k} {t[k]}" for k in keys]
+    if t["study"] == "communication":
+        lines.append("communication_counters on")
     for key in ("pipeline", "catch_up", "iths_rotate", "hints"):
         name = "skip_failed_leaders" if key == "hints" else key
         lines.append(f"{name} {'on' if t[key] else 'off'}")

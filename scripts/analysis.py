@@ -6,7 +6,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 
 from .experiments import ROOT
-from .records import verify, save
+from .records import verify, save, CATEGORIES, COUNTERS
 from .results import comparison_key, has_results, result_groups
 from .studies import require
 
@@ -175,6 +175,8 @@ def summarize(trials):
     metrics = [*METRICS, "observed_delay_ms", "proposals", "real_proposals", "empty_proposals",
                "empty_proposal_pct", "pipeline_utilization_pct", "early_proposal_pct","post_crash_ops_sec","observed_rounds",
                "peak_rss_mib","peak_retained_ballots"]
+    metrics += [*COUNTERS, "committed_transactions", "bytes_per_committed_txn",
+                *(k + "_bytes_per_committed_txn" for k in CATEGORIES)]
     stats = {"repeats":("repeat","size")}
     for k in metrics:
         if k in trials and (k in ("pipeline_utilization_pct", "empty_proposal_pct") or trials[k].notna().any()):
@@ -211,14 +213,16 @@ def summarize(trials):
     return summary
 
 
-def finish(fig, out, name, show):
+def finish(fig, out, name, show, *, format_axes=True, dpi=180):
     for ax in fig.axes:
+        if not format_axes:
+            continue
         ax.grid(axis="y", color="0.88", linewidth=.65)
         ax.spines[["top","right"]].set_visible(False)
         if ax.get_legend_handles_labels()[0]:
             ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.01,1))
     for ext in ("png","pdf"):
-        fig.savefig(out/(name+"."+ext), dpi=180, bbox_inches="tight")
+        fig.savefig(out/(name+"."+ext), dpi=dpi, bbox_inches="tight")
     if show:
         from IPython.display import display
         display(fig)
@@ -404,6 +408,47 @@ def memory_plots(memory, out, show):
                 finish(fig,out,f"{y}_by_{x}_repeat-{rep}",show)
 
 
+def communication_plots(summary, out, show):
+    # Never stack byte counts across different trials, builds or client layouts.
+    keys = ["replicas", "in_flight", "active_clients", "threads_per_client", "input_window_batches"]
+    if "comparison_group" in summary:
+        keys.append("comparison_group")
+    panels = list(summary.groupby(keys, sort=False, dropna=False))
+    for i, (layout, rows) in enumerate(panels, 1):
+        suffix = "" if len(panels) == 1 else f"_{i}"
+        labels = [NAMES[m] for m in rows["mode"]]
+        colors = ["#2878B5", "#EA9134", "#B54D61", "#369986"]
+        for name, xlabel in [("bytes_per_committed_txn", "Bytes per committed transaction"),
+                             ("total_messages", "Replica messages sent")]:
+            fig, ax = plt.subplots(figsize=(12, 8))
+            if name == "total_messages":
+                ax.barh(labels, rows[name], color=colors[0])
+            else:
+                left = 0
+                for kind, color in zip(CATEGORIES, colors):
+                    values = rows[kind + "_bytes_per_committed_txn"]
+                    ax.barh(labels, values, left=left, label=kind.title(), color=color)
+                    left = left + values
+                ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=2, frameon=False)
+            ax.margins(x=0.18)
+            for label, value in zip(labels, rows[name]):
+                ax.annotate(f"{value:,.0f}", (value, label), xytext=(5, 0),
+                            textcoords="offset points", va="center", fontsize=14)
+            ax.invert_yaxis()
+            ax.set_xlabel(xlabel)
+            ax.xaxis.set_major_locator(plt.MaxNLocator(5, integer=True))
+            ax.xaxis.set_major_formatter(lambda x, _: f"{x/1e6:g}M" if x >= 1e6 else
+                                         f"{x/1000:g}k" if x >= 1000 else f"{x:g}")
+            if len(panels) > 1:
+                n, load, clients, threads, window, *group = layout
+                title = f"n={n} · {load} outstanding ({clients}×{threads}×{load // (clients*threads)}) · window={window}"
+                ax.set_title(title + (f" · group {group[0]}" if group else ""))
+            ax.grid(axis="x", color="0.88", linewidth=.65)
+            ax.set_axisbelow(True)
+            ax.spines[["top", "right"]].set_visible(False)
+            finish(fig, out, name + suffix, show, format_axes=False, dpi=150)
+
+
 def write_report(study, out, frames, window, normalize, timeline, show, settings):
     if window:
         out = out / f"window-{window[0]}-{window[1]}"
@@ -417,6 +462,8 @@ def write_report(study, out, frames, window, normalize, timeline, show, settings
         trials[["trial", "mode", "replicas", "in_flight", "repeat", "events", "verified_ids",
                 "post_crash_seconds", "post_crash_ops_sec", "post_crash_zero_seconds"]].to_csv(
                     out / "post_crash.csv", index=False)
+    if study == "communication":
+        communication_plots(summary, out, show)
     layouts = trials.groupby("placement_id", sort=False) if "placement_id" in trials else [(None, trials)]
     for layout, subset in layouts:
         dest = out / layout if layout else out
@@ -478,7 +525,7 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
         print(f"No {platform} {study} session yet")
         return
     if timeline is None:
-        timeline = study not in AXES
+        timeline = study not in AXES and study != "communication"
     print("Reading", root)
     groups = result_groups(root, platform, study)
     if not groups:

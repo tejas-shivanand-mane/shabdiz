@@ -20,6 +20,7 @@ build/%.o: src/%.cpp Makefile
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 build/test_client: build/client/worker.o
+build/test_communication: build/transport/communication.o
 
 build/test_%: tests/%.cpp Makefile
 	@mkdir -p $(@D)

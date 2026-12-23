@@ -23,7 +23,7 @@ CASES = {
     "size_four_regions": dict(protocols=["tetrabft"], sizes=[4, 7], placements=["contiguous"], repeats=1),
     "delay": dict(protocols=["shabdiz"], delays=[0, 5], repeats=1),
     "failure": dict(protocols=["shabdiz", "pbft_fixed"], crashes=[(1, 1)], lead=4),
-    "reads": dict(protocols=["pbft_rotating"], ratios=[40, 100]),
+    "communication": dict(protocols=["pbft_rotating", "shabdiz"]),
     "collection_rounds": dict(rounds=[0, 2], after=1),
     "collection_latency": dict(rounds=[2], after=1, remotes=["us-west1-b", "europe-west3-c"]),
     "collection_size": dict(sizes=[7, 4], rounds=[2], after=1),
@@ -91,7 +91,7 @@ def check_reports(root):
         folder = root / "gcp" / study
         figures = []
         namespace = offline(cell.replace('RESULTS = "results"', 'RESULTS = "no-results"'))
-        with patch.dict(namespace, FORMATS=(), display=figures.append):
+        with patch.dict(namespace, FORMATS=(), display=figures.append, PROTOCOLS=list(namespace["NAMES"])):
             summary = namespace["analyze"](folder)
         assert len(summary) == 2
         data = pd.read_csv(folder / "analysis/summary.csv")
@@ -99,6 +99,10 @@ def check_reports(root):
         trials = pd.read_csv(folder / "analysis/trials.csv")
         assert (trials.input_window_batches == 8).all() and (data.input_window_batches == 8).all()
         assert (trials.real_proposals + trials.empty_proposals == trials.proposals).all()
+        if study == "communication":
+            assert (data.bytes_per_committed_txn > 0).all()
+            assert (data.total_bytes == data.proposal_bytes + data.voting_bytes +
+                    data.recovery_bytes + data.control_bytes).all()
         if study == "client_vms":
             assert set(data.active_clients) == {1, 2} and set(data.in_flight) == {400}
             assert list(figures[0].axes[0].lines[0].get_xdata()) == [1, 2]
@@ -117,13 +121,13 @@ def check_reports(root):
             assert set(data.delay_ms) == {0, 5}
             assert (data.observed_delay_ms >= data.delay_ms).all()
             assert (trials.delayed_frames > 0).equals(trials.delay_ms > 0)
-        if study == "reads":
-            assert data.loc[data.read_percent == 100, "pipeline_utilization_pct"].isna().all()
         seconds = pd.read_csv(folder / "analysis/seconds.csv")
         assert trials.trial.is_unique and set(seconds.trial) == set(trials.trial) == {1, 2}
         assert list(seconds.groupby("trial").size()) == [4, 4]
-        assert len(figures) == {"memory": 6, "outstanding": 3, "outstanding_four_regions": 3}.get(study, 2)
-        if study in ("client_vms", "outstanding", "size", "size_four_regions", "outstanding_four_regions", "reads", "delay"):
+        assert len(figures) == {"memory": 6, "communication": 4, "outstanding": 3, "outstanding_four_regions": 3}.get(study, 2)
+        if study == "communication":
+            assert all(fig.axes[0].patches for fig in figures)
+        elif study in ("client_vms", "outstanding", "size", "size_four_regions", "outstanding_four_regions", "delay"):
             assert all(len(fig.axes[0].lines) == 1 and len(fig.axes[0].lines[0].get_xdata()) == 2
                        for fig in figures)
         else:

@@ -9,7 +9,8 @@ sys.path.insert(0, str(ROOT))
 from scripts.analysis import analyze
 from scripts.experiments import run
 from scripts.results import case_path, prepare_run, results_folder
-from scripts.studies import GCP, LOCAL, plan
+from scripts.studies import BASELINES, GCP, LOCAL, plan, config
+from scripts.records import verify_communication
 
 
 def expect_rejection(action):
@@ -23,7 +24,7 @@ def expect_rejection(action):
 def plans():
     cloud = {s:plan(s,"gcp") for s in GCP}
     assert {k:len(v) for k,v in cloud.items()} == dict(client_vms=8,outstanding=24,size=10,
-        outstanding_four_regions=9, size_four_regions=3,failure=1,reads=16,
+        outstanding_four_regions=9, size_four_regions=3,failure=1,communication=9,
         collection_rounds=1,collection_latency=5,collection_size=4,memory=4,delay=32)
     vm, sweep = cloud["client_vms"], cloud["outstanding"]
     assert [t["active_clients"] for t in vm] == [8]*4 + [4]*4
@@ -101,7 +102,7 @@ def plans():
         expect_rejection(lambda:plan("size_two_regions","gcp",**invalid))
     assert [t["replicas"] for t in cloud["collection_size"]] == [24,16,8,4]
     assert cloud["failure"][0]["events"] == [(100,5),(120,6),(140,7)]
-    assert {(t["start"],t["end"],t["duration"]) for t in cloud["reads"]} == {(110,150,210)}
+    assert {(t["start"],t["end"],t["duration"]) for t in cloud["communication"]} == {(110,150,210)}
     assert all(t["replica_zones"]==["us-west1-b"]*5+[t["remote"]]*5 for t in cloud["collection_latency"])
     assert {t["memory_scenario"] for t in cloud["memory"]} == {
         "drop_votes","normal_pruning","pause_pruning","never_pruned"}
@@ -141,9 +142,40 @@ def path_checks():
         assert (outside / "keep").is_file()
 
 
+def communication_checks():
+    for platform in ("local", "gcp"):
+        trials = plan("communication", platform)
+        assert [t["mode"] for t in trials] == BASELINES + ["shabdiz_off"]
+        for t in trials:
+            assert (t["replicas"], t["in_flight"], t["read_percent"]) == (10, 300, 0)
+            assert "communication_counters on" in config(t, ["127.0.0.1"] * 10, [])
+        expect_rejection(lambda: plan("communication", platform, crashes=[(1, 2)]))
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        r = dict(executed_ops=100, acked_ops=50)
+        for i in range(1, 11):
+            log = folder / f"{i}.log"
+            report = (f"[COMMUNICATION] replica={i} total_bytes=1000 total_messages=10 "
+                      "proposal_bytes=200 voting_bytes=700 recovery_bytes=60 control_bytes=40\n")
+            log.write_text(report)
+        assert len(verify_communication(folder, t, r)) == 10
+        assert r["total_messages"] == 100 and r["total_bytes"] == 10000
+        assert r["bytes_per_committed_txn"] == 100 and r["voting_bytes_per_committed_txn"] == 70
+        for bad in ("", report * 2, report.replace("=60", "=59"), report.replace("replica=10", "replica=1")):
+            log.write_text(bad)
+            expect_rejection(lambda: verify_communication(folder, t, r))
+
+
 def process_checks():
     with tempfile.TemporaryDirectory() as tmp:
         results = Path(tmp).resolve()
+        path = run("communication", execute=True, results=tmp, protocols=["shabdiz"],
+                   duration=3, start=0, sizes=[4])
+        analyze("communication", session=path, show=False)
+        result = json.loads(next(path.glob("*/*/repeat-01/verified.json")).read_text())
+        assert result["bytes_per_committed_txn"] == result["total_bytes"] / result["executed_ops"]
+        assert len(next(path.rglob("communication.csv")).read_text().splitlines()) == 5
+        assert (path / "analysis/bytes_per_committed_txn.pdf").is_file()
         previous = results/"local/failure/analysis/old.csv"
         previous.parent.mkdir(parents=True)
         previous.touch()
@@ -194,5 +226,6 @@ def process_checks():
 
 if __name__=="__main__":
     plans()
+    communication_checks()
     path_checks()
     process_checks()

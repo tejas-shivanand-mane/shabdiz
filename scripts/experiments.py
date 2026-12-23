@@ -22,6 +22,8 @@ def local_trial(t, folder):
     path = folder/"run.conf"
     path.write_text(config(t, ips, extra))
     args = [sys.executable, ROOT/"scripts/local.py", path]
+    if t["study"] == "communication":
+        args.extend(["--replica-log-dir", folder])
     for second, node in t["events"]:
         args.extend(["--crash",f"{node}@{second}"])
     with (folder/"client.json").open("w") as out, (folder/"local.log").open("w") as log:
