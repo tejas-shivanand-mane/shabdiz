@@ -1032,7 +1032,7 @@ def check_collection_detail(analysis, trials):
     study = analysis["STUDY"]
     expected = {
         "collection_rounds": ["5 rounds", "50 rounds", "100 rounds", "300 rounds"],
-        "collection_latency": ["asia-northeast1", "asia-south1", "europe-west3", "northamerica-northeast2", "us-west1"],
+        "collection_latency": ["northamerica-northeast2", "asia-northeast1", "europe-west3", "asia-south1"],
         "collection_size": ["n=4", "n=8", "n=16", "n=24"],
     }[study]
     # Match a saved sweep with no control and a sub-second event midway through a bin.
@@ -1043,7 +1043,7 @@ def check_collection_detail(analysis, trials):
                             for t in rows.trial for s in range(1, 181)])
     shown = []
     with patch.dict(analysis, FORMATS=(), display=shown.append, CONTEXT_SECONDS=5, SHOW_FULL_RUN=False):
-        analysis["timelines"](rows, seconds, None, True, None)
+        analysis["timelines"](analysis["plot_rows"](rows), seconds, None, True, None)
     detail, = shown
     if study == "collection_latency":
         assert analysis["REGIONS"] == expected
@@ -1052,15 +1052,15 @@ def check_collection_detail(analysis, trials):
         detail.canvas.draw()
         assert all(ax.texts[0].get_window_extent().x0 >= 0 for ax in detail.axes[::2])
         full = []
-        selected = ["us-west1", "asia-south1"]
+        selected = ["us-west1", "europe-west3", "asia-northeast1"]
         with patch.dict(analysis, REGIONS=selected, FORMATS=(), display=full.append, SHOW_FULL_RUN=True):
             visible = analysis["plot_rows"](rows)
             analysis["timelines"](visible, seconds, None, True, None)
             analysis["timelines"](visible, seconds, None, True, (0, 10))
         assert len(full) == 5
-        assert [a.texts[0].get_text() for a in full[0].axes[::2]] == sorted(selected)
+        assert [a.texts[0].get_text() for a in full[0].axes[::2]] == selected
         for fig in full[1:]:
-            assert fig.axes[0].get_legend_handles_labels()[1] == sorted(selected)
+            assert fig.axes[0].get_legend_handles_labels()[1] == selected
         with patch.dict(analysis, REGIONS=[]):
             assert analysis["plot_rows"](rows).empty
         assert len(analysis["plot_rows"](rows)) == len(expected)

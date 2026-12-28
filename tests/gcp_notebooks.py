@@ -99,6 +99,8 @@ def check_reports(root):
         folder = root / "gcp" / study
         figures = []
         namespace = offline(cell.replace('RESULTS = "results"', 'RESULTS = "no-results"'))
+        if study == "collection_latency":
+            namespace["REGIONS"] = ["us-west1", "europe-west3"]
         formats = ("png", "pdf") if study == "communication" else ()
         with patch.dict(namespace, FORMATS=formats, display=figures.append, PROTOCOLS=list(namespace["NAMES"])):
             summary = namespace["analyze"](folder)
@@ -140,7 +142,7 @@ def check_reports(root):
             detail, = figures
             rate, latency, next_rate, next_latency = detail.axes
             labels = {"collection_rounds": ["Control", "2 rounds"],
-                      "collection_latency": ["europe-west3", "us-west1"],
+                      "collection_latency": ["us-west1", "europe-west3"],
                       "collection_size": ["n=4", "n=7"]}
             assert [rate.texts[0].get_text(), next_rate.texts[0].get_text()] == labels[study]
             assert rate.get_ylim() == next_rate.get_ylim()
