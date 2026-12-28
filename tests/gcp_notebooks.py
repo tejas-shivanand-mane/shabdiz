@@ -135,6 +135,15 @@ def check_reports(root):
         seconds = pd.read_csv(folder / "analysis/seconds.csv")
         assert trials.trial.is_unique and set(seconds.trial) == set(trials.trial) == {1, 2}
         assert list(seconds.groupby("trial").size()) == [4, 4]
+        if study == "collection_rounds":
+            # One row per trial, including the unforced control, with two shared scales.
+            detail, = figures
+            rate, latency, forced_rate, forced_latency = detail.axes
+            assert rate.texts[0].get_text() == "Control"
+            assert forced_rate.texts[0].get_text() == "2 rounds"
+            assert rate.get_ylim() == forced_rate.get_ylim()
+            assert latency.get_ylim() == forced_latency.get_ylim()
+            continue
         if study == "failure":
             events = pd.read_csv(folder / "analysis/events.csv")
             assert set(events.crash_mode) == {"non_leader", "leader"}

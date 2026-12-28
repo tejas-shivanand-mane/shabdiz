@@ -1027,6 +1027,30 @@ def check_pipeline_math(trials, analysis):
         raise AssertionError("Incomplete pair accepted")
 
 
+def check_collection_detail(analysis, trials):
+    import pandas as pd
+    # Match a saved sweep with no control and a sub-second event midway through a bin.
+    rows = pd.DataFrame([dict(t, first_collect_s=90.25, collection_complete_s=90.25 + t["collection_rounds"] / 50,
+                              observed_rounds=t["collection_rounds"])
+                         for t in reversed(trials) if t["collection_rounds"]])
+    seconds = pd.DataFrame([dict(trial=t, second=s, acked_ops=s, mean_latency_ms=1000/s)
+                            for t in rows.trial for s in range(1, 181)])
+    shown = []
+    with patch.dict(analysis, FORMATS=(), display=shown.append, CONTEXT_SECONDS=5, SHOW_FULL_RUN=False):
+        analysis["timelines"](rows, seconds, None, True, None)
+    detail, = shown
+    assert len(detail.axes) == 8
+    assert [a.texts[0].get_text() for a in detail.axes[::2]] == ["5 rounds", "50 rounds", "100 rounds", "300 rounds"]
+    rate = detail.axes[0]
+    assert rate.texts[1].get_text() == "100 ms"
+    assert all(a.get_xlim() == (-5, 11) for a in detail.axes)
+    step = rate.patches[-1].get_data()
+    i = list(step.values).index(91)
+    assert list(step.edges[i:i+2]) == [-.25, .75]
+    assert rate.get_ylim() == detail.axes[-2].get_ylim()
+    assert detail.axes[1].get_ylim() == detail.axes[-1].get_ylim()
+
+
 def check_plot_protocols(analysis, trials):
     import pandas as pd
 
@@ -1138,6 +1162,8 @@ def check(platform, studies):
             check_four_region_calibration(state, analysis)
         elif study in ("size", "size_four_regions"):
             check_size_sweep(state, analysis)
+        elif study == "collection_rounds":
+            check_collection_detail(analysis, expected)
     print(f"Verified {label} notebooks, {len(studies)} studies and {count} planned trials")
 
 
