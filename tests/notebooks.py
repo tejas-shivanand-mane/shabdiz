@@ -1039,23 +1039,31 @@ def check_collection_detail(analysis, trials):
     rows = pd.DataFrame([dict(t, first_collect_s=90.25, collection_complete_s=90.25 + t["collection_rounds"] / 50,
                               observed_rounds=t["collection_rounds"])
                          for t in reversed(trials) if t["collection_rounds"]])
-    seconds = pd.DataFrame([dict(trial=t, second=s, acked_ops=s, mean_latency_ms=1000/s)
+    seconds = pd.DataFrame([dict(trial=t, second=s, acked_ops=s, mean_latency_ms=1000/s, latency_sum_us=1_000_000)
                             for t in rows.trial for s in range(1, 181)])
     shown = []
     with patch.dict(analysis, FORMATS=(), display=shown.append, CONTEXT_SECONDS=5, SHOW_FULL_RUN=False):
         analysis["timelines"](rows, seconds, None, True, None)
     detail, = shown
     if study == "collection_latency":
+        assert analysis["REGIONS"] == expected
         assert analysis["region_id"]("us-central1-a") == "us-central1"
         assert analysis["region_id"]("us-central1") == "us-central1"
         detail.canvas.draw()
         assert all(ax.texts[0].get_window_extent().x0 >= 0 for ax in detail.axes[::2])
         full = []
-        with patch.dict(analysis, FORMATS=(), display=full.append, SHOW_FULL_RUN=True):
-            analysis["timelines"](rows, seconds, None, True, None)
-        assert len(full) == 3
+        selected = ["us-west1", "asia-south1"]
+        with patch.dict(analysis, REGIONS=selected, FORMATS=(), display=full.append, SHOW_FULL_RUN=True):
+            visible = analysis["plot_rows"](rows)
+            analysis["timelines"](visible, seconds, None, True, None)
+            analysis["timelines"](visible, seconds, None, True, (0, 10))
+        assert len(full) == 5
+        assert [a.texts[0].get_text() for a in full[0].axes[::2]] == sorted(selected)
         for fig in full[1:]:
-            assert fig.axes[0].get_legend_handles_labels()[1] == expected
+            assert fig.axes[0].get_legend_handles_labels()[1] == sorted(selected)
+        with patch.dict(analysis, REGIONS=[]):
+            assert analysis["plot_rows"](rows).empty
+        assert len(analysis["plot_rows"](rows)) == len(expected)
     assert len(detail.axes) == 2 * len(expected)
     assert [a.texts[0].get_text() for a in detail.axes[::2]] == expected
     rate = detail.axes[0]
