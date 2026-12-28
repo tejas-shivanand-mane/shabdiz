@@ -146,7 +146,7 @@ Collection and memory summaries use the full workload.
 | 3B. Size across four regions | Shabdiz, Forget-IT and TetraBFT, four replicas per region, 600 outstanding, one seeded layout | 160 s, [90, 150) | 3 |
 | Crashes | Shabdiz, n=10, stop replicas 5, 6, 7 at 100, 120, 140 s | 210 s, [0, 210) | 1 |
 | Replica communication | Nine modes, n=10, 300 outstanding writes | 210 s, full run for traffic, [110, 150) for ACKs | 9 |
-| Collection rounds | n=10, force 50 views after 90 s | 180 s | 1 |
+| Collection rounds | n=10, unforced control and 5 / 50 / 100 / 300 forced views after 90 s | 180 s | 5 |
 | Collection by placement | n=10, five replicas and client in us-west1-b, five replicas in each selected zone, 5 views after 100 s | 210 s | 5 |
 | Collection by size | n=24 / 16 / 8 / 4, 50 views after 90 s | 180 s | 4 |
 | Memory | n=4, replica 2, no pruning / normal pruning / periodic vote loss / periodic pruning pauses, 300 outstanding | 360 s | 4 |
@@ -154,9 +154,24 @@ Collection and memory summaries use the full workload.
 
 The latency placements include europe-west3-c, northamerica-northeast2-b,
 asia-northeast1-b, asia-south1-c and a same-zone control in us-west1-b.
-Report the placements or measure RTTs separately. Collection timers are
-relative to each replica's startup. Their windows can intersect different
-views. The event logs and graphs distinguish requested and observed counts.
+Report the placements or measure RTTs separately.
+
+For forced collection, `after` is the earliest trigger time on client 0's
+monotonic workload clock, including warmup. The client tags the sender field
+of one ordinary write. When this write commits in view `v`, every replica
+uses the existing collection hook for views `v + 3` through `v + 2 + rounds`.
+The pipeline may already have entered `v + 2`. No extra messages are sent.
+With `rounds=0` the client sends no marker.
+
+The verifier requires one common trigger and start view, a matching collection
+and slow proposal in every scheduled view, and consecutive execution through
+the final view on every replica. Rerun older timer-based trials with resume
+disabled. In `trials.csv`, `collection_trigger_s` records the client marker,
+`first_collect_s` the first collection and `collection_complete_s` the latest
+replica completion. The plots shade the interval between the latter two.
+Replica timestamps are relative to client start and subject to clock skew.
+The one-second ACK buckets can smooth out short interventions.
+
 Memory perturbations start at view 30,000, repeat every 10,000 views and
 last 3,000 views. Shorten this schedule for a small smoke test.
 

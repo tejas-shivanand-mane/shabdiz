@@ -35,7 +35,7 @@ GCP = {
     "failure": dict(crash_modes=["non_leader", "leader"], start=0, crashes=[(100, 5), (120, 6), (140, 7)]),
     "communication": dict(protocols=BASELINES + ["shabdiz_off"], sizes=[10], start=110, end=150,
                   loads=[(1, 2, 150)], zone="us-central1-a"),
-    "collection_rounds": dict(rounds=[50], after=90, duration=180),
+    "collection_rounds": dict(rounds=[0, 5, 50, 100, 300], after=90, duration=180),
     "collection_latency": dict(rounds=[5], after=100, zone=WEST, remotes=[
         "europe-west3-c", "northamerica-northeast2-b", "asia-northeast1-b",
         "asia-south1-c", WEST]),

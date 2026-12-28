@@ -378,6 +378,9 @@ def timelines(study, trials, times, out, show, normalize):
         groups.append("read_percent")
     elif study in ("delay", "pipeline"):
         groups.append("delay_ms")
+    elif study in ("collection_rounds", "collection_size"):
+        key = "collection_rounds" if study == "collection_rounds" else "replicas"
+        trials = trials.sort_values(key, kind="stable")
     # A crash marker must describe every trace on its axes.
     schedules = trials.events.map(lambda events: tuple(sorted(map(tuple, events))))
     if schedules.nunique() > 1:
@@ -403,7 +406,9 @@ def timelines(study, trials, times, out, show, normalize):
                     for actual in r.crash_times_s:
                         ax.axvline(actual, lw=1, color=line.get_color(), alpha=.5)
                 if r.collection_rounds:
-                    ax.axvline(r.first_collect_s,ls=":",lw=1,color=line.get_color())
+                    ax.axvspan(r.first_collect_s, r.collection_complete_s, color=line.get_color(), alpha=0.12)
+                    ax.axvline(r.first_collect_s, ls=":", lw=1, color=line.get_color())
+                    ax.axvline(r.collection_complete_s, ls="--", lw=1, color=line.get_color())
             first = rows.iloc[0]
             for sec,node in first.events:
                 ax.axvline(sec,ls="--",lw=1,color="0.35")
@@ -574,8 +579,6 @@ def analyze(study, platform="local", *, session=None, results=None, window=None,
         if study in ("load", "client_vms", "outstanding", "outstanding_four_regions"):
             print("Verified loads", sorted(set(trials.in_flight)), "·", len(trials), "trials")
         write_report(study, out, frames, window, normalize, timeline, show and not overview, metadata)
-        if "observed_rounds" in trials and (trials.observed_rounds.fillna(0) != trials.collection_rounds).any():
-            print("Observed collection counts differ from the requested windows. See trials.csv and events.csv.")
         if not frames["paired"].empty:
             print("Matched Shabdiz gains by repeat are in paired.csv. Positive values favor Shabdiz.")
         if overview:

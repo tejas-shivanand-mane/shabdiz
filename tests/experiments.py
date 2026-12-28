@@ -10,7 +10,7 @@ from scripts.analysis import analyze
 from scripts.experiments import run
 from scripts.results import case_path, prepare_run, results_folder
 from scripts.studies import BASELINES, GCP, LOCAL, plan, config
-from scripts.records import verify_communication, verify_crashes
+from scripts.records import verify_collection, verify_communication, verify_crashes
 
 
 def expect_rejection(action):
@@ -25,7 +25,8 @@ def plans():
     cloud = {s:plan(s,"gcp") for s in GCP}
     assert {k:len(v) for k,v in cloud.items()} == dict(client_vms=8,outstanding=24,size=10,
         outstanding_four_regions=9, size_four_regions=3,failure=2,communication=9,
-        collection_rounds=1,collection_latency=5,collection_size=4,memory=4,delay=32)
+        collection_rounds=5,collection_latency=5,collection_size=4,memory=4,delay=32)
+    assert [t["collection_rounds"] for t in cloud["collection_rounds"]] == [0, 5, 50, 100, 300]
     vm, sweep = cloud["client_vms"], cloud["outstanding"]
     assert [t["active_clients"] for t in vm] == [8]*4 + [4]*4
     assert {t["in_flight"] for t in vm} == {800}
@@ -205,6 +206,54 @@ def communication_checks():
             expect_rejection(lambda: verify_communication(folder, t, r))
 
 
+def collection_checks():
+    trial = dict(replicas=4, collection_rounds=3, collect_after_seconds=1, duration=5)
+    def event(kind, view, replica):
+        return f"[COLLECTION] unix_ms={view * 100} replica={replica} event={kind} view={view}\n"
+
+    log = "[COLLECTION_TRIGGER] elapsed_us=1000000\n"
+    for i in range(1, 5):
+        log += event("trigger", 12, i) + event("armed", 15, i) + event("complete", 17, i)
+    for view, leader in [(15, 3), (16, 4), (17, 1)]:
+        log += event("collect", view, leader) + event("proposal", view, leader)
+    result = {}
+    verify_collection(trial, log, 0, result, {})
+    assert result["observed_rounds"] == 3 and result["collection_trigger_s"] == 1
+    assert result["first_collect_view"] == 15 and result["last_collect_view"] == 17
+    control = dict(trial, collection_rounds=0)
+    verify_collection(control, "", 0, result, {})
+    assert result["observed_rounds"] == 0
+    expect_rejection(lambda: verify_collection(control, log, 0, {}, {}))
+    for bad in [
+        log.replace("1000000", "999999"),
+        log.replace("armed view=15", "armed view=14", 1),
+        log.replace("trigger view=12", "trigger view=11", 1),
+        log.replace(event("complete", 17, 1), ""),
+        log.replace(event("collect", 16, 4), ""),
+        log.replace("view=16", "view=18"),  # same count, gap
+        log.replace("view=16", "view=15"),  # duplicate view
+        log.replace(event("proposal", 16, 4), event("proposal", 16, 3)),
+        log + event("collect", 18, 2) + event("proposal", 18, 2),
+    ]:
+        expect_rejection(lambda: verify_collection(trial, bad, 0, {}, {}))
+
+
+def collection_process_checks():
+    # A launch-relative timer would already have expired before these clients start.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = run("collection_rounds", execute=True, results=tmp, rounds=[1, 7],
+                   duration=4, after=1, lead=2, loads=[(2, 2, 75)])
+        summaries = analyze("collection_rounds", session=path, show=False)
+        assert set(summaries.observed_rounds) == {1, 7}
+        for case in path.glob("*/*/repeat-01"):
+            result = json.loads((case / "verified.json").read_text())
+            assert 1 <= result["collection_trigger_s"] < 4
+            assert 1 <= result["first_collect_s"] <= result["collection_complete_s"] < 4
+            first = result["first_collect_view"]
+            assert first == result["trigger_view"] + 3
+            assert result["last_collect_view"] == first + result["observed_rounds"] - 1
+
+
 def process_checks():
     with tempfile.TemporaryDirectory() as tmp:
         results = Path(tmp).resolve()
@@ -268,6 +317,8 @@ def process_checks():
 
 if __name__=="__main__":
     plans()
+    collection_checks()
+    collection_process_checks()
     crash_checks()
     communication_checks()
     path_checks()

@@ -147,6 +147,7 @@ struct Session
     unsigned index;
     workload::YCSBGenerator generator;
     std::mutex generatorMutex;
+    bool collectionMarked = false; // protected by generatorMutex
     Stats stats;
     Clock::time_point startTime, end;
 #ifdef ENABLE_CRASH_INJECTION
@@ -238,13 +239,24 @@ struct Session
             workload::Transaction txn;
             txn.timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
+            txn.sender = "client-" + std::to_string(worker);
             {
                 std::lock_guard lock(generatorMutex);
                 txn.payload = generator.generateYCSBOp(config.readPercent);
+                if (config.collectRounds && !index && !collectionMarked && txn.payload.starts_with("UPDATE "))
+                {
+                    auto elapsed = Clock::now() - startTime;
+                    if (elapsed >= std::chrono::seconds(config.collectAfter))
+                    {
+                        collectionMarked = true;
+                        txn.sender += workload::collectionMarker;
+                        auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+                        fprintf(stderr, "[COLLECTION_TRIGGER] elapsed_us=%lld\n", (long long)us);
+                    }
+                }
             }
             bool read = txn.payload.starts_with("READ ");
             txn.txnId = read ? requestId : nextWrite++ * config.clientThreads + worker;
-            txn.sender = "client-" + std::to_string(worker);
             auto data = std::to_string(requestId) + "|" + txn.serialize();
             uint32_t length = htonl(data.size());
             data.insert(0, reinterpret_cast<char const*>(&length), sizeof(length));

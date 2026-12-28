@@ -8,6 +8,10 @@
 
 namespace workload
 {
+// Benchmark-only sender suffix. The client ID, timestamp, operation and
+// payload are unchanged. The marker travels with exactly one regular write.
+inline constexpr char collectionMarker[] = "@collect";
+
 struct Transaction
 {
     uint64_t txnId;

@@ -133,6 +133,56 @@ def verify_crashes(t, text, origin, window, r, records):
              post_crash_zero_seconds=after.count(0), post_crash_ops_sec=sum(after) / len(after))
 
 
+def verify_collection(t, text, origin, r, records):
+    """Check one common committed trigger and exactly N consecutive slow proposals."""
+    rounds = t["collection_rounds"]
+    markers = list(entries(text, "COLLECTION_TRIGGER"))
+    events = sorted(entries(text, "COLLECTION"), key=lambda e: e["unix_ms"])
+    if not rounds:
+        require(not markers and not events, "Unexpected forced collection in control")
+        r["observed_rounds"] = 0
+        return
+    require(len(markers) == 1, "Expected one client trigger. Rerun legacy collection trials.")
+    elapsed = markers[0].get("elapsed_us")
+    require(type(elapsed) is int and t["collect_after_seconds"] * 1_000_000 <= elapsed < t["duration"] * 1_000_000,
+            "Collection trigger outside the configured client interval")
+    replicas = list(range(1, t["replicas"] + 1))
+    for e in events:
+        require(e["replica"] in replicas and e["event"] in ("trigger", "armed", "collect", "proposal", "complete"),
+                f"Unexpected collection event {e}")
+        e["elapsed_s"] = (e["unix_ms"] - origin) / 1000
+
+    def common_view(kind):
+        rows = [e for e in events if e["event"] == kind]
+        views = {e["view"] for e in rows}
+        require(sorted(e["replica"] for e in rows) == replicas and len(views) == 1,
+                f"Expected one common {kind} view across all replicas. Check duration and logs.")
+        return views.pop()
+
+    trigger = common_view("trigger")
+    first = common_view("armed")
+    last = first + rounds - 1
+    require(trigger > 0 and first == trigger + 3 and common_view("complete") == last,
+            "Incorrect collection start or incomplete execution")
+
+    # View order is independent of clock skew across hosts.
+    def by_view(kind):
+        return sorted((e for e in events if e["event"] == kind), key=lambda e: e["view"])
+
+    collects, proposals = by_view("collect"), by_view("proposal")
+    require(len(collects) == len(proposals) == rounds and
+            all(c["view"] == p["view"] == first + i and c["replica"] == p["replica"]
+                for i, (c, p) in enumerate(zip(collects, proposals))),
+            f"Expected exactly {rounds} matching collections and slow proposals in views {first}..{last}")
+    r.update(observed_rounds=len(collects), collection_trigger_s=elapsed / 1e6,
+             trigger_view=trigger, first_collect_view=first, last_collect_view=last,
+             first_collect_s=collects[0]["elapsed_s"], last_slow_proposal_s=proposals[-1]["elapsed_s"],
+             collection_complete_s=max(e["elapsed_s"] for e in events if e["event"] == "complete"))
+    require(0 <= r["first_collect_s"] <= r["last_slow_proposal_s"] <= r["collection_complete_s"] < t["duration"],
+            "Collection outside workload. Check duration and clock synchronization.")
+    records["collection"] = events
+
+
 def verify(folder, t):
     records = {}
     r = json.loads((folder / "client.json").read_text())
@@ -221,26 +271,8 @@ def verify(folder, t):
                 require(abs(event["elapsed_s"]-event["second"]) <= 1, "Mistimed crash")
             records["crashes"] = events
 
-    if t["collection_rounds"]:
-        events = sorted(entries(text, "COLLECTION"), key=lambda x:x["unix_ms"])
-        for event in events:
-            event["elapsed_s"] = (event["unix_ms"]-origin)/1000
-        records["collection"] = events
-        arms = {x["replica"]:x["view"] for x in events if x["event"]=="armed"}
-        done = {x["replica"]:x["view"] for x in events if x["event"]=="complete"}
-        require(set(arms) == set(done) == expected and
-                all(done[i] >= arms[i]+t["collection_rounds"] for i in expected),
-                "Incomplete collection window. Increase duration or reduce rounds")
-        collects = [x for x in events if x["event"]=="collect"]
-        slow = [x for x in events if x["event"]=="proposal"]
-        pairs = lambda xs: sorted((x["view"], x["replica"]) for x in xs)
-        require(collects and pairs(collects)==pairs(slow) and len({x["view"] for x in collects})==len(collects)
-                and all(arms[x["replica"]] <= x["view"] < arms[x["replica"]]+t["collection_rounds"]
-                        for x in collects), "Unmatched or out-of-window collection or proposal")
-        r.update(observed_rounds=len(collects), first_collect_s=collects[0]["elapsed_s"],
-                 last_slow_proposal_s=slow[-1]["elapsed_s"])
-        require(0 <= r["first_collect_s"] <= r["last_slow_proposal_s"] < t["duration"],
-                "Collection outside workload")
+    if t["study"].startswith("collection_"):
+        verify_collection(t, text, origin, r, records)
     if t["study"]=="memory":
         rows = []
         for s in entries(text, "MEMORY"):

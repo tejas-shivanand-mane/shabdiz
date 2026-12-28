@@ -1,5 +1,6 @@
 #include "clock.h"
 #include "replica/replica.h"
+#include "workload/Transaction.h"
 #include "ShabdizConsensus.h"
 #include "ShabdizTimeout.h"
 #include <deque>
@@ -98,9 +99,8 @@ class Shabdiz final : public Protocol
     uint64_t requestsReceived = 0, repliesSent = 0;
     uint64_t replyBytesSent = 0, replyBytesReceived = 0;
     uint64_t generation = 0;
-    Clock::time_point deadline{}, retry{}, started = Clock::now(), nextSample{};
-    uint64_t firstForced = 0;
-    bool complete = false;
+    Clock::time_point deadline{}, retry{}, nextSample{};
+    uint64_t firstForced = 0, forcedExecuted = 0;
 
     // Cumulative counters. GetBlock counts broadcasts once, BlockData counts
     // individual replies. Byte counts exclude framing and TLS overhead.
@@ -125,13 +125,6 @@ class Shabdiz final : public Protocol
     void sample(Clock::time_point now)
     {
         auto const& c = node.config;
-        if (c.collectRounds && !firstForced &&
-            now - started >= std::chrono::seconds(c.collectAfter))
-        {
-            firstForced = engine.view() + 1;
-            engine.setCollectionWindow(firstForced, c.collectRounds);
-            event("armed", firstForced);
-        }
         if (c.memory == "none" || node.self != c.measuredReplica || now < nextSample)
             return;
         nextSample = now + std::chrono::seconds(1);
@@ -156,6 +149,35 @@ class Shabdiz final : public Protocol
         out << "[COLLECTION] unix_ms=" << unixMs() << " replica=" << node.self
             << " event=" << kind << " view=" << view << '\n';
         std::cerr << out.str();
+    }
+
+    void collectionCommit(Block const& block)
+    {
+        auto rounds = node.config.collectRounds;
+        if (!firstForced)
+        {
+            // Only the committed chain identifies the trigger, even during
+            // catch-up. The sender is the last field of a serialized write.
+            auto pos = block.data.find(workload::collectionMarker);
+            if (pos == std::string::npos)
+                return;
+            pos += sizeof(workload::collectionMarker) - 1;
+            if (pos != block.data.size() && block.data[pos] != '|')
+                return;
+            // When v commits, the pipeline can already have entered v+2.
+            // Use the same future view on every replica, never its local tip.
+            firstForced = block.view + 3;
+            engine.setCollectionWindow(firstForced, rounds);
+            event("trigger", block.view);
+            event("armed", firstForced);
+        }
+        if (block.view >= firstForced && forcedExecuted < rounds)
+        {
+            if (block.view != firstForced + forcedExecuted)
+                throw std::runtime_error("Skipped a forced collection view");
+            if (++forcedExecuted == rounds)
+                event("complete", block.view);
+        }
     }
 
     // Record the existing lookup only. Never probe input twice: selecting a
@@ -284,6 +306,8 @@ class Shabdiz final : public Protocol
         {
             auto before = timing ? Clock::now() : Time{};
             node.commit(block.data);
+            if (node.config.collectRounds)
+                collectionCommit(block);
             if (timing)
             {
                 auto after = Clock::now();
@@ -300,12 +324,6 @@ class Shabdiz final : public Protocol
                 blocks.erase(committed.front());
                 committed.pop_front();
             }
-        }
-        if (firstForced && !complete &&
-            engine.committed().view >= firstForced + node.config.collectRounds)
-        {
-            complete = true;
-            event("complete", engine.committed().view);
         }
         if (generation != engine.timerGeneration())
         {
@@ -359,7 +377,6 @@ class Shabdiz final : public Protocol
         next->repliesSent = repliesSent;
         next->replyBytesSent = replyBytesSent;
         next->replyBytesReceived = replyBytesReceived;
-        next->started = started;
         return next;
     }
 
@@ -428,7 +445,7 @@ class Shabdiz final : public Protocol
     void tick() override
     {
         auto now = Clock::now();
-        if (node.config.collectRounds || node.config.memory != "none")
+        if (node.config.memory != "none")
             sample(now);
         if (timing)
         {
