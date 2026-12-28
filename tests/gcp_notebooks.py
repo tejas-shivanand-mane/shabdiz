@@ -140,7 +140,7 @@ def check_reports(root):
             detail, = figures
             rate, latency, next_rate, next_latency = detail.axes
             labels = {"collection_rounds": ["Control", "2 rounds"],
-                      "collection_latency": ["Oregon", "Frankfurt"],
+                      "collection_latency": ["europe-west3", "us-west1"],
                       "collection_size": ["n=4", "n=7"]}
             assert [rate.texts[0].get_text(), next_rate.texts[0].get_text()] == labels[study]
             assert rate.get_ylim() == next_rate.get_ylim()
