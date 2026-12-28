@@ -1,6 +1,7 @@
 /build/
 /keys/
 /results/
+/Figures/
 *.pem
 *.key
 __pycache__/
